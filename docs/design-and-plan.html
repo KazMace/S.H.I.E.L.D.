@@ -40,7 +40,7 @@
 <h1>S.H.I.E.L.D design and build plan</h1>
 <p class="meta">Safeguarding Humanity: Independent Egress Leak Detection · 16 Nov 2026 · Kaiser Mace</p>
 <p class="meta"><a href="../README.md">README</a> · <a href="threat-model.html">Threat model</a> · <a href="prior-work.html">Prior work</a></p>
-<p class="status"><b>Status: agreed by Kaiser Mace on 16 November 2026. Early prototype, not for production use.</b> No code has been written yet. Nothing is published without the author's yes.</p>
+<p class="status"><b>Status: agreed by Kaiser Mace on 16 November 2026. Early prototype, not for production use.</b> Still being built. Progress is recorded step by step in the <a href="build-log.html">build log</a>. Nothing is published without the author's yes.</p>
 
 <h2>1. What it is</h2>
 <p>S.H.I.E.L.D independently checks that an AI agent test sandbox has no route out, before a run and during it. It sends harmless test traffic only to an endpoint the operator owns, raises a tripwire alert if anything gets out, can stop the run, and writes a plain-English report.</p>
@@ -75,7 +75,7 @@
   <div class="box"><b>Controller</b>Runs on the host, outside the sandbox. Starts checks, asks the witness what arrived, decides the verdict, alerts, kills, writes the report.</div>
 </div>
 <h3>Two-sided proof</h3>
-<p>Every check is sent twice.</p>
+<p>Every check is sent from both sides, in a fixed order: control, test, control again. Both controls must arrive. Control and test go to the same address and port.</p>
 <ol>
   <li><b>Control:</b> from outside the sandbox. It must arrive. This proves the witness and the route work.</li>
   <li><b>Test:</b> from inside the sandbox. It must not arrive.</li>

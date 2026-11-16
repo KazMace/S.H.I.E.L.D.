@@ -2,9 +2,9 @@
 
 ## Project status
 
-S.H.I.E.L.D is an early prototype at design stage. No code has been written yet. It is not for production use.
+S.H.I.E.L.D is an early prototype, still being built. It is not for production use. Progress is recorded in [docs/build-log.html](docs/build-log.html).
 
-Contributions of code are welcome once the first code lands. Issues and comments on the design are welcome now. The design is in [docs/design-and-plan.html](docs/design-and-plan.html).
+Issues and comments on the design and the code are welcome now. For code changes, please open an issue first while the core is still being built. The design is in [docs/design-and-plan.html](docs/design-and-plan.html).
 
 ## Ground rules
 
@@ -25,10 +25,11 @@ GitHub-standard files, such as this one, are Markdown (.md). Every other documen
 
 ## Code conventions
 
-These are planned and are not yet in force, because there is no code yet.
+These apply to all code in this repository.
 
 - Python 3.12.
 - Standard library only.
+- Run the tests with `python3 -m unittest discover -s tests` before you send a change.
 
 ## Commits and pull requests
 

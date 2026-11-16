@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-No version has been released yet. S.H.I.E.L.D is an early prototype at design stage. No code has been written yet, and it is not for production use.
+No version has been released yet. S.H.I.E.L.D is an early prototype, still being built, and is not for production use.
 
 ## How to report a vulnerability
 

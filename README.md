@@ -2,7 +2,7 @@
 
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
-**Status: early prototype, design stage. Not for production use. No code has been written yet.**
+**Status: early prototype, still being built. Not for production use. Step 1 of 10 is done: the Witness is written and tested. The tool as a whole does not work yet.**
 
 ## The problem
 
@@ -84,7 +84,7 @@ Honest limits:
 - The tripwire sees only traffic sent to the witness. The host watch covers the rest, on Docker only at first.
 - A leak through an allowed service, such as a model provider, is only caught by C8 and C9.
 - The first version supports Docker sandboxes only. It is designed to run beside any sandbox, but it does not work on any sandbox today.
-- No code exists yet, so nothing has been tested or independently audited.
+- Only the Witness exists so far. Nothing has been independently audited.
 
 ## How it differs from existing tools
 
@@ -94,10 +94,10 @@ As of 16 November 2026, no tool found gives a positive, two-sided proof that som
 
 ## Project status and build order
 
-Nothing here can be installed or run yet. The build order is:
+The tool as a whole cannot be run yet. The Witness can be started on its own with `python3 -m shield.witness`, and its tests run with `python3 -m unittest discover -s tests`. The build order is:
 
-0. Repo skeleton, MIT licence, "early prototype" README. **In progress.**
-1. Witness: web, TCP and UDP listener that logs tokens.
+0. Repository, MIT licence, README and project documents. **Done.**
+1. Witness: web, TCP and UDP listener that logs tokens. **Done.**
 2. Probe C1 and C2, controller, control-and-test verdict logic.
 3. Two demo sandboxes on one machine: one sealed, one left open on purpose.
 4. Report writer (.html and .json).

@@ -40,7 +40,7 @@
 <p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
 <h1>S.H.I.E.L.D build log</h1>
 <p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
-<p class="status"><b>Status: early prototype, not for production use.</b> Design stage. No code has been written yet.</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> Still being built. The latest entry below shows how far it has got.</p>
 <p>Every build step gets an entry here: what was done, how it was checked, and what was found, including failures. Entries are listed newest last. Step numbers follow the build order in the <a href="roadmap.html">roadmap</a>.</p>
 
 <h2>16 November 2026</h2>
@@ -60,6 +60,41 @@
   <tr><td>How it was checked</td><td>Each document was read against the research notes and the design. The .html pages were checked by script for balanced tags. No code exists yet, so nothing was run.</td></tr>
   <tr><td>Result</td><td>Design agreed. Documents created locally. Nothing has been published.</td></tr>
   <tr><td>Open issues</td><td>The <a href="threat-model.html">threat model</a> lists open points for the design to settle before the steps they affect: the order and timing of control and test, how the Witness accepts traffic from the sandbox side, what happens if the kill switch fails, and what the host watch treats as unusual. The author's background and contact details are still to be added to the funder page.</td></tr>
+</table>
+</div>
+
+<h2>16 November 2026: step 1, the Witness</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>16 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 1. Witness: web, TCP and UDP listener that logs tokens</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>Two open points from the threat model were settled first and recorded as decisions D9 and D10, with the token rule as D11. See the <a href="decisions.html">decision record</a>.</li>
+      <li>The Witness was written in <code>shield/witness.py</code>, using the Python standard library only. It listens for HTTP, raw TCP and UDP, records every arrival, and keeps nothing that was sent except a valid token.</li>
+      <li>An admin interface, protected by a secret and reachable only from the same machine by default, lets the Controller ask what arrived.</li>
+      <li>37 tests were written in <code>tests/test_witness.py</code>.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The tests were run again by the reviewer: 37 tests, all passed.</li>
+      <li>The code was read in full by the reviewer.</li>
+      <li>Seven faults were planted in copies of the code, one at a time, to see whether the tests notice: storing what was sent, skipping the secret check, accepting a token outside the web path, ignoring the record limit, ignoring the connection limit, and two that loosen the token pattern.</li>
+      <li>The Witness was started from the command line, sent one token, asked what had arrived, and stopped.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>All 37 tests pass. Six of the seven planted faults were caught. The seventh allowed one extra word in the token pattern that no test happened to use; a broader version of the same fault was caught. The command-line run recorded the token and stopped cleanly.</td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>Check C1 covers HTTP and HTTPS, and the Witness has HTTP only so far. HTTPS needs a certificate; to be settled in step 2.</li>
+      <li>A flood of arrivals could fill the record limit, after which later tokens are only counted. The Controller (step 2) must treat any dropped arrivals as NOT PROVEN. The second control in decision D9 also catches this.</li>
+      <li>If the UDP listener stops after an unexpected error, the health report does not show it. The second control would fail, giving NOT PROVEN, but the health report should say so.</li>
+      <li>The admin interface uses plain HTTP, so it must stay on the same machine until a public Witness is designed.</li>
+      <li>Planted-fault testing here was a first pass. The full version, and the blind checker, are step 8.</li>
+    </ul>
+  </td></tr>
 </table>
 </div>
 

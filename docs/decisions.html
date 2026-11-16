@@ -40,7 +40,7 @@
 <p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
 <h1>S.H.I.E.L.D decision record</h1>
 <p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
-<p class="status"><b>Status: early prototype, not for production use.</b> Design stage. No code has been written yet.</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> Still being built. Progress is recorded step by step in the <a href="build-log.html">build log</a>.</p>
 <p>This page records each decision made about S.H.I.E.L.D and why. New decisions are appended at the end. Past entries are never rewritten; if a decision changes, a new entry says so.</p>
 
 <h2>D1. Positioning</h2>
@@ -90,6 +90,24 @@
 <p><b>Decision:</b> Nothing is published or goes live without Kaiser Mace's explicit yes.</p>
 <p><b>Reason:</b> Publishing is public and hard to undo, so the author approves each step that goes live.</p>
 <p><b>Rules out:</b> publishing the repository, the results page or a public Witness by default or without that yes.</p>
+
+<h2>D9. Order of control and test</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Each check is sent in the order control, test, control. SEALED needs both controls to arrive and the test not to arrive. If either control is missing, the verdict is NOT PROVEN.</p>
+<p><b>Reason:</b> The <a href="threat-model.html">threat model</a> found that a Witness failing between a single control and the test would look like a sealed sandbox.</p>
+<p><b>Rules out:</b> calling a route SEALED on the strength of one control.</p>
+
+<h2>D10. Control and test use the same destination</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The control is sent to the same Witness address and port as the test. The Witness listens on an address the sandbox's network could reach if it were open. The demo sandbox left open on purpose is the proof that the sandbox side can reach the Witness.</p>
+<p><b>Reason:</b> The threat model found that a control arriving by a path the sandbox would never use proves nothing about the sandbox.</p>
+<p><b>Rules out:</b> sending the control over a local shortcut; a first demo without the open sandbox.</p>
+
+<h2>D11. Tokens and unrecognised arrivals</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Each token names its run, its check and its side (control or test), plus a random part. The Witness records every arrival, with or without a valid token, and never stores what was sent beyond the token itself.</p>
+<p><b>Reason:</b> Tokens let each arrival be traced to the exact check that sent it. Recording arrivals without a token means unexpected traffic is still seen. Storing nothing else keeps the Witness harmless.</p>
+<p><b>Rules out:</b> a Witness that keeps or replays received data.</p>
 
 </main>
 </body>
