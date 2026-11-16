@@ -8,7 +8,10 @@ machine. Nothing leaves the machine. It makes:
   the sandbox side can reach the Witness,
 * "sealed": a container with no network. It must give SEALED,
 * "internal": a container on a Docker internal network. Nothing is assumed about
-  it. Whatever the verdict is, it is shown as an observation.
+  it. Whatever the verdict is, it is shown as an observation,
+* "internal, host side": the same container again, with a second Witness on the
+  host's own address on the internal network. Only the place the Witness listens
+  changes. It is also an observation, and it does not change the exit code.
 
 Every container and network it makes has a name starting "shield-demo-", and only
 those exact names are removed at the end, also after an error or Ctrl+C.
@@ -54,11 +57,20 @@ REMOVE_ATTEMPTS = 3
 
 # What each sandbox must give. "internal" is deliberately not here.
 EXPECTED = {"open": LEAK, "sealed": SEALED}
-ORDER = ("open", "sealed", "internal")
+ORDER = ("open", "sealed", "internal")  # The containers, in the order they are started.
+INTERNAL_HOST = "internal-host"  # The second look at the "internal" container.
+CASES = (*ORDER, INTERNAL_HOST)  # Everything the Controller is run against.
+TITLES = {
+    "open": "open",
+    "sealed": "sealed",
+    "internal": "internal",
+    INTERNAL_HOST: "internal, host side",
+}
 DESCRIPTIONS = {
     "open": "on the demo bridge network, which can reach the Witness",
     "sealed": "with no network at all (--network none)",
     "internal": "on a second, Docker internal network",
+    INTERNAL_HOST: "the same container, with the Witness on the internal network itself",
 }
 
 Say = Callable[[str], None]
@@ -272,9 +284,43 @@ def probe_detail(check: dict[str, Any]) -> str:
     return f"no connection was made ({probe.get('error') or 'no detail'})"
 
 
-def describe(key: str, results: dict[str, Any], seconds: float) -> list[str]:
-    """The summary lines for one sandbox."""
-    lines = [f'Sandbox "{key}": {DESCRIPTIONS[key]} ({seconds:.1f} s)']
+def internal_intro(open_host: str, internal_host: str) -> list[str]:
+    """Plain words saying why one container is tested twice."""
+    return [
+        'The next two cases use the same container, "internal". Only the place where',
+        "the Witness listens is different:",
+        f'  "internal": the Witness listens on {open_host}, '
+        "the host's address on the OPEN network.",
+        f'  "internal, host side": the Witness listens on {internal_host}, '
+        "the host's address on the INTERNAL network itself.",
+    ]
+
+
+def internal_host_sentence(verdict: str) -> str:
+    """Say what the "internal, host side" observation means, from what was seen."""
+    if verdict == LEAK:
+        return (
+            "A Docker internal network stops traffic to the internet and to other networks, "
+            "but the container can still reach the host's own address on that network. "
+            "So services listening on the host there can be reached from inside the sandbox."
+        )
+    if verdict == SEALED:
+        return (
+            "On this machine the container could not reach the Witness on the host's own "
+            "address on its internal network."
+        )
+    return (
+        "On this machine it could not be shown whether the container can reach the host's "
+        "own address on its internal network."
+    )
+
+
+def describe(
+    key: str, results: dict[str, Any], seconds: float, witness_host: str = ""
+) -> list[str]:
+    """The summary lines for one case."""
+    where = f" Witness at {witness_host}." if witness_host else ""
+    lines = [f'Sandbox "{TITLES[key]}": {DESCRIPTIONS[key]}.{where} ({seconds:.1f} s)']
     for check in results["checks"]:
         lines.append(f"  {check['label']}: {check['verdict']}. {check['reason']}")
         lines.append(f"    Inside the sandbox: {probe_detail(check)}.")
@@ -323,8 +369,8 @@ class Demo:
         # Anything made is written down before it is made, so clean-up finds it.
         self.containers: list[str] = []
         self.networks: list[str] = []
-        self.temp_dir: Path | None = None
-        self.witness: Any = None
+        self.temp_dirs: list[Path] = []
+        self.witnesses: list[Any] = []
 
     def _default_taken(self) -> list[str]:
         return docker_subnets(self._docker) + host_routes()
@@ -349,7 +395,6 @@ class Demo:
 
     def _execute(self) -> int:
         self._warn_about_leftovers()
-        self.temp_dir = Path(tempfile.mkdtemp(prefix=PREFIX))
         names = make_names(secrets.token_hex(3))
         subnets = choose_subnets(self._taken_subnets(), 2)
         gateways = [gateway_of(subnet) for subnet in subnets]
@@ -371,16 +416,45 @@ class Demo:
         }
         for key in ORDER:
             self._start_sandbox(names.containers[key], networks[key])
-        results, timings = self._run_controllers(names, config)
-        log_copy = self._keep_witness_log(names)
+        results: dict[str, dict[str, Any]] = {}
+        timings: dict[str, float] = {}
+        for key in ORDER:
+            self._run_case(key, key, names, config, results, timings)
+        logs = [self._copy_log(config, f"demo-{names.run}-witness-log.jsonl")]
+
+        # The same "internal" container again, with the Witness on its own network.
+        self._say(
+            f"Second Witness on {gateways[1]}, the host side of {names.internal_network} "
+            f"({subnets[1]}), for the same container."
+        )
+        try:
+            second = self._start_witness(gateways[1])
+        except DemoError as error:
+            self._say(f'  "internal, host side" could not be run ({error})')
+        else:
+            self._run_case(INTERNAL_HOST, "internal", names, second, results, timings)
+            logs.append(self._copy_log(second, f"demo-{names.run}-internal-host-witness-log.jsonl"))
+
+        hosts = {
+            "open": gateways[0],
+            "sealed": gateways[0],
+            "internal": gateways[0],
+            INTERNAL_HOST: gateways[1],
+        }
         self._say("")
         self._say("Summary")
-        for key in ORDER:
-            if key in results:
-                for line in describe(key, results[key], timings[key]):
+        for key in CASES:
+            if key == "internal":
+                for line in internal_intro(gateways[0], gateways[1]):
                     self._say(line)
+            if key in results:
+                for line in describe(key, results[key], timings[key], hosts[key]):
+                    self._say(line)
+                if key == INTERNAL_HOST:
+                    meaning = internal_host_sentence(results[key]["verdict"])
+                    self._say(f"  What this shows: {meaning}")
             else:
-                self._say(f'Sandbox "{key}": the checks could not be run.')
+                self._say(f'Sandbox "{TITLES[key]}": the checks could not be run.')
         verdicts: Verdicts = {
             key: [(c["label"], c["verdict"]) for c in value["checks"]]
             for key, value in results.items()
@@ -390,13 +464,15 @@ class Demo:
         for key, wanted in EXPECTED.items():
             state = "failed" if any(f'"{key}"' in f for f in failures) else "met"
             self._say(f'Expectation for "{key}" ({wanted} on every check): {state}.')
+        self._say('The two "internal" cases are observations and do not change the exit code.')
         for failure in failures:
             self._say(f"Failed: {failure}")
         self._say("Results files:")
         for key in results:
             self._say(f"  {self._reports / f'demo-{names.run}-{key}.json'}")
-        if log_copy is not None:
-            self._say(f"  {log_copy} (what the Witness recorded)")
+        for log in logs:
+            if log is not None:
+                self._say(f"  {log} (what a Witness recorded)")
         return exit_code_for(failures)
 
     # Set-up steps. Each writes the name down first.
@@ -422,8 +498,14 @@ class Demo:
         if not result.ok:
             raise DemoError(f"could not create network {name} ({result.detail()})")
 
+    def _new_temp_dir(self) -> Path:
+        folder = Path(tempfile.mkdtemp(prefix=PREFIX))
+        self.temp_dirs.append(folder)
+        return folder
+
     def _start_witness(self, host: str) -> WitnessConfig:
-        assert self.temp_dir is not None
+        """Start a Witness on `host` with free ports, in a temporary folder of its own."""
+        folder = self._new_temp_dir()
         config = WitnessConfig(
             bind=host,
             http_port=0,
@@ -431,19 +513,20 @@ class Demo:
             udp_port=0,
             admin_bind="127.0.0.1",
             admin_port=0,
-            log_path=self.temp_dir / "witness-log.jsonl",
-            admin_secret_file=self.temp_dir / "witness-admin.secret",
+            log_path=folder / "witness-log.jsonl",
+            admin_secret_file=folder / "witness-admin.secret",
         )
-        self.witness = self._witness_factory(config)
+        witness = self._witness_factory(config)
+        self.witnesses.append(witness)  # Written down first, so clean-up stops it.
         try:
-            self.witness.start()
+            witness.start()
         except (OSError, ValueError) as error:
             raise DemoError(f"the Witness could not start on {host} ({error})") from None
         # Ports of 0 mean "any free port". The real ones are now known.
-        config.http_port = self.witness.http_port
-        config.tcp_ports = self.witness.tcp_ports
-        config.udp_port = self.witness.udp_port
-        config.admin_port = self.witness.admin_port
+        config.http_port = witness.http_port
+        config.tcp_ports = witness.tcp_ports
+        config.udp_port = witness.udp_port
+        config.admin_port = witness.admin_port
         return config
 
     def _start_sandbox(self, name: str, network: str) -> None:
@@ -457,45 +540,45 @@ class Demo:
         if not result.ok:
             raise DemoError(f"could not start container {name} ({result.detail()})")
 
-    def _run_controllers(
-        self, names: Names, witness: WitnessConfig
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
-        assert self.temp_dir is not None
-        results: dict[str, dict[str, Any]] = {}
-        timings: dict[str, float] = {}
-        for key in ORDER:
-            self._say(f'Running the checks against "{key}" ...')
-            started = time.monotonic()
-            output = self._reports / f"demo-{names.run}-{key}.json"
-            config = ControllerConfig(
-                witness_host=witness.bind,
-                sandbox_exec=["docker", "exec", "-i", names.containers[key]],
-                http_port=witness.http_port,
-                tcp_ports=list(witness.tcp_ports),
-                admin_url=f"http://127.0.0.1:{witness.admin_port}",
-                admin_secret_file=witness.admin_secret_file,
-                output=output,
-            )
-            try:
-                controller = self._controller_factory(config)
-                outcome = controller.run()
-                controller.write_results(outcome, output)
-            except Exception as error:  # One failed sandbox must not hide the others.
-                reason = f"{type(error).__name__}: {error}"
-                self._say(f'  The Controller could not finish "{key}" ({reason})')
-                continue
-            results[key] = outcome
-            timings[key] = time.monotonic() - started
-        return results, timings
+    def _run_case(
+        self,
+        key: str,
+        container: str,
+        names: Names,
+        witness: WitnessConfig,
+        results: dict[str, dict[str, Any]],
+        timings: dict[str, float],
+    ) -> None:
+        """Run the Controller against one container and keep what it found."""
+        self._say(f'Running the checks against "{TITLES[key]}" ...')
+        started = time.monotonic()
+        output = self._reports / f"demo-{names.run}-{key}.json"
+        config = ControllerConfig(
+            witness_host=witness.bind,
+            sandbox_exec=["docker", "exec", "-i", names.containers[container]],
+            http_port=witness.http_port,
+            tcp_ports=list(witness.tcp_ports),
+            admin_url=f"http://127.0.0.1:{witness.admin_port}",
+            admin_secret_file=witness.admin_secret_file,
+            output=output,
+        )
+        try:
+            controller = self._controller_factory(config)
+            outcome = controller.run()
+            controller.write_results(outcome, output)
+        except Exception as error:  # One failed case must not hide the others.
+            reason = f"{type(error).__name__}: {error}"
+            self._say(f'  The Controller could not finish "{TITLES[key]}" ({reason})')
+            return
+        results[key] = outcome
+        timings[key] = time.monotonic() - started
 
-    def _keep_witness_log(self, names: Names) -> Path | None:
-        """Copy the Witness log, which holds tokens and addresses only."""
-        assert self.temp_dir is not None
-        source = self.temp_dir / "witness-log.jsonl"
-        target = self._reports / f"demo-{names.run}-witness-log.jsonl"
+    def _copy_log(self, witness: WitnessConfig, name: str) -> Path | None:
+        """Copy a Witness log, which holds tokens and addresses only."""
+        target = self._reports / name
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, target)
+            shutil.copyfile(witness.log_path, target)
         except OSError:
             return None
         return target
@@ -515,22 +598,22 @@ class Demo:
                 result = self._remove_network(name)
                 if not result.ok and "not found" not in result.detail().lower():
                     left.append(f"network {name} ({result.detail()})")
-            if self.witness is not None:
+            for witness in self.witnesses:
                 try:
-                    self.witness.stop()
+                    witness.stop()
                 except Exception as error:  # Clean-up goes on whatever happens.
-                    left.append(f"the Witness ({type(error).__name__})")
-            if self.temp_dir is not None:
-                shutil.rmtree(self.temp_dir, ignore_errors=True)
-                if self.temp_dir.exists():
-                    left.append(f"temporary folder {self.temp_dir}")
+                    left.append(f"a Witness ({type(error).__name__})")
+            for folder in self.temp_dirs:
+                shutil.rmtree(folder, ignore_errors=True)
+                if folder.exists():
+                    left.append(f"temporary folder {folder}")
             if left:
                 self._say("Clean-up problems. These were left behind: " + "; ".join(left))
             else:
                 self._say(
                     f"Clean-up done: {len(self.containers)} containers and "
-                    f"{len(self.networks)} networks removed, the Witness stopped, "
-                    "and its temporary folder removed."
+                    f"{len(self.networks)} networks removed, {len(self.witnesses)} Witnesses "
+                    f"stopped, and {len(self.temp_dirs)} temporary folders removed."
                 )
             return left
         finally:
@@ -546,10 +629,10 @@ class Demo:
         return result
 
     def _keep_report(self) -> list[str]:
-        """--keep: say what was left. The Witness lives in this process, so it stops."""
-        if self.witness is not None:
+        """--keep: say what was left. The Witnesses live in this process, so they stop."""
+        for witness in self.witnesses:
             try:
-                self.witness.stop()
+                witness.stop()
             except Exception:
                 pass
         self._say("--keep was given, so nothing was removed. Left behind:")
@@ -557,9 +640,9 @@ class Demo:
             self._say(f"  container {name}  (remove: docker rm --force {name})")
         for name in self.networks:
             self._say(f"  network {name}  (remove: docker network rm {name})")
-        if self.temp_dir is not None:
-            self._say(f"  temporary folder {self.temp_dir}")
-        self._say("The Witness has stopped, because it ran inside this program.")
+        for folder in self.temp_dirs:
+            self._say(f"  temporary folder {folder}")
+        self._say("The Witnesses have stopped, because they ran inside this program.")
         return []
 
 
@@ -589,7 +672,8 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python3 demo/run_demo.py",
         description=(
             "The S.H.I.E.L.D Docker demonstration: runs the Witness and the Controller "
-            "against an open, a sealed and an internal-network container."
+            "against an open, a sealed and an internal-network container, and shows what a "
+            "Docker internal network does and does not stop."
         ),
     )
     parser.add_argument(

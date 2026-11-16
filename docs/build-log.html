@@ -182,6 +182,37 @@
 </table>
 </div>
 
+<h2>16 November 2026: step 3b, the internal-network case</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>16 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 3b. Add the internal-network finding to the demonstration</td></tr>
+  <tr><td>What was done</td><td>The demonstration gained a fourth case, "internal, host side". It uses the same container as the "internal" case. The only difference is where the Witness listens: on the host's own address on the internal network, in place of the host's address on the open network. A second Witness is started for it and stopped afterwards.</td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The reviewer ran the demonstration and read its output.</li>
+      <li>The full test suite was run again by the reviewer: 165 tests, all passed.</li>
+      <li>The reviewer checked that no demo container, network or temporary folder was left behind.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>"open": LEAK. "sealed": SEALED. Both as expected.</li>
+      <li>"internal", Witness on the open network's host address: SEALED.</li>
+      <li>"internal, host side", Witness on the internal network's host address: LEAK on both checks.</li>
+      <li>So on this machine, with Docker 29.5.2, a Docker internal network stops traffic to the internet and to other networks, but the container can still reach the host's own address on that network. The earlier finding is now repeated by the reviewer and can be repeated by anyone with <code>python3 demo/run_demo.py</code>.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>This was seen on one machine and one Docker version. It has not been checked against Docker's own documentation or on other set-ups.</li>
+      <li>The two internal cases are printed as observations and do not affect whether the demonstration passes. Once check C11 (host doors) is built, this should become a proper check with a verdict of its own.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

@@ -11,4 +11,5 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Witness now reports a random identifier per start, so a restart during a run is detected.
 - Design decisions D12 to D19 recorded.
 - Docker demonstration added (`demo/run_demo.py`), with tests: an open, a sealed and a Docker internal sandbox.
+- Demonstration now includes a fourth case showing that a container on a Docker internal network can still reach the host's own address on that network.
 - Design decisions D9 to D11 recorded: order of control and test, shared destination, tokens.
