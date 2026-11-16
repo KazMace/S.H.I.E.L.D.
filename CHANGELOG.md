@@ -10,4 +10,5 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Probe and Controller added (`shield/probe.py`, `shield/controller.py`), with tests. Checks C1 (plain HTTP) and C2 work end to end.
 - Witness now reports a random identifier per start, so a restart during a run is detected.
 - Design decisions D12 to D19 recorded.
+- Docker demonstration added (`demo/run_demo.py`), with tests: an open, a sealed and a Docker internal sandbox.
 - Design decisions D9 to D11 recorded: order of control and test, shared destination, tokens.

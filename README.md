@@ -2,7 +2,7 @@
 
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
-**Status: early prototype, still being built. Not for production use. Steps 1 and 2 of 10 are done: the Witness, the Probe and the Controller are written and tested, and two checks (C1 over plain HTTP, and C2) work end to end. It has not yet been run against a real container sandbox.**
+**Status: early prototype, still being built. Not for production use. Steps 1 to 3 of 10 are done: the Witness, the Probe and the Controller are written and tested, and two checks (C1 over plain HTTP, and C2) work end to end against real Docker containers on one machine.**
 
 ## The problem
 
@@ -99,7 +99,7 @@ The Witness is started with `python3 -m shield.witness` and a run is made with `
 0. Repository, MIT licence, README and project documents. **Done.**
 1. Witness: web, TCP and UDP listener that logs tokens. **Done.**
 2. Probe C1 and C2, controller, control-and-test verdict logic. **Done** (HTTPS half of C1 moves to step 5).
-3. Two demo sandboxes on one machine: one sealed, one left open on purpose.
+3. Two demo sandboxes on one machine: one sealed, one left open on purpose. **Done.** Run it with `python3 demo/run_demo.py` (needs Docker and the `python:3.12-alpine` image).
 4. Report writer (.html and .json).
 5. Checks C4, C5, C8, C11, C12.
 6. Heartbeat, tripwire and host watch.

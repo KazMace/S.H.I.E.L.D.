@@ -74,6 +74,11 @@
 <h3>Sevorix Lite and Litmus</h3>
 <p>Both block actions at run time. They enforce rather than verify. Enforcement and verification are complementary layers of defence in depth.</p>
 
+<h3>Older network testing tools</h3>
+<p>Tools that test which outbound connections a network allows have existed for many years, for example <a href="https://trustedsec.com/resources/tools/egressbuster">EgressBuster</a> (2012) and <a href="https://github.com/Cyberisltd/Egresser">Egresser</a>. The basic method S.H.I.E.L.D uses, sending traffic to a listener you own and seeing what arrives, is not new. What S.H.I.E.L.D adds is the discipline around it for AI agent testing: a control before and after every test, a NOT PROVEN verdict when the check itself cannot be trusted, checks that repeat during a run, a kill switch and a plain-English report. Only search results and project pages were read for these tools on 16 November 2026.</p>
+<h3>Sandboxes from large vendors</h3>
+<p><a href="https://github.com/NVIDIA/OpenShell">NVIDIA OpenShell</a> (Apache-2.0) is an open-source runtime that places each agent in a sandbox and enforces which networks it may reach. It builds and enforces a sandbox. S.H.I.E.L.D is designed to check, from outside, that a sandbox such as this is sealed as set up. Only its repository description and press coverage were read.</p>
+
 <h2>4. The gap</h2>
 <p>No tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English.</p>
 <p>"No tool found" means no tool was found in this review. It does not mean none exists.</p>

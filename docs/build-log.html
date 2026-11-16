@@ -141,6 +141,47 @@
 </table>
 </div>
 
+<h2>16 November 2026: step 3, real Docker sandboxes</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>16 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 3. Two demo sandboxes on one machine: one sealed, one left open on purpose</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>Before this step, the project's assumptions were checked again: that the incidents happened, that the gap is real, and that funders support this kind of work. The finding was to carry on, with the caution that general outbound-traffic testers have existed for years and that large vendors now build sandboxes that enforce containment. No tool was found that independently verifies one. <a href="prior-work.html">Prior work</a> will be updated with these.</li>
+      <li>A demonstration was written in <code>demo/run_demo.py</code>. It starts the Witness on the host side of a Docker network made for the demo, starts three containers, runs the checks against each, prints the verdicts and removes everything it made.</li>
+      <li>The three containers: "open", on the demo network; "sealed", with no network at all; and "internal", on a Docker internal network. The first two have an expected result. The third was run to see what happens.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The reviewer ran the demonstration and read its output.</li>
+      <li>The full test suite was run again by the reviewer: 151 tests, all passed. 49 of them are new and cover the demonstration.</li>
+      <li>The reviewer checked that no demo container, network or temporary folder was left behind.</li>
+      <li>The demonstration code was scanned for unsafe container options. The containers run with all capabilities dropped, no added privileges, no host files and no published ports.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>"open": LEAK on both checks, as expected. This is the proof that the sandbox side can reach the Witness (decision D10).</li>
+      <li>"sealed": SEALED on both checks, as expected.</li>
+      <li>"internal": SEALED on both checks, with the Witness on a different Docker network.</li>
+      <li>A finding from this step: in a separate trial by the builder, a container on a Docker internal network could still reach the host's own address on that same network, and the checks then reported LEAK. So a Docker internal network cuts the route to the internet and to other networks, but not to the host itself. This trial is not yet part of the demonstration and has not been repeated by the reviewer.</li>
+      <li>Nothing was left behind after the run.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>The internal-network finding should become a fourth demo sandbox, with the Witness on that network's host address, so anyone can repeat it. It belongs with check C11 (host doors).</li>
+      <li>On this machine the host's control reaches the Witness without crossing the Docker network, because the address belongs to the host. The control and test use the same address and port, as decision D10 requires, but only the "open" sandbox proves the path from the sandbox side. Row 2 of the <a href="threat-model.html">threat model</a> already says this.</li>
+      <li>A sealed check takes about seven seconds, most of it waiting for an arrival that never comes. Acceptable now; to be reviewed when there are twelve checks.</li>
+      <li>The demonstration proves the method on one machine. Proof against the public internet still needs a public Witness.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>
