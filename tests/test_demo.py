@@ -425,6 +425,46 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertIn("Clean-up done", harness.text)
         self.assertIn("observation", harness.text)
 
+    def test_each_case_gets_a_report_next_to_its_results_and_it_is_listed(self) -> None:
+        harness = Harness(self)
+        self.assertEqual(harness.demo.run(), 0)
+        reports = sorted(harness.reports.glob("demo-*.html"))
+        self.assertEqual(len(reports), 4)
+        run = reports[0].name.split("-")[1]
+        for case in ("open", "sealed", "internal", "internal-host"):
+            report = harness.reports / f"demo-{run}-{case}.html"
+            self.assertTrue(report.is_file(), report)
+            self.assertTrue(report.with_suffix(".json").is_file())
+            self.assertIn(f"  {report}", harness.output)
+        page = (harness.reports / f"demo-{run}-open.html").read_text(encoding="utf-8")
+        self.assertIn("<h2>What this report does not prove</h2>", page)
+        text = harness.text
+        self.assertLess(text.index("Results files:"), text.index("Reports (open in a web browser):"))
+        # The reports are listed in the same order as the results files.
+        listed = [line.strip() for line in harness.output if line.strip().endswith(".html")]
+        self.assertEqual(
+            [Path(path).name for path in listed],
+            [f"demo-{run}-{case}.html" for case in ("open", "sealed", "internal", "internal-host")],
+        )
+
+    def test_a_report_that_cannot_be_written_is_said_and_changes_nothing_else(self) -> None:
+        harness = Harness(self)
+        with mock.patch("demo.run_demo.write_report", side_effect=OSError("planted")):
+            self.assertEqual(harness.demo.run(), 0)
+        self.assertEqual(len(list(harness.reports.glob("demo-*.html"))), 0)
+        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 4)
+        self.assertEqual(harness.text.count("could not be written (OSError)"), 4)
+        self.assertNotIn("Reports (open in a web browser):", harness.text)
+        harness.all_stopped_and_gone(self, 2)
+
+    def test_a_case_that_did_not_finish_gets_no_report(self) -> None:
+        def factory(config: Any) -> Any:
+            raise OSError("planted")
+
+        harness = Harness(self, controller_factory=factory)
+        harness.demo.run()
+        self.assertEqual(list(harness.reports.glob("*.html")), [])
+
     def test_the_witness_binds_to_the_demo_gateway_not_loopback_or_everywhere(self) -> None:
         harness = Harness(self)
         harness.demo.run()
@@ -687,6 +727,10 @@ class EndToEndTests(unittest.TestCase):
             reports = Path(folder) / "reports"
             self.assertEqual(len(list(reports.glob("demo-*-*.json"))), 4)
             self.assertEqual(len(list(reports.glob("demo-*-internal-host.json"))), 1)
+            self.assertEqual(len(list(reports.glob("demo-*-*.html"))), 4)
+            self.assertEqual(len(list(reports.glob("demo-*-internal-host.html"))), 1)
+            for report in reports.glob("demo-*-*.html"):
+                self.assertIn(f"  {report}", output)
             self.assertEqual(len(list(reports.glob("demo-*-witness-log.jsonl"))), 2)
 
 

@@ -42,6 +42,7 @@ from typing import Any, Callable, Iterable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from shield.controller import LEAK, SEALED, Controller, ControllerConfig  # noqa: E402
+from shield.report import default_report_path, write_report  # noqa: E402
 from shield.witness import Witness, WitnessConfig  # noqa: E402
 
 PREFIX = "shield-demo-"
@@ -371,6 +372,7 @@ class Demo:
         self.networks: list[str] = []
         self.temp_dirs: list[Path] = []
         self.witnesses: list[Any] = []
+        self.report_paths: dict[str, Path] = {}  # case -> the report written for it
 
     def _default_taken(self) -> list[str]:
         return docker_subnets(self._docker) + host_routes()
@@ -473,6 +475,11 @@ class Demo:
         for log in logs:
             if log is not None:
                 self._say(f"  {log} (what a Witness recorded)")
+        if self.report_paths:
+            self._say("Reports (open in a web browser):")
+            for key in results:
+                if key in self.report_paths:
+                    self._say(f"  {self.report_paths[key]}")
         return exit_code_for(failures)
 
     # Set-up steps. Each writes the name down first.
@@ -572,6 +579,14 @@ class Demo:
             return
         results[key] = outcome
         timings[key] = time.monotonic() - started
+        report = default_report_path(output)
+        try:
+            write_report(outcome, report, output)
+        except Exception as error:  # A missing report must not hide the verdicts.
+            reason = type(error).__name__
+            self._say(f'  The report for "{TITLES[key]}" could not be written ({reason})')
+        else:
+            self.report_paths[key] = report
 
     def _copy_log(self, witness: WitnessConfig, name: str) -> Path | None:
         """Copy a Witness log, which holds tokens and addresses only."""

@@ -157,6 +157,18 @@
 <p><b>Reason:</b> Otherwise the overall verdict could be SEALED with check C2 never run.</p>
 <p><b>Rules out:</b> an overall SEALED from a run that left out a planned check.</p>
 
+<h2>D20. The report re-checks the results before showing a verdict</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The report works out the overall verdict again from the individual checks. If that differs from the verdict in the results file, if a check carries a verdict the report does not know, or if a check says SEALED while its own evidence says otherwise, the report shows NOT PROVEN with a visible warning.</p>
+<p><b>Reason:</b> A results file could be damaged or altered. The page people read must never show a better result than the evidence supports.</p>
+<p><b>Rules out:</b> a report that simply repeats whatever verdict a file contains.</p>
+
+<h2>D21. Every report says what it does not prove</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Every report carries a fixed section on what it does not prove, including a list of the planned checks that are not built yet and so were not checked. Nothing in a results file can shorten or remove it. Everything taken from a results file is treated as untrusted text and shown as plain text only.</p>
+<p><b>Reason:</b> A reader who sees SEALED must also see its limits on the same page. Some of the text in a results file comes from inside the sandbox and must not be able to change how the page behaves.</p>
+<p><b>Rules out:</b> a report without its limits; scripts or links built from results data.</p>
+
 </main>
 </body>
 </html>

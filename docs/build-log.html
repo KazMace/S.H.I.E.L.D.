@@ -213,6 +213,48 @@
 </table>
 </div>
 
+<h2>16 November 2026: step 4, the report</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>16 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 4. Report writer (.html and .json)</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The report writer was written in <code>shield/report.py</code>. It turns a results file into one self-contained page: the verdict in words, a table with one row per check, what was tested, what the report does not prove, the evidence, and how to repeat the run.</li>
+      <li>The Controller and the demonstration now write a report beside every results file.</li>
+      <li>Decisions D20 and D21 were recorded in the <a href="decisions.html">decision record</a>.</li>
+      <li>Two sample reports from a real demonstration run were added: <a href="sample-report-sealed.html">sealed</a> and <a href="sample-report-leak.html">leak found</a>.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The full test suite was run again by the reviewer: 243 tests, all passed. 78 are new.</li>
+      <li>The reviewer read the text of a real report from the demonstration.</li>
+      <li>The reviewer filled every text field of a real results file with hostile web code and checked the page.</li>
+      <li>The reviewer changed a results file to claim SEALED over checks that said LEAK and checked the page.</li>
+      <li>The builder switched the text safety off in a copy to confirm the tests notice.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>All 243 tests pass.</li>
+      <li>The hostile code appeared only as harmless visible text: no script, image or link was created from it.</li>
+      <li>The forged file was shown as NOT PROVEN with a warning.</li>
+      <li>With the text safety switched off, 23 tests failed, so the tests do catch it.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>The pages have not yet been looked at in a web browser by the reviewer, so layout and colours are unchecked by eye.</li>
+      <li>The evidence section lists the Witness's records as plain "name: value" lines. Accurate, but not easy for a lay reader.</li>
+      <li>The report has no timeline or kill events yet, because nothing is watched during a run until steps 6 and 7.</li>
+      <li>The sample reports show private addresses from the demonstration network on the author's machine. They identify nothing outside it.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

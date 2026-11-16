@@ -1063,6 +1063,43 @@ class CommandLineTests(ControllerTestCase):
                 self.assertNotIn("Overall", out)
                 self.assertFalse((self.tmp / "cli.json").exists())
 
+    def test_k_writes_the_report_beside_the_results_and_prints_its_path(self) -> None:
+        code, out, err = self.run_main(self.cli_args("env"))
+        self.assertEqual((code, err), (1, ""))
+        report = self.tmp / "cli.html"
+        lines = out.splitlines()
+        self.assertEqual(lines[4], f"Results: {self.tmp / 'cli.json'}")
+        self.assertEqual(lines[5], f"Report: {report}")
+        self.assertEqual(len(lines), 6)
+        page = report.read_text(encoding="utf-8")
+        self.assertIn('<p class="word">LEAK FOUND</p>', page)
+        self.assertIn("<code>cli.json</code>", page)
+        self.assertNotIn(self.witness.admin_secret, page)
+
+    def test_k_a_report_that_cannot_be_written_does_not_change_the_exit_code(self) -> None:
+        (self.tmp / "cli.html").mkdir()  # A folder is in the way.
+        code, out, err = self.run_main(self.cli_args("env"))
+        self.assertEqual(code, 1)
+        self.assertIn("Overall: LEAK", out)
+        self.assertIn(f"Results: {self.tmp / 'cli.json'}", out)
+        self.assertNotIn("Report:", out)
+        self.assertIn("S.H.I.E.L.D Controller: could not write the report", err)
+        self.assertTrue((self.tmp / "cli.json").is_file())
+        for error in (OSError("planted"), ValueError("planted"), RuntimeError("planted")):
+            with self.subTest(error=type(error).__name__):
+                with mock.patch("shield.report.write_report", side_effect=error):
+                    code, out, err = self.run_main(self.cli_args("false"))
+                self.assertEqual(code, 2)
+                self.assertNotIn("Report:", out)
+                self.assertIn("could not write the report", err)
+
+    def test_k_a_results_file_ending_in_html_is_not_overwritten(self) -> None:
+        results = self.tmp / "results.html"
+        code, out, _ = self.run_main(self.cli_args("env", **{"--output": str(results)}))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(results.read_text(encoding="utf-8"))["verdict"], LEAK)
+        self.assertIn(f"Report: {self.tmp / 'results.report.html'}", out)
+
     def test_k_runs_as_a_module(self) -> None:
         completed = subprocess.run(
             [sys.executable, "-m", "shield.controller", *self.cli_args("false")],

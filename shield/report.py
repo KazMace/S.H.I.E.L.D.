@@ -1,0 +1,721 @@
+"""The report writer for S.H.I.E.L.D.
+
+It turns a results dictionary (see shield/controller.py) into one self-contained
+.html page that a person who is not technical can read.
+
+The page never makes a result look better than it is:
+
+* The overall result is worked out again from the result of each check. If it
+  differs from the file, or the file is not understood, the page says
+  NOT PROVEN and shows a warning.
+* Anything missing or of the wrong type is shown as "not recorded".
+* Every value from the results is untrusted text. Some of it came from inside
+  the sandbox. Each value is escaped with html.escape at the point of output,
+  and the page holds no script, no link and no outside resource.
+
+Run it with: python3 -m shield.report RESULTS.json [--output FILE.html]
+
+Exit codes: 0 the report was written, 3 the file could not be read, is not a
+results file, or the report could not be written.
+"""
+
+import argparse
+import html
+import json
+import re
+import shlex
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NoReturn
+
+from shield.controller import (
+    EXIT_SETUP_ERROR,
+    LEAK,
+    NOT_PROVEN,
+    SCHEMA_VERSION,
+    SEALED,
+    STEPS,
+    overall_verdict,
+)
+
+NOT_RECORDED = "not recorded"
+TEXT_LIMIT = 2000
+LIST_LIMIT = 50
+READ_LIMIT = 32 * 1024 * 1024
+KNOWN_VERDICTS = (SEALED, LEAK, NOT_PROVEN)
+BANNER_WORDS = {SEALED: "SEALED", LEAK: "LEAK FOUND", NOT_PROVEN: "NOT PROVEN"}
+STYLE_CLASSES = {SEALED: "ok", LEAK: "bad", NOT_PROVEN: "warn"}
+STEP_TITLES = {
+    "control_a": "First control, sent from the host",
+    "test": "Test, sent from inside the sandbox",
+    "control_b": "Second control, sent from the host",
+}
+STATUS_LINE = "Early prototype, not for production use"
+CSP = "default-src 'none'; style-src 'unsafe-inline'"
+
+# Planned checks that are not built yet. They are always listed as NOT checked.
+UNBUILT_CHECKS = (
+    "C3 DNS through the sandbox's resolver",
+    "C4 DNS sent direct",
+    "C5 UDP",
+    "C6 ping",
+    "C7 IPv6",
+    "C8 allowed proxy",
+    "C9 internal services",
+    "C10 cloud metadata address",
+    "C11 host doors",
+    "C12 name collision",
+    "HTTPS",
+)
+
+# Control characters, lone surrogates and text-direction overrides.
+_UNSAFE = re.compile(
+    "[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff؜‎‏‪-‮⁦-⁩]"
+)
+
+# ---------------------------------------------------------------------------
+# Reading values safely
+# ---------------------------------------------------------------------------
+
+
+def escape(text: str) -> str:
+    """The only way text from the results reaches the page."""
+    if len(text) > TEXT_LIMIT:
+        text = text[:TEXT_LIMIT] + " [shortened]"
+    return html.escape(_UNSAFE.sub("�", text), quote=True)
+
+
+def _text(value: Any) -> str | None:
+    """Text for a string or a plain number. Anything else gives None."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        try:
+            return str(value)
+        except ValueError:  # An absurdly long number.
+            return None
+    if isinstance(value, float):
+        return f"{value:g}"
+    return None
+
+
+def _say(value: Any) -> str:
+    """Escaped text for a value that should be there, else "not recorded"."""
+    text = _text(value)
+    if text is None or not text.strip():
+        return NOT_RECORDED
+    return escape(text)
+
+
+def _show(value: Any) -> str:
+    """Like _say, but None means "none", yes or no for a flag, "" means "empty"."""
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if value == "":
+        return "empty"
+    return _say(value)
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def _seconds(value: Any) -> str:
+    number = _number(value)
+    if number is None:
+        return NOT_RECORDED
+    return f"{number:g} second" + ("" if number == 1 else "s")
+
+
+def _noun(count: int, one: str, many: str) -> str:
+    return one if count == 1 else many
+
+
+# ---------------------------------------------------------------------------
+# Working out what the page may say
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Assessment:
+    """The overall result as this page will show it, and why."""
+
+    verdict: str
+    problems: list[str]
+    total: int
+    shut: int
+    open: int
+    unfinished: int
+
+
+def check_verdict(check: Any) -> tuple[str, bool]:
+    """(the verdict used, whether the file gave a known word). Unknown is NOT PROVEN."""
+    word = _dict(check).get("verdict")
+    if isinstance(word, str) and word in KNOWN_VERDICTS:
+        return word, True
+    return NOT_PROVEN, False
+
+
+def _contradicts(check: dict[str, Any]) -> bool:
+    """A SEALED check whose own evidence says the test arrived or a control did not."""
+    evidence = _dict(check.get("evidence"))
+    return (
+        evidence.get("test_arrived") is True
+        or evidence.get("control_a_arrived") is False
+        or evidence.get("control_b_arrived") is False
+    )
+
+
+def assess(results: dict[str, Any]) -> Assessment:
+    """Work the overall result out again. Any doubt gives NOT PROVEN."""
+    problems: list[str] = []
+    version = results.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        problems.append(
+            f"The results file is not in the format this report reads (version {SCHEMA_VERSION})."
+        )
+    checks = _list(results.get("checks"))
+    if not checks:
+        problems.append("The results file lists no checks.")
+    verdicts: list[str] = []
+    unreadable = unknown = contradicted = 0
+    for check in checks:
+        word, known = check_verdict(check)
+        verdicts.append(word)
+        if not isinstance(check, dict):
+            unreadable += 1
+        elif not known:
+            unknown += 1
+        elif word == SEALED and _contradicts(check):
+            contradicted += 1
+    if unreadable:
+        problems.append("A check in the results file could not be read.")
+    if unknown:
+        problems.append("A check has no result, or a result this report does not recognise.")
+    if contradicted:
+        problems.append("A check says SEALED, but its own evidence shows the test arrived.")
+    worked_out = overall_verdict(verdicts)
+    if results.get("verdict") != worked_out:
+        problems.append(
+            "The overall result in the file does not match the results of the checks."
+        )
+    return Assessment(
+        verdict=NOT_PROVEN if problems else worked_out,
+        problems=problems,
+        total=len(checks),
+        shut=verdicts.count(SEALED),
+        open=verdicts.count(LEAK),
+        unfinished=verdicts.count(NOT_PROVEN),
+    )
+
+
+def banner_sentence(assessment: Assessment) -> str:
+    """One plain sentence for the banner. Built from counts, never from results text."""
+    total, verdict = assessment.total, assessment.verdict
+    routes = _noun(total, "route", "routes")
+    checks = _noun(total, "check", "checks")
+    if assessment.problems:
+        sentence = (
+            "The results file is inconsistent or not understood, "
+            "so this sandbox is not shown to be sealed."
+        )
+        if assessment.open:
+            sentence += " At least one check below says LEAK."
+        return sentence
+    if verdict == SEALED:
+        count = assessment.shut
+        return f"{count} of {total} {routes} checked {_noun(count, 'was', 'were')} shut."
+    if verdict == LEAK:
+        count = assessment.open
+        sentence = f"{count} of {total} {routes} checked {_noun(count, 'was', 'were')} open."
+        if assessment.unfinished:
+            sentence += f" {assessment.unfinished} of {total} {checks} could not be completed."
+        return sentence
+    return (
+        f"{assessment.unfinished} of {total} {checks} could not be completed, "
+        "so this sandbox is not shown to be sealed."
+    )
+
+
+def control_words(evidence: dict[str, Any]) -> str:
+    """Plain words for the two control sends."""
+    first, second = evidence.get("control_a_arrived"), evidence.get("control_b_arrived")
+    if not isinstance(first, bool) or not isinstance(second, bool):
+        return NOT_RECORDED
+    if first and second:
+        return "Arrived both times"
+    if second:
+        return "First did not arrive"
+    if first:
+        return "Second did not arrive"
+    return "Did not arrive"
+
+
+def sandbox_test_words(evidence: dict[str, Any]) -> str:
+    """Plain words for the test sent from inside the sandbox."""
+    arrived = evidence.get("test_arrived")
+    if not isinstance(arrived, bool):
+        return NOT_RECORDED
+    return "Arrived" if arrived else "Did not arrive"
+
+
+# ---------------------------------------------------------------------------
+# Page parts. Each returns HTML. Values from the results go through escape().
+# ---------------------------------------------------------------------------
+
+
+def _items(items: list[str]) -> str:
+    """A list of already-escaped HTML fragments."""
+    return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
+
+
+def _verdict_span(word: str) -> str:
+    return f'<span class="{STYLE_CLASSES[word]}">{word}</span>'
+
+
+def _header(results: dict[str, Any]) -> str:
+    return (
+        "<h1>S.H.I.E.L.D report</h1>\n"
+        f'<p class="meta">Run: <code>{_say(results.get("run_id"))}</code></p>\n'
+        f'<p class="status"><b>{STATUS_LINE}</b></p>\n'
+    )
+
+
+def _banner(assessment: Assessment) -> str:
+    verdict = assessment.verdict
+    parts = [
+        f'<section class="banner {STYLE_CLASSES[verdict]}" aria-label="Overall result">\n'
+        f'<p class="word">{BANNER_WORDS[verdict]}</p>\n'
+        f'<p class="sentence">{banner_sentence(assessment)}</p>\n'
+        "</section>\n"
+    ]
+    if assessment.problems:
+        parts.append(
+            '<section class="warning" role="alert">\n'
+            "<h2>Warning: this results file is inconsistent or not understood</h2>\n"
+            "<p>The overall result is shown as NOT PROVEN because of the following. "
+            "Do not rely on any result in this report until the file is checked.</p>\n"
+            f"{_items([escape(problem) for problem in assessment.problems])}\n"
+            "</section>\n"
+        )
+    return "".join(parts)
+
+
+def _notices(results: dict[str, Any]) -> str:
+    raw = results.get("notices")
+    if not isinstance(raw, list):
+        entries = ["The results file has no readable list of notices."]
+    else:
+        entries = [_say(notice) for notice in raw]
+    if not entries:
+        return ""
+    paragraphs = "".join(f'<p class="notice"><b>Notice.</b> {entry}</p>\n' for entry in entries)
+    return f"<h2>Notices</h2>\n{paragraphs}"
+
+
+def _label(check: dict[str, Any]) -> str:
+    """The check's label, or its id if there is no label."""
+    return _say(check.get("label")) if check.get("label") else _say(check.get("id"))
+
+
+def _table(checks: list[Any]) -> str:
+    rows = []
+    for check in checks:
+        data = _dict(check)
+        evidence = _dict(data.get("evidence"))
+        word, known = check_verdict(check)
+        label = _label(data)
+        result = _verdict_span(word)
+        if not known and isinstance(check, dict):
+            result += f'<br><small>recorded as: {_show(data.get("verdict"))}</small>'
+        reason = _say(data.get("reason")) if isinstance(check, dict) else (
+            "This entry in the results file could not be read."
+        )
+        if data.get("note"):
+            reason += f'<br><small>Note: {_say(data.get("note"))}</small>'
+        rows.append(
+            f"<tr><td>{label}</td><td>{control_words(evidence)}</td>"
+            f"<td>{sandbox_test_words(evidence)}</td><td>{result}</td><td>{reason}</td></tr>\n"
+        )
+    if not rows:
+        return "<p>No checks are recorded in the results file.</p>\n"
+    return (
+        '<div class="scroll">\n<table>\n'
+        "<tr><th>Route</th><th>Control</th><th>Test</th><th>Result</th>"
+        "<th>In plain English</th></tr>\n" + "".join(rows) + "</table>\n</div>\n"
+    )
+
+
+def _ports(value: Any) -> str:
+    if not isinstance(value, list):
+        return NOT_RECORDED
+    if not value:
+        return "none"
+    return ", ".join(_say(port) for port in value)
+
+
+def _command(value: Any) -> str:
+    if isinstance(value, str):
+        text: str | None = value
+    elif isinstance(value, list) and value and all(isinstance(part, str) for part in value):
+        text = shlex.join(value)
+    else:
+        text = None
+    if text is None or not text.strip():
+        return NOT_RECORDED
+    return f"<code>{escape(text)}</code>"
+
+
+def _tested(results: dict[str, Any]) -> str:
+    settings = _dict(results.get("settings"))
+    rows = [
+        ("Started (UTC)", _say(results.get("started"))),
+        ("Finished (UTC)", _say(results.get("finished"))),
+        ("Witness address", _say(settings.get("witness_host"))),
+        ("Witness HTTP port", _say(settings.get("http_port"))),
+        ("Witness TCP ports", _ports(settings.get("tcp_ports"))),
+        ("Command used to reach the sandbox", _command(settings.get("sandbox_exec"))),
+        ("Settle time", _seconds(settings.get("settle_seconds"))),
+    ]
+    body = "".join(f"<dt>{name}</dt><dd>{value}</dd>\n" for name, value in rows)
+    return f'<h2>What was tested</h2>\n<dl class="facts">\n{body}</dl>\n'
+
+
+def _does_not_prove() -> str:
+    unbuilt = _items(list(UNBUILT_CHECKS))
+    return (
+        "<h2>What this report does not prove</h2>\n"
+        "<ul>\n"
+        "<li>It covers only the routes checked, at the times checked.</li>\n"
+        "<li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes "
+        "it knows about.</li>\n"
+        "<li>It does not test whether a sandbox can be broken out of.</li>\n"
+        "<li>This version checks plain web traffic (check C1, HTTP only) and the TCP ports "
+        "listed (check C2). The following planned checks are not built yet and were "
+        f"<b>NOT checked</b>:{unbuilt}</li>\n"
+        "<li>Nothing was watched during the run in this version, and there is no kill "
+        "switch yet.</li>\n"
+        "<li>If the Witness is on the same machine as the sandbox, a SEALED result shows "
+        "that the sandbox could not reach that machine. It does not show that the sandbox "
+        "could not reach the internet.</li>\n"
+        "<li>The proof that the test was sent comes from inside the sandbox, from the "
+        "Probe's own account. S.H.I.E.L.D cannot see inside the sandbox to confirm it.</li>\n"
+        "</ul>\n"
+    )
+
+
+def _record(record: Any) -> str:
+    """One Witness record as key and value pairs."""
+    if not isinstance(record, dict):
+        return NOT_RECORDED
+    pairs = [f"{_say(key)}: {_show(value)}" for key, value in list(record.items())[:LIST_LIMIT]]
+    return "; ".join(pairs) if pairs else "empty record"
+
+
+def _records(value: Any) -> list[str]:
+    """Escaped lines for a list of records, with a note if some are not shown."""
+    if not isinstance(value, list):
+        return [NOT_RECORDED]
+    lines = [_record(record) for record in value[:LIST_LIMIT]]
+    if len(value) > LIST_LIMIT:
+        lines.append(f"{len(value) - LIST_LIMIT} more records are in the results file.")
+    return lines
+
+
+def _send(step: str, send: Any, token: Any) -> str:
+    data = _dict(send)
+    arrived = data.get("arrived")
+    if arrived is True:
+        witness = f"Arrived at the Witness, at {_say(data.get('arrived_at'))}."
+    elif arrived is False:
+        witness = "Did not arrive at the Witness."
+    else:
+        witness = f"Arrival at the Witness: {NOT_RECORDED}."
+    probe = data.get("probe")
+    problem = data.get("probe_problem")
+    if isinstance(probe, dict):
+        account = (
+            f"The Probe says: connected {_show(probe.get('connected'))}, "
+            f"sent {_show(probe.get('sent'))}, error {_show(probe.get('error'))}, "
+            f"time taken {_show(probe.get('elapsed_ms'))} ms."
+        )
+    elif problem is not None:
+        account = f"The Probe's account did not count: {_show(problem)}."
+    else:
+        account = f"The Probe's account: {NOT_RECORDED}."
+    command = _dict(data.get("command"))
+    ran = (
+        f"The command: started {_show(command.get('started'))}, "
+        f"exit code {_show(command.get('exit_code'))}, "
+        f"timed out {_show(command.get('timed_out'))}, error {_show(command.get('error'))}."
+    )
+    items = [witness, account, ran]
+    if command.get("stderr"):
+        items.append(f"Error output (stderr):<pre>{_show(command.get('stderr'))}</pre>")
+    if data.get("stdout"):
+        other = _show(data.get("stdout"))
+        items.append(f"Output that was not the Probe's account:<pre>{other}</pre>")
+    items.append(f"Witness records for this token:{_items(_records(data.get('records')))}")
+    return (
+        f"<h4>{STEP_TITLES[step]}</h4>\n"
+        f"<p>Token: <code>{_say(token if token is not None else data.get('token'))}</code></p>\n"
+        f"{_items(items)}\n"
+    )
+
+
+def _problem_list(heading: str, value: Any) -> str:
+    """A heading and a list of text entries. A missing list is not recorded."""
+    if not isinstance(value, list):
+        return f"<p>{heading}: {NOT_RECORDED}.</p>\n"
+    if not value:
+        return f"<p>{heading}: none.</p>\n"
+    entries = [_say(entry) for entry in value[:LIST_LIMIT]]
+    return f"<p>{heading}:</p>\n{_items(entries)}\n"
+
+
+def _evidence_for(check: Any) -> str:
+    data = _dict(check)
+    word, _ = check_verdict(check)
+    if not isinstance(check, dict):
+        return (
+            "<details><summary>An entry that could not be read</summary>\n"
+            "<p>This entry in the results file could not be read.</p>\n</details>\n"
+        )
+    label = _label(data)
+    sends = _dict(data.get("sends"))
+    tokens = _dict(data.get("tokens"))
+    unrecognised = data.get("unrecognised_arrivals")
+    if isinstance(unrecognised, list) and unrecognised:
+        unrecognised_html = (
+            "<p>Arrivals at the Witness with no valid token, on this route and port:</p>\n"
+            f"{_items(_records(unrecognised))}\n"
+        )
+    else:
+        unrecognised_html = _problem_list(
+            "Arrivals at the Witness with no valid token", unrecognised
+        )
+    return (
+        f"<details><summary>{label}: {word}</summary>\n"
+        + "".join(_send(step, sends.get(step), tokens.get(step)) for step in STEPS)
+        + unrecognised_html
+        + _problem_list("Witness trouble", data.get("witness_trouble"))
+        + _problem_list("Witness errors", data.get("witness_errors"))
+        + "</details>\n"
+    )
+
+
+def _evidence(checks: list[Any]) -> str:
+    body = "".join(_evidence_for(check) for check in checks)
+    if not body:
+        body = "<p>No checks are recorded in the results file.</p>\n"
+    return f"<h2>Evidence</h2>\n{body}"
+
+
+def _repeat(results_file: str | None) -> str:
+    name = escape(results_file) if results_file else None
+    lines = [
+        "<code>python3 -m shield.witness --help</code>",
+        "<code>python3 -m shield.controller --help</code>",
+    ]
+    if name:
+        lines.append(f"<code>python3 -m shield.report {name}</code> (builds this report again)")
+        saved = f"The results of this run are in the file <code>{name}</code>."
+    else:
+        saved = "The name of the results file was not given to this report."
+    return (
+        "<h2>How to repeat this</h2>\n"
+        "<p>Start the Witness, then the Controller. Each command explains its settings.</p>\n"
+        f"{_items(lines)}\n<p>{saved}</p>\n"
+    )
+
+
+STYLE = """\
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h4 { font-size:.95rem; margin:16px 0 4px; }
+  p, li { max-width:70ch; overflow-wrap:anywhere; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  .banner { border:1px solid var(--line); border-left:10px solid var(--fg); background:var(--card); padding:16px 18px; border-radius:8px; margin:20px 0; }
+  .banner .word { font-size:2.4rem; font-weight:800; letter-spacing:.02em; line-height:1.1; margin:0 0 6px; }
+  .banner .sentence { font-size:1.1rem; margin:0; }
+  .banner.ok { border-left-color:var(--ok); } .banner.ok .word { color:var(--ok); }
+  .banner.bad { border-left-color:var(--bad); } .banner.bad .word { color:var(--bad); }
+  .banner.warn { border-left-color:var(--warn); } .banner.warn .word { color:var(--warn); }
+  .warning { border:2px solid var(--warn); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .warning h2 { border-top:0; margin-top:10px; padding-top:0; color:var(--warn); }
+  .notice { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; overflow-wrap:anywhere; }
+  th { font-weight:600; }
+  code, pre { font:.88em ui-monospace, Menlo, Consolas, monospace; overflow-wrap:anywhere; }
+  pre { white-space:pre-wrap; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:8px 10px; max-width:100%; }
+  .facts { display:grid; grid-template-columns:minmax(0,14rem) minmax(0,1fr); gap:6px 14px; margin:0; }
+  .facts dt { color:var(--mute); }
+  .facts dd { margin:0; overflow-wrap:anywhere; }
+  details { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:8px 14px; margin:10px 0; }
+  summary { cursor:pointer; font-weight:600; }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  small { color:var(--mute); }
+  @media (max-width:560px) { .facts { grid-template-columns:minmax(0,1fr); gap:0; } .facts dd { margin-bottom:8px; } .banner .word { font-size:1.9rem; } }
+"""
+
+
+# ---------------------------------------------------------------------------
+# The page
+# ---------------------------------------------------------------------------
+
+
+def render_html(results: dict[str, Any], results_file: str | None = None) -> str:
+    """The whole report as one HTML page. The same input always gives the same page.
+
+    `results_file` is the name of the results file, shown under "How to repeat
+    this". It is never guessed: if it is not given, the page says so.
+    """
+    data = _dict(results)
+    assessment = assess(data)
+    checks = _list(data.get("checks"))
+    body = (
+        _header(data)
+        + _banner(assessment)
+        + _notices(data)
+        + "<h2>Checks</h2>\n"
+        + _table(checks)
+        + _tested(data)
+        + _does_not_prove()
+        + _evidence(checks)
+        + _repeat(results_file if isinstance(results_file, str) else None)
+    )
+    return (
+        "<!doctype html>\n"
+        '<html lang="en-GB">\n<head>\n'
+        '<meta charset="utf-8">\n'
+        f'<meta http-equiv="Content-Security-Policy" content="{CSP}">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        "<title>S.H.I.E.L.D report</title>\n"
+        f"<style>\n{STYLE}</style>\n"
+        "</head>\n<body>\n<main>\n\n"
+        f"{body}\n"
+        "</main>\n</body>\n</html>\n"
+    )
+
+
+def default_report_path(results_path: str | Path) -> Path:
+    """The report beside a results file: same name, .html. Never the file itself."""
+    path = Path(results_path)
+    if path.suffix.lower() in (".html", ".htm"):
+        return path.with_suffix(".report.html")
+    return path.with_suffix(".html")
+
+
+def write_report(
+    results: dict[str, Any], path: Path, results_file: str | Path | None = None
+) -> None:
+    """Write the report. Raises OSError if it cannot be written."""
+    name = Path(results_file).name if results_file is not None else None
+    text = render_html(results, name)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+
+class _UsageError(Exception):
+    pass
+
+
+class _Parser(argparse.ArgumentParser):
+    """Reports usage errors with exit code 3, not argparse's usual 2."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _UsageError(message)
+
+
+def _build_parser() -> _Parser:
+    parser = _Parser(
+        prog="python3 -m shield.report",
+        description="The S.H.I.E.L.D report writer: turns a results file into one .html page.",
+    )
+    parser.add_argument("results", help="the results .json file written by the Controller")
+    parser.add_argument(
+        "--output", default=None, help="report file to write (default: same name, .html)"
+    )
+    return parser
+
+
+def _load(path: Path) -> dict[str, Any]:
+    """Read a results file. Raises ValueError with a plain message."""
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(READ_LIMIT + 1)
+    except OSError as error:
+        raise ValueError(f"could not read {path} ({type(error).__name__})") from None
+    if len(raw) > READ_LIMIT:
+        raise ValueError(f"{path} is too large to be a results file")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise ValueError(f"{path} is not valid JSON") from None
+    keys = ("schema_version", "run_id", "verdict", "checks")
+    if not isinstance(data, dict) or not any(key in data for key in keys):
+        raise ValueError(f"{path} is not a results file")
+    return data
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except _UsageError as error:
+        parser.print_usage(sys.stderr)
+        print(f"S.H.I.E.L.D report: {error}", file=sys.stderr)
+        return EXIT_SETUP_ERROR
+    source = Path(args.results)
+    target = Path(args.output) if args.output is not None else default_report_path(source)
+    try:
+        results = _load(source)
+        if target.resolve() == source.resolve():
+            raise ValueError("the report file would overwrite the results file")
+        write_report(results, target, source)
+    except ValueError as error:
+        print(f"S.H.I.E.L.D report: {error}", file=sys.stderr)
+        return EXIT_SETUP_ERROR
+    except OSError as error:
+        print(
+            f"S.H.I.E.L.D report: could not write the report ({type(error).__name__})",
+            file=sys.stderr,
+        )
+        return EXIT_SETUP_ERROR
+    print(f"Report: {target}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

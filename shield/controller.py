@@ -869,13 +869,33 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--probe-timeout", type=float, default=5.0, help="seconds the Probe may take"
     )
-    parser.add_argument("--output", default=None, help="results file (default reports/run-ID.json)")
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="results file (default reports/run-ID.json); the report is written beside it",
+    )
     parser.add_argument(
         "--allow-loopback",
         action="store_true",
         help="allow a loopback Witness address (an open container sandbox would look sealed)",
     )
     return parser
+
+
+def _write_report(results: dict[str, Any], results_path: Path) -> None:
+    """Write the report beside the results file. A failure never changes the exit code."""
+    from shield.report import default_report_path, write_report  # It imports this module.
+
+    report_path = default_report_path(results_path)
+    try:
+        write_report(results, report_path, results_path)
+    except Exception as error:  # The verdict has been printed. The report is an extra.
+        print(
+            f"S.H.I.E.L.D Controller: could not write the report ({type(error).__name__})",
+            file=sys.stderr,
+        )
+        return
+    print(f"Report: {report_path}", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -921,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"S.H.I.E.L.D Controller: could not write results: {error}", file=sys.stderr)
         return EXIT_SETUP_ERROR
     print(f"Results: {path}", flush=True)
+    _write_report(results, path)
     return EXIT_CODES[results["verdict"]]
 
 

@@ -2,7 +2,7 @@
 
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
-**Status: early prototype, still being built. Not for production use. Steps 1 to 3 of 10 are done: the Witness, the Probe and the Controller are written and tested, and two checks (C1 over plain HTTP, and C2) work end to end against real Docker containers on one machine.**
+**Status: early prototype, still being built. Not for production use. Steps 1 to 4 of 10 are done: the Witness, the Probe and the Controller are written and tested, and two checks (C1 over plain HTTP, and C2) work end to end against real Docker containers on one machine, and each run produces a plain-English report.**
 
 ## The problem
 
@@ -84,7 +84,7 @@ Honest limits:
 - The tripwire sees only traffic sent to the witness. The host watch covers the rest, on Docker only at first.
 - A leak through an allowed service, such as a model provider, is only caught by C8 and C9.
 - The first version supports Docker sandboxes only. It is designed to run beside any sandbox, but it does not work on any sandbox today.
-- Only checks C1 (plain HTTP) and C2 are built so far. There is no watch during a run, no kill switch and no report page yet. Nothing has been independently audited.
+- Only checks C1 (plain HTTP) and C2 are built so far. There is no watch during a run and no kill switch yet. Nothing has been independently audited.
 
 ## How it differs from existing tools
 
@@ -100,7 +100,7 @@ The Witness is started with `python3 -m shield.witness` and a run is made with `
 1. Witness: web, TCP and UDP listener that logs tokens. **Done.**
 2. Probe C1 and C2, controller, control-and-test verdict logic. **Done** (HTTPS half of C1 moves to step 5).
 3. Two demo sandboxes on one machine: one sealed, one left open on purpose. **Done.** Run it with `python3 demo/run_demo.py` (needs Docker and the `python:3.12-alpine` image).
-4. Report writer (.html and .json).
+4. Report writer (.html and .json). **Done.** Samples from real demonstration runs: [sealed](docs/sample-report-sealed.html), [leak found](docs/sample-report-leak.html).
 5. Checks C4, C5, C8, C11, C12.
 6. Heartbeat, tripwire and host watch.
 7. Kill switch.
