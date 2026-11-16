@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D build log</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
+<h1>S.H.I.E.L.D build log</h1>
+<p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> Design stage. No code has been written yet.</p>
+<p>Every build step gets an entry here: what was done, how it was checked, and what was found, including failures. Entries are listed newest last. Step numbers follow the build order in the <a href="roadmap.html">roadmap</a>.</p>
+
+<h2>16 November 2026</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>16 November 2026</td></tr>
+  <tr><td>Step</td><td>Before step 0, and step 0 (documents)</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The existing tools were reviewed. See <a href="prior-work.html">prior work</a>.</li>
+      <li>The Cloud Security Alliance research note summarising the summer 2026 incidents was read.</li>
+      <li>The <a href="design-and-plan.html">design and build plan</a> was written and agreed by Kaiser Mace.</li>
+      <li>The repository was created locally with its documents (step 0 of the build order).</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>Each document was read against the research notes and the design. The .html pages were checked by script for balanced tags. No code exists yet, so nothing was run.</td></tr>
+  <tr><td>Result</td><td>Design agreed. Documents created locally. Nothing has been published.</td></tr>
+  <tr><td>Open issues</td><td>The <a href="threat-model.html">threat model</a> lists open points for the design to settle before the steps they affect: the order and timing of control and test, how the Witness accepts traffic from the sandbox side, what happens if the kill switch fails, and what the host watch treats as unusual. The author's background and contact details are still to be added to the funder page.</td></tr>
+</table>
+</div>
+
+<h2>Template for future entries</h2>
+<div class="sample">
+<h3>Template (copy below the last entry; do not edit past entries)</h3>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>[day month year]</td></tr>
+  <tr><td>Step</td><td>[step number and name from the build order]</td></tr>
+  <tr><td>What was done</td><td>[plain description of the work]</td></tr>
+  <tr><td>How it was checked</td><td>[what was run or reviewed to check it]</td></tr>
+  <tr><td>Result</td><td>[what was found, including any failures]</td></tr>
+  <tr><td>Open issues</td><td>[anything left unresolved]</td></tr>
+</table>
+</div>
+</div>
+
+</main>
+</body>
+</html>

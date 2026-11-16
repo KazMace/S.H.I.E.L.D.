@@ -1,0 +1,52 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Build and distribution output
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Test and coverage caches
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+
+# Editor and IDE folders
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Secrets and local settings
+.env
+.env.*
+
+# OS junk files
+.DS_Store
+Thumbs.db
+desktop.ini
+*:Zone.Identifier
+
+# Working copy of the fact sheet (not for publishing)
+docs/_factsheet.txt
+
+# Generated run reports are not committed
+# (reports are written by the tool at run time)
+reports/
+docs/_design-internal.html

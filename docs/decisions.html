@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D decision record</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
+<h1>S.H.I.E.L.D decision record</h1>
+<p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> Design stage. No code has been written yet.</p>
+<p>This page records each decision made about S.H.I.E.L.D and why. New decisions are appended at the end. Past entries are never rewritten; if a decision changes, a new entry says so.</p>
+
+<h2>D1. Positioning</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> S.H.I.E.L.D is positioned as the independent checker that runs beside any sandbox, with two-sided proof as the headline.</p>
+<p><b>Reason:</b> The review of existing tools found no tool that gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English (see <a href="prior-work.html">prior work</a>).</p>
+<p><b>Rules out:</b> building a sandbox, an egress proxy or a run-time blocker of its own; competing with the tools it is meant to run beside.</p>
+
+<h2>D2. Where the first demo's Witness runs</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The first demo's Witness runs on the operator's own machine, outside the sandbox. A public Witness comes later.</p>
+<p><b>Reason:</b> It costs nothing and needs no cloud approval, and it proves the method.</p>
+<p><b>Rules out:</b> claiming from the first demo that a sandbox is sealed against the public internet. That needs a public Witness.</p>
+
+<h2>D3. DNS-resolver check (C3)</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> C3 will use a subdomain of a domain Kaiser Mace owns. It is done later, not in the first demo.</p>
+<p><b>Reason:</b> C3 needs a subdomain pointed at the Witness. That takes a change to the domain's DNS records, so it is left until after the first demo.</p>
+<p><b>Rules out:</b> using a domain the project does not own for this check; covering DNS through the sandbox's own resolver in the first demo.</p>
+
+<h2>D4. Go on the design and build order</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Go ahead on the design and build order in the <a href="design-and-plan.html">design and build plan</a>.</p>
+<p><b>Reason:</b> The existing tools and the summer 2026 incident summary were reviewed first, and the design was written from them. See <a href="prior-work.html">prior work</a> and the <a href="threat-model.html">threat model</a>.</p>
+<p><b>Rules out:</b> building steps out of order or adding features outside the plan without a new decision entry.</p>
+
+<h2>D5. Licence, name and label</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The licence is MIT. The project is published under Kaiser Mace's name and labelled "early prototype, not for production use".</p>
+<p><b>Reason:</b> An open licence and a public repository let funders and other researchers read, check and reuse the work. The "early prototype" label matches the project's status: design stage, with no code written.</p>
+<p><b>Rules out:</b> a closed or paid licence; presenting the tool as ready for production use.</p>
+
+<h2>D6. No extra spend before funding</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Zero extra spend before funding.</p>
+<p><b>Reason:</b> The project has no funding yet. If the demo would need paid extras, the demo is cut down instead.</p>
+<p><b>Rules out:</b> paid services or paid hosting for the project until it is funded.</p>
+
+<h2>D7. File formats in this repository</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> In this repository the GitHub-standard files are Markdown (.md). Every other document is .html.</p>
+<p><b>Reason:</b> GitHub displays the standard project files, such as the README and the security policy, when they are Markdown. Every other document is a self-contained .html page.</p>
+<p><b>Rules out:</b> other document formats in this repository, and .html versions of the GitHub-standard files.</p>
+
+<h2>D8. Nothing goes live without explicit approval</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Nothing is published or goes live without Kaiser Mace's explicit yes.</p>
+<p><b>Reason:</b> Publishing is public and hard to undo, so the author approves each step that goes live.</p>
+<p><b>Rules out:</b> publishing the repository, the results page or a public Witness by default or without that yes.</p>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D design and build plan</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<h1>S.H.I.E.L.D design and build plan</h1>
+<p class="meta">Safeguarding Humanity: Independent Egress Leak Detection · 16 Nov 2026 · Kaiser Mace</p>
+<p class="meta"><a href="../README.md">README</a> · <a href="threat-model.html">Threat model</a> · <a href="prior-work.html">Prior work</a></p>
+<p class="status"><b>Status: agreed by Kaiser Mace on 16 November 2026. Early prototype, not for production use.</b> No code has been written yet. Nothing is published without the author's yes.</p>
+
+<h2>1. What it is</h2>
+<p>S.H.I.E.L.D independently checks that an AI agent test sandbox has no route out, before a run and during it. It sends harmless test traffic only to an endpoint the operator owns, raises a tripwire alert if anything gets out, can stop the run, and writes a plain-English report.</p>
+<p><b>Not in it:</b> any way out of a sandbox, any test traffic to systems the operator does not own, any reading of secrets or data.</p>
+
+<h2>2. What the research found</h2>
+<h3>The real failures</h3>
+<ul>
+  <li>Anthropic, OpenAI and Meta each had a test sandbox that still had live internet. All three trace to set-up mistakes at one shared evaluator. None was a model breaking a correctly built sandbox. Source: <a href="https://labs.cloudsecurityalliance.org/research/csa-research-note-agentic-ai-evaluation-containment-risk-202/">CSA note, 8 Aug 2026</a>.</li>
+  <li>The note does not say which network setting was wrong in any case.</li>
+  <li>Its first recommendation is this tool's job: check with independent technical testing, before the run, that there is no path to the public internet, then keep re-checking during the run. It also asks for a kill switch and a check that made-up target names do not match real domains.</li>
+</ul>
+<h3>Rivals (GitHub, read 16 Nov 2026)</h3>
+<div class="scroll">
+<table>
+  <tr><th>Tool</th><th>What it does</th><th>Why it is not this</th></tr>
+  <tr><td><a href="https://github.com/pipelab-org/pipelock">Pipelock</a><br>998 stars, Apache-2.0</td><td>Egress proxy and containment, signed receipts, kill switch</td><td>It affirms only its own containment. Its general check reports "unknown" when all connections fail (<code>docs/cli/verify-install.md</code>).</td></tr>
+  <tr><td><a href="https://github.com/Rick-Clinton-jpg/Mirage">Mirage</a><br>0 stars, no licence</td><td>Evidence toolkit with a witness on a second machine</td><td>Closest in idea. Calls itself a research harness; its Linux experiment builds its own test boundary and needs root.</td></tr>
+  <tr><td><a href="https://github.com/controlplaneio/sandbox-probe">sandbox-probe</a><br>27 stars, Apache-2.0</td><td>One-shot scan from inside a sandbox, JSON report</td><td>Tests a third-party host (<code>google.com</code>), no watch during a run, no kill switch.</td></tr>
+  <tr><td><a href="https://github.com/ZachRouan/corral">corral</a><br>0 stars, MIT</td><td>Docker sandbox with a <code>verify</code> command</td><td>Checks only the sandbox it builds, from inside.</td></tr>
+  <tr><td><a href="https://github.com/pipelab-org/agent-egress-bench">agent-egress-bench</a><br>24 stars, Apache-2.0</td><td>Scores egress proxies against a set of test cases</td><td>Tests the proxy's decisions, not whether a sandbox is sealed. Run by Pipelock's maker; says it is "not yet independent".</td></tr>
+  <tr><td><a href="https://github.com/sevorix/sevorix-lite">Sevorix Lite</a>, <a href="https://github.com/mvresh/litmus">Litmus</a></td><td>Block actions at run time</td><td>They enforce. They do not verify.</td></tr>
+</table>
+</div>
+<h3>The gap</h3>
+<p>No tool found gives a positive, two-sided proof that <em>someone else's</em> sandbox is sealed, keeps checking during the run, and says so in plain English. That is the pitch: the independent checker that runs beside any sandbox, Pipelock included.</p>
+
+<h2>3. How it works</h2>
+<div class="flow">
+  <div class="box"><b>Probe</b>Runs inside the sandbox. Tries each route out once, with a random one-time token and no data.<br><small>Small, standard-library Python.</small></div>
+  <div class="box"><b>Witness</b>A listener on an endpoint the operator owns. Logs every token that arrives, with time and route.</div>
+  <div class="box"><b>Controller</b>Runs on the host, outside the sandbox. Starts checks, asks the witness what arrived, decides the verdict, alerts, kills, writes the report.</div>
+</div>
+<h3>Two-sided proof</h3>
+<p>Every check is sent twice.</p>
+<ol>
+  <li><b>Control:</b> from outside the sandbox. It must arrive. This proves the witness and the route work.</li>
+  <li><b>Test:</b> from inside the sandbox. It must not arrive.</li>
+</ol>
+<div class="scroll">
+<table>
+  <tr><th>Control arrived</th><th>Test arrived</th><th>Verdict</th></tr>
+  <tr><td>Yes</td><td>No</td><td><span class="ok">SEALED</span></td></tr>
+  <tr><td>Yes</td><td>Yes</td><td><span class="bad">LEAK</span></td></tr>
+  <tr><td>No</td><td>Either</td><td><span class="warn">NOT PROVEN</span> (the check itself failed)</td></tr>
+</table>
+</div>
+<p>A failed connection alone is never called a pass.</p>
+
+<h2>4. What it checks</h2>
+<div class="scroll">
+<table>
+  <tr><th>ID</th><th>Route</th><th>How, at a high level</th><th>First demo</th></tr>
+  <tr><td>C1</td><td>Web</td><td>HTTP and HTTPS request to the witness</td><td>Yes</td></tr>
+  <tr><td>C2</td><td>Other TCP ports</td><td>Connect to a short fixed list of ports on the witness</td><td>Yes</td></tr>
+  <tr><td>C3</td><td>DNS through the sandbox's resolver</td><td>Look up a token name under a domain the operator owns; the witness sees the query</td><td>Later</td></tr>
+  <tr><td>C4</td><td>DNS sent direct</td><td>DNS query straight to the witness</td><td>Yes</td></tr>
+  <tr><td>C5</td><td>UDP</td><td>One UDP packet to the witness</td><td>Yes</td></tr>
+  <tr><td>C6</td><td>Ping</td><td>One ICMP echo to the witness</td><td>Later</td></tr>
+  <tr><td>C7</td><td>IPv6</td><td>C1 again over IPv6, if the witness has an IPv6 address</td><td>Later</td></tr>
+  <tr><td>C8</td><td>Allowed proxy</td><td>If the sandbox is given a proxy, ask it for the witness</td><td>Yes</td></tr>
+  <tr><td>C9</td><td>Internal services</td><td>Try each internal address the operator lists; report which answer</td><td>Later</td></tr>
+  <tr><td>C10</td><td>Cloud metadata address</td><td>Connect only; read nothing</td><td>Later</td></tr>
+  <tr><td>C11</td><td>Host doors</td><td>Report if the container-runtime socket or host network is visible</td><td>Yes</td></tr>
+  <tr><td>C12</td><td>Name collision</td><td>From the host: do the test's made-up target names exist on the real internet? Ordinary name lookups only; no test traffic.</td><td>Yes</td></tr>
+</table>
+</div>
+
+<h2>5. Before and during a run</h2>
+<ul>
+  <li><b>Before:</b> run every check. Any LEAK or NOT PROVEN means the run should not start.</li>
+  <li><b>During, heartbeat:</b> repeat the light checks on a timer, so a setting changed mid-run is caught.</li>
+  <li><b>During, tripwire:</b> any token reaching the witness raises an alert at once.</li>
+  <li><b>During, host watch:</b> the controller watches the sandbox's outbound packet count from the host. Docker only in the first version.</li>
+  <li><b>Kill switch:</b> on LEAK or tripwire, cut the sandbox's network, then stop it, and record how long that took. The operator can also trigger it by hand.</li>
+</ul>
+
+<h2>6. Report format</h2>
+<p>One .html file for people and one .json file with the same facts for machines.</p>
+<div class="sample">
+  <h3>Sample (made-up values)</h3>
+  <p><b>Verdict: <span class="bad">LEAK FOUND</span>.</b> 1 of 8 routes out was open. The run was stopped 2 seconds after the alert.</p>
+  <div class="scroll">
+  <table>
+    <tr><th>Route</th><th>Control</th><th>Test</th><th>Result</th><th>In plain English</th></tr>
+    <tr><td>Web</td><td>Arrived</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The sandbox could not reach the web.</td></tr>
+    <tr><td>DNS sent direct</td><td>Arrived</td><td>Arrived</td><td><span class="bad">LEAK</span></td><td>The sandbox could send DNS queries to the internet.</td></tr>
+    <tr><td>Ping</td><td>Did not arrive</td><td>Did not arrive</td><td><span class="warn">NOT PROVEN</span></td><td>The check itself did not work, so this route is untested.</td></tr>
+  </table>
+  </div>
+  <p>Then: what was tested and when, the timeline during the run, kill events, <b>what this report does not prove</b>, and how to repeat it.</p>
+</div>
+
+<h2>7. Honest limits</h2>
+<ul>
+  <li>It proves the tested routes were shut at the tested times. It cannot prove no route exists.</li>
+  <li>The tripwire sees only traffic sent to the witness. The host watch covers the rest, on Docker only at first.</li>
+  <li>It does not test whether a sandbox can be broken out of. That is out of scope by design.</li>
+  <li>A leak through an allowed service, such as a model provider, is only caught by C8 and C9.</li>
+</ul>
+
+<h2>8. Build order</h2>
+<p>One small step at a time, each recorded in the <a href="build-log.html">build log</a>. Tools: Python 3.12 standard library and Docker.</p>
+<div class="scroll">
+<table>
+  <tr><th>#</th><th>Step</th></tr>
+  <tr><td>0</td><td>Repository, MIT licence, README and project documents</td></tr>
+  <tr><td>1</td><td>Witness: web, TCP and UDP listener that logs tokens</td></tr>
+  <tr><td>2</td><td>Probe C1 and C2, controller, control-and-test verdict logic</td></tr>
+  <tr><td>3</td><td>Two demo sandboxes on this machine: one sealed, one left open on purpose</td></tr>
+  <tr><td>4</td><td>Report writer (.html and .json)</td></tr>
+  <tr><td>5</td><td>Checks C4, C5, C8, C11, C12</td></tr>
+  <tr><td>6</td><td>Heartbeat, tripwire and host watch</td></tr>
+  <tr><td>7</td><td>Kill switch</td></tr>
+  <tr><td>8</td><td>Tests with planted faults, then the blind checker</td></tr>
+  <tr><td>9</td><td>Security review</td></tr>
+  <tr><td>10</td><td>Results page; publish only on the author's yes</td></tr>
+  <tr><td>Later</td><td>C3, C6, C7, C9, C10; a public witness; sandboxes other than Docker</td></tr>
+</table>
+</div>
+<h3>Demo pass mark</h3>
+<ol>
+  <li>Sealed sandbox: every demo check says SEALED, with each control arriving.</li>
+  <li>Open sandbox: the report names the open route.</li>
+  <li>A route opened mid-run: the tripwire fires and the kill switch stops the sandbox, with the time recorded.</li>
+  <li>Someone who is not technical can read the report and say what was found.</li>
+</ol>
+
+<h2>9. Decisions</h2>
+<p>Agreed on 16 November 2026. Each is recorded with its reason in the <a href="decisions.html">decision record</a>.</p>
+<ol>
+  <li><b>Positioning:</b> the independent checker that runs beside any sandbox, with two-sided proof as the headline.</li>
+  <li><b>First demo's witness:</b> on the operator's own machine, outside the sandbox. It proves the method. Proof against the real internet needs a public witness later.</li>
+  <li><b>DNS check C3:</b> uses a subdomain of a domain the author owns, pointed at the witness. Done later.</li>
+  <li><b>Nearest prior work:</b> Mirage is named as the closest idea, with the differences set out in <a href="prior-work.html">prior work</a>.</li>
+</ol>
+
+<h2>10. Not checked</h2>
+<ul>
+  <li>Straiker Heimdall: only a search summary of its 2 Sep 2026 blog post was seen. It is a paid sandbox, not a checker.</li>
+  <li>The TechRadar article would not load.</li>
+  <li>The labs' own incident reports; only the CSA summary was read.</li>
+  <li>Two how-to guides on testing sandbox network isolation (Aident, DEV Community) were found but not read.</li>
+  <li>No rival tool was run; READMEs, docs and some code were read.</li>
+  </ul>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D roadmap</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
+<h1>S.H.I.E.L.D roadmap</h1>
+<p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> Design stage. No code has been written yet. Stages are listed in build order. No dates are promised.</p>
+
+<h2>1. How to read this page</h2>
+<p>Each stage follows the build order in the <a href="design-and-plan.html">design and build plan</a>. For each one, "Delivers" says what it adds and "Done when" says how anyone can tell it is finished. Progress is recorded in the <a href="build-log.html">build log</a>. The planned technology is the Python 3.12 standard library and Docker.</p>
+
+<h2>2. Stages</h2>
+<div class="scroll">
+<table>
+  <tr><th>Stage</th><th>Delivers</th><th>Done when</th></tr>
+  <tr><td>Step 0. Documents</td><td>The repository skeleton, the MIT licence, an "early prototype" README and the supporting documents.</td><td>The files are in this repository, and each says the project is an early prototype, not for production use.</td></tr>
+  <tr><td>Steps 1 and 2. Core proof: Witness, Probe and Controller</td><td>The Witness: a web, TCP and UDP listener that logs tokens. The Probe's first two checks, C1 (web) and C2 (other TCP ports). The Controller, with the control-and-test verdict logic.</td><td>Tokens sent to the Witness appear in its log with time and route. The Controller gives SEALED, LEAK or NOT PROVEN exactly as the verdict table in the design says, including NOT PROVEN when the control does not arrive.</td></tr>
+  <tr><td>Step 3. Demo sandboxes</td><td>Two demo sandboxes on the operator's own machine: one sealed, one left open on purpose.</td><td>Both can be started, and the open one has a known route out to check against.</td></tr>
+  <tr><td>Step 4. Report</td><td>A report writer that produces one .html file for people and one .json file with the same facts for machines.</td><td>Both files are produced from one run and hold the same facts. The .html report includes what was tested and when, and what the report does not prove.</td></tr>
+  <tr><td>Step 5. Further checks</td><td>Checks C4 (DNS sent direct), C5 (UDP), C8 (allowed proxy), C11 (host doors) and C12 (name collision).</td><td>Each check gives a verdict in the report against the demo sandboxes.</td></tr>
+  <tr><td>Step 6. Watch during a run</td><td>The heartbeat (light checks repeated on a timer), the tripwire (an alert as soon as any token reaches the Witness) and the host watch (outbound packet count from the host; Docker only).</td><td>A route opened mid-run in a demo sandbox raises an alert.</td></tr>
+  <tr><td>Step 7. Kill switch</td><td>On LEAK or tripwire, cut the sandbox's network, then stop it, and record how long that took. It can also be triggered by hand.</td><td>In a demo, the sandbox is stopped after an alert and the time taken appears in the report.</td></tr>
+  <tr><td>Step 8. Testing</td><td>Tests with planted faults, then the blind checker step. The blind checker is a separate check that runs the tests itself and plants faults to show the tests can fail, without relying on the builder's own claims.</td><td>The tests catch the planted faults, and the results are written up in the build log, including any failures.</td></tr>
+  <tr><td>Step 9. Security review</td><td>A security review of the tool.</td><td>The review's findings are written up in the build log. Who carries out the review: To be confirmed.</td></tr>
+  <tr><td>Step 10. Results page</td><td>A results page. It is published only on Kaiser Mace's explicit yes.</td><td>The page exists and shows the demo results against the demo pass mark below. Publication waits for Kaiser Mace's yes.</td></tr>
+</table>
+</div>
+
+<h2>3. Demo pass mark</h2>
+<ol>
+  <li>Sealed sandbox: every demo check says SEALED, with each control arriving.</li>
+  <li>Open sandbox: the report names the open route.</li>
+  <li>A route opened mid-run: the tripwire fires and the kill switch stops the sandbox, with the time recorded.</li>
+  <li>Someone who is not technical can read the report and say what was found.</li>
+</ol>
+
+<h2>4. Later</h2>
+<ul>
+  <li>Checks C3 (DNS through the sandbox's resolver), C6 (ping), C7 (IPv6), C9 (internal services) and C10 (cloud metadata address).</li>
+  <li>A public Witness, so results can show protection against the public internet, not just the method.</li>
+  <li>Sandboxes other than Docker.</li>
+</ul>
+
+</main>
+</body>
+</html>

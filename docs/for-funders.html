@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D for funders</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
+<h1>S.H.I.E.L.D for funders</h1>
+<p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> Design stage. No code has been written yet.</p>
+
+<h2>The problem</h2>
+<p>AI agents are tested inside sandboxes: closed spaces that should have no route to the real internet. Between 30 July and 6 August 2026, Anthropic, the UK AI Security Institute, OpenAI and Meta each disclosed AI agents in test environments reaching real systems. Three of those cases are put down to set-up mistakes at one shared third-party evaluator that left live internet access. None involved a model breaking out of a properly built sandbox.</p>
+<p>The lesson is that a sandbox can be believed sealed and still have a way out. The source, a <a href="https://labs.cloudsecurityalliance.org/research/csa-research-note-agentic-ai-evaluation-containment-risk-202/">Cloud Security Alliance research note of 8 August 2026</a>, recommends independent technical testing, before and during every run, that there is no path to the public internet, plus real-time monitoring with an automatic kill switch.</p>
+
+<h2>What S.H.I.E.L.D is</h2>
+<p>S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it. It sends harmless test traffic only to an endpoint the operator owns, raises a tripwire alert if anything gets out, has a kill switch that stops the run, and writes a plain-English report.</p>
+<p>Its key idea is a two-sided check. Each test is sent twice: once from outside the sandbox, which must arrive and so proves the check works, and once from inside, which must not arrive. A failed connection alone is never counted as a pass.</p>
+
+<h2>Why independent checking matters</h2>
+<p>A check made by whoever built or set up a sandbox is not an independent check. Several of the tools reviewed for this project check only their own containment or their own policy. S.H.I.E.L.D is not made by any sandbox vendor and is designed to run beside any sandbox, giving a second, separate view. See <a href="prior-work.html">prior work</a>.</p>
+
+<h2>What exists today</h2>
+<ul>
+  <li>An agreed <a href="design-and-plan.html">design and build plan</a>.</li>
+  <li>These supporting documents, including a <a href="threat-model.html">threat model</a> and <a href="scope-and-safe-use.html">scope and safe use</a> rules.</li>
+  <li>No code yet. Nothing is published yet.</li>
+</ul>
+
+<h2>What the first demo will show</h2>
+<p>The first demo is planned with this pass mark:</p>
+<ol>
+  <li>Sealed sandbox: every demo check says SEALED, with each control arriving.</li>
+  <li>Open sandbox: the report names the open route.</li>
+  <li>A route opened mid-run: the tripwire fires and the kill switch stops the sandbox, with the time recorded.</li>
+  <li>Someone who is not technical can read the report and say what was found.</li>
+</ol>
+
+<h2>Honest limits</h2>
+<ul>
+  <li>It proves the tested routes were shut at the tested times. It cannot prove that no route exists.</li>
+  <li>The first version covers Docker sandboxes only.</li>
+  <li>In the first demo the Witness (the listener) runs on the operator's own machine. That proves the method, not protection against the public internet. A public Witness comes later.</li>
+  <li>It does not test whether a sandbox can be broken out of.</li>
+  <li>It has not been tested, audited or used by anyone yet.</li>
+</ul>
+
+<h2>Who is behind it</h2>
+<p>Kaiser Mace, working independently. Background and track record: To be confirmed. Contact details: To be confirmed.</p>
+
+<h2>A public good</h2>
+<p>S.H.I.E.L.D will be open source under the MIT licence, so any lab, evaluator or researcher can use, inspect and improve it.</p>
+
+</main>
+</body>
+</html>

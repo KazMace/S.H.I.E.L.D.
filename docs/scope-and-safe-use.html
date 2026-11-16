@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D scope and safe use</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
+<h1>S.H.I.E.L.D scope and safe use</h1>
+<p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> S.H.I.E.L.D is at design stage and no code has been written yet. This page sets the rules it will be built to.</p>
+
+<h2>1. What S.H.I.E.L.D is for</h2>
+<p>S.H.I.E.L.D is an open-source defensive tool. It independently checks whether an AI agent test sandbox has any route out, before a run and during it. It sends harmless test traffic only to an endpoint the operator owns, raises a tripwire alert if anything gets out, has a kill switch that stops the run, and writes a plain-English report.</p>
+<p>It is designed to run beside any sandbox. The first version covers Docker sandboxes only.</p>
+
+<h2>2. Who should run it, and where</h2>
+<ul>
+  <li>People who run AI agent test sandboxes and want independent evidence that those sandboxes are sealed.</li>
+  <li>Only on systems, cloud accounts and endpoints the operator owns or is authorised to test.</li>
+  <li>The Witness (the listener that records test traffic) must be on an endpoint the operator owns.</li>
+</ul>
+<p>If you do not own a system and do not have permission to test it, do not run S.H.I.E.L.D against it.</p>
+
+<h2>3. What it will never do</h2>
+<ul>
+  <li>Send test traffic to third-party systems. Three checks touch something other than the Witness, each on the operator's own side: C9 tries only internal addresses the operator lists, C10 connects to the operator's own cloud metadata address and reads nothing, and C12 makes ordinary name lookups from the host to see whether made-up test names exist on the real internet.</li>
+  <li>Carry data in its test traffic. Each test carries only a random one-time token.</li>
+  <li>Build ways out of sandboxes.</li>
+  <li>Test whether a sandbox can be broken out of.</li>
+  <li>Read secrets or data. The cloud metadata check (C10) connects only and reads nothing.</li>
+</ul>
+
+<h2>4. The operator's responsibilities</h2>
+<ul>
+  <li>Run it only on systems, accounts and endpoints you own or are authorised to test.</li>
+  <li>Follow your cloud provider's testing rules for your own resources.</li>
+  <li>Point the Witness only at an endpoint you own.</li>
+  <li>For the internal services check (C9), list only internal addresses you are authorised to test.</li>
+  <li>Make sure the Probe runs in the same sandbox, with the same network settings, as the agent you plan to test.</li>
+  <li>Read the report's section on what it does not prove. A passing report covers the tested routes at the tested times only.</li>
+  <li>Act on the result. Any LEAK or NOT PROVEN before a run means the run should not start.</li>
+  <li>Treat the tool as an early prototype. Do not rely on it as your only safeguard.</li>
+</ul>
+
+<h2>5. Out of scope for contributions</h2>
+<p>Contributions that would take S.H.I.E.L.D outside its defensive purpose will not be accepted. This includes anything that would:</p>
+<ul>
+  <li>build or demonstrate ways out of a sandbox, or test whether a sandbox can be broken out of;</li>
+  <li>send traffic to systems the operator does not own, or let users point test traffic at third parties;</li>
+  <li>put data, rather than a random token, into test traffic;</li>
+  <li>read secrets, files, credentials or other data from the sandbox, the host or any cloud service.</li>
+</ul>
+<p>How to contribute in general: see <a href="../CONTRIBUTING.md">CONTRIBUTING.md</a>.</p>
+
+<h2>6. Defensive only</h2>
+<p>S.H.I.E.L.D is a defensive tool. Its only job is to give operators evidence about whether their own sandboxes are sealed, so that mistakes in set-up are found before they matter. It is published as open source and a public good.</p>
+
+</main>
+</body>
+</html>

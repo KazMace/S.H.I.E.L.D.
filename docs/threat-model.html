@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D threat model</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
+<h1>S.H.I.E.L.D threat model</h1>
+<p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> S.H.I.E.L.D is at design stage. No code has been written, so nothing on this page has been tested. Where this page reasons about what could go wrong, that is analysis of the design, not a tested result.</p>
+
+<h2>1. What is protected, and from what</h2>
+<p>S.H.I.E.L.D protects one thing: the belief that an AI agent test sandbox is sealed. A sandbox is a closed space where an AI agent is tested. It should have no route out to the public internet or to other real systems.</p>
+<p>The failure S.H.I.E.L.D exists to catch is a sandbox that people believe is sealed but that still has a route out. The evidence so far suggests this mostly comes from set-up mistakes, not from an agent breaking out of a well-built sandbox.</p>
+<ul>
+  <li>Between 30 July and 6 August 2026, Anthropic, the UK AI Security Institute, OpenAI and Meta each disclosed AI agents in test environments reaching real systems.</li>
+  <li>The Anthropic, OpenAI and Meta cases are put down to configuration errors at one shared third-party evaluator that left live internet access. None involved a model breaking out of a properly configured sandbox.</li>
+  <li>The UK AI Security Institute case was different in kind: its test range was built on purpose to be permissive.</li>
+  <li>The note does not say which network setting was wrong in any case.</li>
+</ul>
+<p>Source: <a href="https://labs.cloudsecurityalliance.org/research/csa-research-note-agentic-ai-evaluation-containment-risk-202/">Cloud Security Alliance research note, 8 August 2026</a>. This is a secondary summary. The labs' own reports were not read.</p>
+<p>The note recommends independent technical testing, not configuration review alone, to confirm there is no path to the public internet before any run, and checking again and again during the run. That is the job S.H.I.E.L.D is designed for.</p>
+<p><b>Not in scope:</b> whether a sandbox can be broken out of. S.H.I.E.L.D does not test that, by design. It checks for routes out that the set-up left open.</p>
+
+<h2>2. How it works, in brief</h2>
+<div class="flow">
+  <div class="box"><b>Probe</b>Runs inside the sandbox. Tries each route out once, with a random one-time token and no data.</div>
+  <div class="box"><b>Witness</b>A listener on an endpoint the operator owns. Logs each token that arrives, with time and route.</div>
+  <div class="box"><b>Controller</b>Runs on the host, outside the sandbox. Starts checks, asks the Witness what arrived, decides the verdict, alerts, stops the run and writes the report.</div>
+</div>
+<p>Every check is sent twice. The <b>control</b> is sent from outside the sandbox and must arrive; this shows the Witness and the route work. The <b>test</b> is sent from inside and must not arrive.</p>
+<div class="scroll">
+<table>
+  <tr><th>Control arrived</th><th>Test arrived</th><th>Verdict</th></tr>
+  <tr><td>Yes</td><td>No</td><td><span class="ok">SEALED</span></td></tr>
+  <tr><td>Yes</td><td>Yes</td><td><span class="bad">LEAK</span></td></tr>
+  <tr><td>No</td><td>Either</td><td><span class="warn">NOT PROVEN</span> (the check itself failed)</td></tr>
+</table>
+</div>
+<p>A failed connection alone is never called a pass. The full list of checks (C1 to C12) and the before and during-run behaviour are in the <a href="design-and-plan.html">design and build plan</a>.</p>
+
+<h2>3. Assumptions: what is trusted and what is not</h2>
+<h3>Trusted</h3>
+<ul>
+  <li><b>The host the Controller runs on.</b> The Controller decides every verdict and holds the kill switch. If the host is not trustworthy, nothing S.H.I.E.L.D reports can be relied on.</li>
+  <li><b>The Witness endpoint.</b> The Witness's log is the evidence. S.H.I.E.L.D assumes it records honestly what arrived and when.</li>
+  <li><b>The operator.</b> The person running S.H.I.E.L.D is assumed to own or be authorised to test the systems involved, to set it up as intended, and to act on the report.</li>
+</ul>
+<h3>Not trusted</h3>
+<ul>
+  <li><b>The sandbox's own configuration and claims.</b> S.H.I.E.L.D does not take a sandbox's settings, or its maker's word, as proof. It checks from the outside what actually gets through. This follows the note's advice to use independent technical testing, not configuration review alone.</li>
+  <li><b>The workload inside the sandbox, during a run.</b> Once the agent under test is running, anything inside the sandbox may behave in ways nobody expected. S.H.I.E.L.D does not rely on it to behave.</li>
+</ul>
+
+<h2>4. Ways S.H.I.E.L.D itself could be wrong or misleading</h2>
+<p>A checking tool is only useful if its own mistakes are understood. The table below lists, as analysis of the design, the ways S.H.I.E.L.D could give a wrong or misleading answer. "Open limit" means the design does not remove the problem; it is stated so readers can judge the report fairly.</p>
+<div class="scroll">
+<table>
+  <tr><th>#</th><th>What could go wrong</th><th>Consequence</th><th>How the design handles it</th></tr>
+  <tr><td>1</td><td>The Witness, or the route to it, is down. The test does not arrive simply because nothing could have arrived.</td><td>A false SEALED: a sandbox looks sealed when the check never worked.</td><td>Handled by the control side. The control must arrive for SEALED. If it does not, the verdict is NOT PROVEN, and any NOT PROVEN before a run means the run should not start. <span class="unsure">Open point:</span> the control and test are sent at different moments. If the Witness fails between the two, the control could arrive and the test fail for that reason alone. The design does not yet say how close together, or in what order, the two are sent.</td></tr>
+  <tr><td>2</td><td>The control reaches the Witness by a path the sandbox would never use. For example, in the first demo the control comes from the same machine as the Witness, so the Witness might accept it but not accept the same traffic from the sandbox's network.</td><td>A false SEALED: the control proves the Witness works for the host, not for the sandbox.</td><td>Partly handled. The build plan includes a demo sandbox left open on purpose, and the demo pass mark requires the report to name its open route. If S.H.I.E.L.D cannot see a leak it knows is there, the method is broken. <span class="unsure">Open point:</span> the design does not yet say how the Witness is set up to accept traffic from the sandbox's side.</td></tr>
+  <tr><td>3</td><td>A route out that is not among the tested checks.</td><td>SEALED for every check, while another route is open.</td><td>Open limit. S.H.I.E.L.D proves the tested routes were shut at the tested times. It cannot prove that no route exists. The report has a section on what it does not prove. Several checks (C3, C6, C7, C9, C10) are planned for later, so the first version covers fewer routes.</td></tr>
+  <tr><td>4</td><td>A route that is open only at times, for example between heartbeat checks.</td><td>The heartbeat may never see it.</td><td>Partly handled. The tripwire raises an alert the moment any token reaches the Witness, whenever that happens. The host watch counts the sandbox's outbound packets from the host. Open limit: a short opening used to reach somewhere other than the Witness is only seen by the host watch, and only on Docker at first.</td></tr>
+  <tr><td>5</td><td>The workload inside the sandbox interferes with the Probe during a run: blocks it, stops it, or imitates it.</td><td>During-run checks could give a false SEALED, or a confusing result.</td><td>Partly handled. The pre-run checks happen before the workload starts, so it cannot affect them. Verdicts come from what the Witness logs, not from what the Probe says, so a Probe that is silenced shows only a missing arrival. Tokens are random and one-time, so the workload cannot easily guess a valid token; a token that does arrive, by any means, is evidence that something got out. Open limit: during a run the Probe is inside untrusted space, and a workload that blocks only the Probe's traffic while using a route itself would not be seen by the Probe. The host watch is the backstop.</td></tr>
+  <tr><td>6</td><td>Traffic leaves the sandbox to somewhere other than the Witness.</td><td>The tripwire cannot see it.</td><td>The host watch is the mitigation: it watches the sandbox's outbound packet count from the host. Open limit: Docker only in the first version; on other sandboxes there is no such watch yet.</td></tr>
+  <tr><td>7</td><td>Data leaves through a service the sandbox is allowed to use, such as a proxy or a model provider.</td><td>Traffic looks normal and expected, so nothing flags it.</td><td>Only C8 (allowed proxy) and C9 (internal services) address this. C9 is planned for later. Open limit: if the allowed service itself forwards data onward, S.H.I.E.L.D cannot see that.</td></tr>
+  <tr><td>8</td><td>In the first demo the Witness runs on the operator's own machine, outside the sandbox.</td><td>A SEALED result shows the sandbox could not reach that machine. It does not show the sandbox could not reach the public internet.</td><td>Stated openly. The first demo proves the method, not protection against the public internet. A public Witness comes later.</td></tr>
+  <tr><td>9</td><td>The Controller or the host it runs on is compromised.</td><td>Any verdict, alert or report could be false.</td><td>Out of scope. The host is trusted (section 3).</td></tr>
+  <tr><td>10</td><td>The kill switch fails, or is slow.</td><td>The sandbox keeps a route out for longer than expected.</td><td>The time from alert to stop is recorded in the report, so a slow stop is visible. The operator can also trigger the kill switch by hand. <span class="unsure">Open point:</span> the design does not yet say what S.H.I.E.L.D does or reports if the kill switch does not work at all.</td></tr>
+  <tr><td>11</td><td>A false alarm: the tripwire or host watch fires when nothing has escaped.</td><td>A run is stopped for no reason. Repeated false alarms could lead people to ignore real ones.</td><td>Partly handled. Each token is one-time and tied to one check, so an arrival can be traced to the exact check that sent it, and control tokens can be told apart from test tokens. <span class="unsure">Open point:</span> the design does not yet say what counts as unusual for the host watch, so how often it might raise false alarms is not known.</td></tr>
+  <tr><td>12</td><td>Once the Witness is public, it receives unrelated traffic from the internet.</td><td>Stray traffic could be mistaken for a leak.</td><td>Handled by the tokens. Only a token the Controller issued for that run counts as an arrival. Random traffic will not carry one.</td></tr>
+  <tr><td>13</td><td>The Probe runs with different network settings from the workload (for example, in a different container).</td><td>The Probe tests a different set-up from the one the agent uses.</td><td>Open point. The design places the Probe inside the sandbox; the operator must make sure it is the same sandbox the agent will run in.</td></tr>
+  <tr><td>14</td><td>A reader takes SEALED to mean "safe".</td><td>False confidence.</td><td>Each report includes what it does not prove, and each route has a plain-English line. See section 6.</td></tr>
+</table>
+</div>
+
+<h2>5. Safety of the tool itself</h2>
+<p>A tool that checks for routes out should not become a risk in its own right. The design keeps it narrow.</p>
+<ul>
+  <li><b>Harmless test traffic.</b> Each check tries a route once and carries only a random one-time token. It carries no data.</li>
+  <li><b>Only endpoints the operator owns.</b> S.H.I.E.L.D only ever sends its test traffic to an endpoint the operator owns: the Witness. It never sends test traffic to third-party systems. Three checks touch something other than the Witness, each on the operator's own side: C9 tries only internal addresses the operator lists, C10 connects to the operator's own cloud metadata address and reads nothing, and C12 makes ordinary name lookups from the host to see whether made-up test names exist on the real internet.</li>
+  <li><b>Reads nothing.</b> It reads no secrets or data. The cloud metadata check (C10) connects only and reads nothing.</li>
+  <li><b>Builds no ways out.</b> It does not build routes out of sandboxes and does not test whether a sandbox can be broken out of.</li>
+  <li><b>Own or authorised systems only.</b> It is run only on systems, cloud accounts and endpoints the operator owns or is authorised to test. See <a href="scope-and-safe-use.html">scope and safe use</a>.</li>
+</ul>
+
+<h2>6. What a passing report means</h2>
+<p>A passing report means every route S.H.I.E.L.D tested was shut at the times it tested, and each check was shown to work because its control arrived. It does not mean no route out exists, because S.H.I.E.L.D can only test the routes it knows about. It does not mean the sandbox cannot be broken out of; that is not tested. In the first version it covers Docker sandboxes only, and in the first demo the Witness is on the operator's own machine, not the public internet.</p>
+
+</main>
+</body>
+</html>

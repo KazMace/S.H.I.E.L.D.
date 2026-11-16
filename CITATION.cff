@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below."
+title: "S.H.I.E.L.D: Safeguarding Humanity: Independent Egress Leak Detection"
+type: software
+authors:
+  - family-names: Mace
+    given-names: Kaiser
+license: MIT
+abstract: "An open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it. It sends harmless test traffic only to an endpoint the operator owns and raises a tripwire alert if anything gets out."

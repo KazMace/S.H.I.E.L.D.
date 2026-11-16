@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D prior work</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<p><a href="../README.md">README</a> · <a href="design-and-plan.html">Design and build plan</a></p>
+<h1>S.H.I.E.L.D prior work</h1>
+<p class="meta">S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace</p>
+<p class="status"><b>Status: early prototype, not for production use.</b> S.H.I.E.L.D is at design stage and no code has been written yet.</p>
+
+<h2>1. How this review was done</h2>
+<p>On 16 November 2026 the GitHub READMEs, documentation and some code of the projects below were read. No tool was run. Each description reflects what those projects said about themselves on that date. Their capabilities may change, and readers should check each project's own pages for the current position.</p>
+<p>These projects do useful work. S.H.I.E.L.D is meant to run alongside them, not replace them.</p>
+
+<h2>2. Comparison</h2>
+<div class="scroll">
+<table>
+  <tr><th>Project</th><th>What it does (as described by the project)</th><th>How S.H.I.E.L.D differs</th></tr>
+  <tr><td><a href="https://github.com/pipelab-org/pipelock">Pipelock</a><br>Apache-2.0</td><td>Egress proxy and containment for AI agents, with signed receipts and a kill switch.</td><td>Pipelock's checks cover its own containment. S.H.I.E.L.D checks someone else's sandbox from outside, and uses a control to show each check worked.</td></tr>
+  <tr><td><a href="https://github.com/Rick-Clinton-jpg/Mirage">Mirage</a><br>No licence file detected</td><td>Evidence toolkit with a witness on a separate machine.</td><td>Closest in idea. Mirage describes itself as a research harness; S.H.I.E.L.D is designed to check an existing sandbox rather than build its own boundary.</td></tr>
+  <tr><td><a href="https://github.com/controlplaneio/sandbox-probe">sandbox-probe</a><br>Apache-2.0</td><td>A single binary run inside a sandbox that writes one JSON report.</td><td>S.H.I.E.L.D sends test traffic only to an endpoint the operator owns, keeps checking during a run, and has a kill switch.</td></tr>
+  <tr><td><a href="https://github.com/ZachRouan/corral">corral</a><br>MIT</td><td>Docker sandboxes for coding agents, with a verify command.</td><td>corral checks its own policy from inside the container. S.H.I.E.L.D checks from outside as well as inside, and is not tied to one sandbox.</td></tr>
+  <tr><td><a href="https://github.com/pipelab-org/agent-egress-bench">agent-egress-bench</a><br>Apache-2.0</td><td>A test corpus that scores products that mediate agent outbound traffic (proxies, firewalls, gateways).</td><td>It tests the decisions of a mediating product. S.H.I.E.L.D tests whether a sandbox is sealed.</td></tr>
+  <tr><td><a href="https://github.com/sevorix/sevorix-lite">Sevorix Lite</a><br>AGPL-3.0</td><td>Blocks actions at run time.</td><td>It enforces. S.H.I.E.L.D verifies. The two can be used together.</td></tr>
+  <tr><td><a href="https://github.com/mvresh/litmus">Litmus</a><br>No licence detected</td><td>Blocks actions at run time.</td><td>It enforces. S.H.I.E.L.D verifies. The two can be used together.</td></tr>
+</table>
+</div>
+
+<h2>3. Notes on each project</h2>
+<h3>Pipelock</h3>
+<p>Pipelock provides egress control and containment, with signed receipts and a kill switch. Its <code>pipelock contain verify</code> command checks its own Linux host containment. Its <code>pipelock verify-install</code> direct-egress checks, per its own document <code>docs/cli/verify-install.md</code>, "cannot affirm containment": when all direct connections fail, the result is <code>unknown</code>. Its README says its evidence does not prove "whether anything happened outside the boundary Pipelock mediates". That candour is helpful. S.H.I.E.L.D's two-sided check is aimed at the case where every connection fails: the control shows whether the check itself worked, so a failure can be read as SEALED or NOT PROVEN rather than unknown. S.H.I.E.L.D is designed to run beside Pipelock.</p>
+<h3>Mirage</h3>
+<p>Mirage is the closest project in idea: it is an evidence toolkit and uses a witness on a separate machine. It describes itself as "a research harness rather than a deployable sandbox". Its Linux adapter uses namespaces and requires root for boundary construction. S.H.I.E.L.D differs in aim: it is designed to check a sandbox someone else has built, before and during a run, and report in plain English.</p>
+<h3>sandbox-probe</h3>
+<p>sandbox-probe is a single binary run inside a sandbox that writes one JSON report. Its network task resolves <code>google.com</code>, a third-party host. Its README describes no monitoring during a run and no kill switch. S.H.I.E.L.D sends test traffic only to an endpoint the operator owns, uses a control to show each check works, and keeps checking during the run.</p>
+<h3>corral</h3>
+<p>corral provides Docker sandboxes for coding agents. Its <code>corral verify</code> command checks its own policy from inside the container. S.H.I.E.L.D adds an outside view: a Witness the operator owns records what actually arrived.</p>
+<h3>agent-egress-bench</h3>
+<p>agent-egress-bench is a test corpus that scores products that mediate agent outbound traffic. It is maintained by PipeLab, the company behind Pipelock, and its README says "Open, not yet independent." It measures how well a mediating product makes its decisions, which is a different question from whether a given sandbox is sealed.</p>
+<h3>Sevorix Lite and Litmus</h3>
+<p>Both block actions at run time. They enforce rather than verify. Enforcement and verification are complementary layers of defence in depth.</p>
+
+<h2>4. The gap</h2>
+<p>No tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English.</p>
+<p>"No tool found" means no tool was found in this review. It does not mean none exists.</p>
+
+<h2>5. What was not checked</h2>
+<ul>
+  <li><b>Straiker Heimdall.</b> A paid sandbox product. Only a search summary of a 2 September 2026 vendor blog post was seen.</li>
+  <li>No project above was run. Only READMEs, docs and some code were read.</li>
+  <li>A TechRadar article would not load.</li>
+  <li>Two how-to guides on testing sandbox network isolation (Aident, DEV Community) were found but not read.</li>
+  <li>The labs' own incident reports were not read; only the Cloud Security Alliance summary was.</li>
+</ul>
+
+</main>
+</body>
+</html>
