@@ -98,6 +98,49 @@
 </table>
 </div>
 
+<h2>16 November 2026: step 2, the Probe and the Controller</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>16 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 2. Probe C1 and C2, Controller, control-and-test verdict logic</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The Probe was written in <code>shield/probe.py</code>. It sends one token over one route, once, and only to the Witness address it is given.</li>
+      <li>The Controller was written in <code>shield/controller.py</code>. For each check it sends control, test, control, asks the Witness what arrived, and decides SEALED, LEAK or NOT PROVEN.</li>
+      <li>The verdict rules are one small function, tested against every combination of its seven inputs (128 cases, of which exactly one gives SEALED).</li>
+      <li>The first review found four ways the tool could still wrongly say SEALED. Each was fixed and recorded: decisions D15 to D18 in the <a href="decisions.html">decision record</a>. D19 stops check C2 being skipped silently.</li>
+      <li>The Witness now reports a random identifier per start, so a restart during a run is detected.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The full test suite was run again by the reviewer: 102 tests, all passed.</li>
+      <li>All of the Probe and Controller code was read by the reviewer.</li>
+      <li>Twelve faults were planted in copies of the Controller, one at a time: for example ignoring a test arrival, ignoring a missing control, ignoring an unrecognised arrival, and losing a LEAK in the overall verdict.</li>
+      <li>The reviewer ran the whole tool from the command line three times: with a sandbox that is open, with one that has no network, and with the default loopback address not allowed.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>All 102 tests pass.</li>
+      <li>Ten of the twelve planted faults were caught at first. The two that were missed showed gaps in the tests, not in the code: nothing tested the default that refuses a loopback address, and nothing tested a control arriving by the wrong route. A test was added for each, and each now catches its fault.</li>
+      <li>The open sandbox gave LEAK for both checks. The sandbox with no network gave SEALED for both. The loopback address was refused with a plain message.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>The tool has not yet been run against a real container sandbox. That is step 3. The "no network" sandbox used here is a bare Linux network namespace.</li>
+      <li>The HTTPS half of check C1 is not built. It moves to step 5 (decision D12).</li>
+      <li>A replaced Python inside the sandbox could still fake the Probe. See row 15 of the <a href="threat-model.html">threat model</a>.</li>
+      <li>The check for unrecognised arrivals relies on the host and Witness clocks agreeing to within two seconds. That holds on one machine and must be revisited for a public Witness.</li>
+      <li>A test that arrives after the run has finished is not seen. See row 17 of the threat model.</li>
+      <li>From step 1: the health report still does not show a stopped UDP listener. To be fixed with the UDP check in step 5.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

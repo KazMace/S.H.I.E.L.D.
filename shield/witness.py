@@ -405,11 +405,13 @@ class _AdminServer(ThreadingHTTPServer):
         secret: str,
         store: RecordStore,
         listeners: list[dict[str, Any]],
+        instance: str,
     ) -> None:
         self.address_family = _family_for(host)
         self.secret = secret.encode("utf-8")
         self.store = store
         self.listeners = listeners
+        self.instance = instance
         super().__init__((host, port), _AdminHandler)
 
     def server_bind(self) -> None:
@@ -477,6 +479,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
+                    "instance": self.server.instance,
                     "listeners": self.server.listeners,
                     "records": kept,
                     "dropped": dropped,
@@ -561,6 +564,7 @@ class Witness:
         self._config.validate()
         self._running = False
         self._secret = ""
+        self._instance = ""
         self._store: RecordStore | None = None
         self._stop_event = threading.Event()
         self._servers: list[socketserver.BaseServer] = []
@@ -616,6 +620,12 @@ class Witness:
         return self._secret
 
     @property
+    def instance(self) -> str:
+        """A random id made on each start, so a restart can be told apart."""
+        self._require_running()
+        return self._instance
+
+    @property
     def records(self) -> list[dict[str, Any]]:
         self._require_running()
         assert self._store is not None
@@ -637,6 +647,7 @@ class Witness:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._secret = load_or_create_secret(Path(config.admin_secret_file))
         self._stop_event = threading.Event()
+        self._instance = secrets.token_hex(8)
         try:
             self._store = RecordStore(Path(config.log_path), config.max_records)
             self._http = self._launch_tcp(config.http_port, _HttpHandler, "http")
@@ -652,6 +663,7 @@ class Witness:
                 self._secret,
                 self._store,
                 self._listener_list(),
+                self._instance,
             )
             self._launch(self._admin, "witness-admin")
         except BaseException:

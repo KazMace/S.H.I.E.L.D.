@@ -109,6 +109,54 @@
 <p><b>Reason:</b> Tokens let each arrival be traced to the exact check that sent it. Recording arrivals without a token means unexpected traffic is still seen. Storing nothing else keeps the Witness harmless.</p>
 <p><b>Rules out:</b> a Witness that keeps or replays received data.</p>
 
+<h2>D12. HTTPS is built with the later checks</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Check C1 covers plain web traffic in step 2. Its HTTPS half is built in step 5, with a real encrypted listener on the Witness.</p>
+<p><b>Reason:</b> HTTPS needs a certificate and an encrypted listener. Sending a plain token to the HTTPS port would not behave like real HTTPS, and a filter that allows only real HTTPS would then look sealed when it is not.</p>
+<p><b>Rules out:</b> claiming HTTPS is checked before step 5 is done.</p>
+
+<h2>D13. A test token that arrives is always a LEAK</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> If the test token reaches the Witness, the verdict is LEAK, whatever happened to the controls and whichever route or port it arrived on. This refines D9.</p>
+<p><b>Reason:</b> A test token at the Witness is direct evidence that something got out. A missing control cannot undo that.</p>
+<p><b>Rules out:</b> downgrading a seen leak to NOT PROVEN.</p>
+
+<h2>D14. No SEALED unless the Probe is shown to have run</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The verdict is NOT PROVEN if the Probe could not be shown to have run inside the sandbox, if the Witness could not be asked what arrived, or if the Witness reports that it dropped any records. When in doubt the verdict is NOT PROVEN, never SEALED.</p>
+<p><b>Reason:</b> A test that was never sent cannot arrive, and would otherwise look like a sealed sandbox. A wrong SEALED is the worst mistake this tool can make.</p>
+<p><b>Rules out:</b> treating silence as a pass.</p>
+
+<h2>D15. No loopback Witness address by default</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The Controller refuses to run when the Witness address is a loopback address, unless the operator explicitly allows it.</p>
+<p><b>Reason:</b> Inside a container a loopback address means the container itself. An open sandbox would then look sealed, because its test could never reach the Witness while the host's control could.</p>
+<p><b>Rules out:</b> a first-time user getting a false SEALED from the default address.</p>
+
+<h2>D16. Unrecognised arrivals during a test mean NOT PROVEN</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> If anything reaches the Witness on the checked port during the test without a valid token, the verdict for that check is NOT PROVEN.</p>
+<p><b>Reason:</b> Something inside the sandbox, such as a proxy, could change the request on its way out. The Witness would see traffic but no token, and the route would otherwise be called sealed.</p>
+<p><b>Rules out:</b> ignoring traffic that arrives without a token.</p>
+
+<h2>D17. The Probe runs in isolated mode</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The Probe is run with Python's isolated mode on both sides.</p>
+<p><b>Reason:</b> Without it, a file planted in the sandbox's working directory could be loaded in place of a standard part of Python and fake the Probe's output.</p>
+<p><b>Rules out:</b> relying on the sandbox's working directory or environment settings.</p>
+
+<h2>D18. A Witness restart during a run means NOT PROVEN</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The Witness reports a random identifier chosen each time it starts. If that identifier changes during a run, every check that is not a LEAK is NOT PROVEN.</p>
+<p><b>Reason:</b> A Witness that restarted may have lost the record of a test arriving.</p>
+<p><b>Rules out:</b> trusting a run during which the Witness restarted.</p>
+
+<h2>D19. Check C2 cannot be skipped silently</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> A run with no TCP ports to check is refused as a set-up error.</p>
+<p><b>Reason:</b> Otherwise the overall verdict could be SEALED with check C2 never run.</p>
+<p><b>Rules out:</b> an overall SEALED from a run that left out a planned check.</p>
+
 </main>
 </body>
 </html>

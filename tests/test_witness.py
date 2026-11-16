@@ -415,10 +415,13 @@ class AdminTests(WitnessTestCase):
     def test_health(self) -> None:
         status, body = self.admin("/health")
         self.assertEqual(status, 200)
+        self.assertRegex(body["instance"], r"\A[0-9a-f]{16}\Z")
+        self.assertEqual(body["instance"], self.witness.instance)
         self.assertEqual(
             body,
             {
                 "ok": True,
+                "instance": self.witness.instance,
                 "listeners": [
                     {"route": "http", "port": self.witness.http_port},
                     {"route": "tcp", "port": self.witness.tcp_ports[0]},
@@ -429,6 +432,11 @@ class AdminTests(WitnessTestCase):
                 "log_errors": 0,
             },
         )
+
+    def test_instance_is_new_on_each_start(self) -> None:
+        second = self.start_witness()
+        self.assertNotEqual(second.instance, self.witness.instance)
+        self.assertEqual(self.admin("/health", second)[1]["instance"], second.instance)
 
     def test_unknown_path_is_404(self) -> None:
         self.assertEqual(self.admin("/nothing"), (404, {}))

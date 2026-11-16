@@ -2,7 +2,7 @@
 
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
-**Status: early prototype, still being built. Not for production use. Step 1 of 10 is done: the Witness is written and tested. The tool as a whole does not work yet.**
+**Status: early prototype, still being built. Not for production use. Steps 1 and 2 of 10 are done: the Witness, the Probe and the Controller are written and tested, and two checks (C1 over plain HTTP, and C2) work end to end. It has not yet been run against a real container sandbox.**
 
 ## The problem
 
@@ -84,7 +84,7 @@ Honest limits:
 - The tripwire sees only traffic sent to the witness. The host watch covers the rest, on Docker only at first.
 - A leak through an allowed service, such as a model provider, is only caught by C8 and C9.
 - The first version supports Docker sandboxes only. It is designed to run beside any sandbox, but it does not work on any sandbox today.
-- Only the Witness exists so far. Nothing has been independently audited.
+- Only checks C1 (plain HTTP) and C2 are built so far. There is no watch during a run, no kill switch and no report page yet. Nothing has been independently audited.
 
 ## How it differs from existing tools
 
@@ -94,11 +94,11 @@ As of 16 November 2026, no tool found gives a positive, two-sided proof that som
 
 ## Project status and build order
 
-The tool as a whole cannot be run yet. The Witness can be started on its own with `python3 -m shield.witness`, and its tests run with `python3 -m unittest discover -s tests`. The build order is:
+The Witness is started with `python3 -m shield.witness` and a run is made with `python3 -m shield.controller`; each explains its settings with `--help`. The tests run with `python3 -m unittest discover -s tests`. The build order is:
 
 0. Repository, MIT licence, README and project documents. **Done.**
 1. Witness: web, TCP and UDP listener that logs tokens. **Done.**
-2. Probe C1 and C2, controller, control-and-test verdict logic.
+2. Probe C1 and C2, controller, control-and-test verdict logic. **Done** (HTTPS half of C1 moves to step 5).
 3. Two demo sandboxes on one machine: one sealed, one left open on purpose.
 4. Report writer (.html and .json).
 5. Checks C4, C5, C8, C11, C12.
