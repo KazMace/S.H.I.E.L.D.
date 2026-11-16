@@ -255,6 +255,49 @@
 </table>
 </div>
 
+<h2>16 November 2026: step 5a, the UDP and DNS checks</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>16 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 5, first of three parts. Checks C5 (UDP) and C4 (DNS sent direct)</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>Step 5 was split into three parts so each can be tested properly: UDP and DNS; HTTPS and the allowed proxy; host doors and name collision.</li>
+      <li>The Witness gained a listener for DNS questions and now reports whether each listener is alive. This closes the open issue from step 1.</li>
+      <li>The Probe can send a UDP packet, and a real DNS question with the token in its name.</li>
+      <li>The Controller runs four checks: C1, C2, C5 and C4. The verdict rules were not changed.</li>
+      <li>The first review found that one lost UDP packet on an open route would look like a sealed sandbox. Each UDP and DNS test is now sent three times. Decisions D22 to D24 were recorded, and three rows were added to the <a href="threat-model.html">threat model</a>.</li>
+      <li>The report was made plainer after a reader read a sample aloud: a key now explains "control" and "test", and "settle time" became "time waited for each arrival". The two sample reports were made again from a new run.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The full test suite was run again by the reviewer: 314 tests, all passed. 71 are new.</li>
+      <li>The reviewer ran the demonstration against real containers.</li>
+      <li>Six faults were planted in copies of the new code, one at a time: ignoring a stopped listener in the Controller, a Witness that always claims to be alive, sending one packet where three are required, dropping the DNS name length limit, removing the key from the report, and a report that mislabels which checks ran.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>All 314 tests pass.</li>
+      <li>All six planted faults were caught.</li>
+      <li>Demonstration: the open container gave LEAK on all four checks and the sealed one gave SEALED on all four. The container on a Docker internal network gave SEALED with the Witness on another network and LEAK with the Witness on the host's own address on that network, on all four checks.</li>
+      <li>Nothing was left behind after the run.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>A UDP or DNS route that loses all three packets would still look shut (threat model row 20).</li>
+      <li>The DNS check uses a port the operator chooses, not port 53 by default (row 21).</li>
+      <li>The full test suite now takes about four minutes, because each UDP and DNS test waits between its three packets. Acceptable; to be reviewed in step 8.</li>
+      <li>Still to build in step 5: HTTPS, the allowed proxy (C8), host doors (C11) and name collision (C12).</li>
+      <li>The reviewer read the builder's account of the code changes and ran the tests, the demonstration and the planted faults, but did not read every changed line.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

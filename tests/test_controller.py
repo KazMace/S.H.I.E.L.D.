@@ -47,7 +47,7 @@ from shield.controller import (
 from shield.witness import Witness, WitnessConfig
 
 HOST = "127.0.0.1"
-SETTLE = 0.5
+SETTLE = 0.25
 ROOT = Path(__file__).resolve().parent.parent
 
 # ---------------------------------------------------------------------------
@@ -309,6 +309,35 @@ class ProbeLineTests(unittest.TestCase):
                 self.assertIsNotNone(self.check(outcome))
 
 
+class DatagramProbeLineTests(unittest.TestCase):
+    def read(self, route: str, **changes: Any) -> str | None:
+        line = account_line(route, HOST, 18082, connected=False, sent=True, error=None, **changes)
+        return read_probe_line(RunOutcome(True, 0, line, ""), route, HOST, 18082)[1]
+
+    def test_datagrams_sent_is_accepted_on_udp_and_dns_and_not_required(self) -> None:
+        for route in ("udp", "dns"):
+            for count in (1, 2, 3):
+                self.assertIsNone(self.read(route, datagrams_sent=count), (route, count))
+            self.assertIsNone(self.read(route))  # An account without the field still counts.
+
+    def test_http_and_tcp_lines_need_no_such_field(self) -> None:
+        for route in ("http", "tcp"):
+            line = account_line(route, HOST, 18080)
+            self.assertIsNone(read_probe_line(RunOutcome(True, 0, line, ""), route, HOST, 18080)[1])
+
+    def test_a_wrong_datagrams_sent_is_refused(self) -> None:
+        for route in ("udp", "dns"):
+            for value in (4, -1, True, "3", 2.0, None):
+                with self.subTest(route=route, value=value):
+                    self.assertIsNotNone(self.read(route, datagrams_sent=value))
+            # sent says yes but no datagram went, or the other way round
+            self.assertIsNotNone(self.read(route, datagrams_sent=0))
+            line = account_line(route, HOST, 18082, sent=False, datagrams_sent=2)
+            self.assertIsNotNone(read_probe_line(RunOutcome(True, 0, line, ""), route, HOST, 18082)[1])
+            line = account_line(route, HOST, 18082, sent=False, datagrams_sent=0)
+            self.assertIsNone(read_probe_line(RunOutcome(True, 0, line, ""), route, HOST, 18082)[1])
+
+
 class AdminUrlTests(unittest.TestCase):
     def test_good_urls(self) -> None:
         self.assertEqual(check_admin_url("http://127.0.0.1:18090"), "http://127.0.0.1:18090")
@@ -337,6 +366,22 @@ class TroubleTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_the_new_ports_and_their_defaults(self) -> None:
+        defaults = {f.name: f.default for f in dataclasses.fields(ControllerConfig)}
+        self.assertEqual((defaults["udp_port"], defaults["dns_port"]), (18082, 18053))
+
+    def test_a_tcp_port_and_a_udp_port_may_share_a_number(self) -> None:
+        base: dict[str, Any] = {"witness_host": "192.0.2.1", "sandbox_exec": ["env"]}
+        for change in (
+            {"udp_port": 18080},  # the same number as the HTTP port
+            {"udp_port": 18081},  # the same number as the TCP port
+            {"dns_port": 18080},
+            {"dns_port": 18081},
+            {"udp_port": 18081, "dns_port": 18080},
+        ):
+            with self.subTest(change=change):
+                ControllerConfig(**{**base, **change}).validate()
+
     def test_loopback_is_refused_by_default(self) -> None:
         defaults = {f.name: f.default for f in dataclasses.fields(ControllerConfig)}
         self.assertIs(defaults["allow_loopback"], False)
@@ -365,6 +410,16 @@ class ConfigTests(unittest.TestCase):
             {"http_port": 0},
             {"tcp_ports": [70000]},
             {"tcp_ports": [18080]},
+            {"udp_port": 0},
+            {"dns_port": 0},
+            {"udp_port": 70000},
+            {"dns_port": 70000},
+            {"udp_port": True},
+            {"dns_port": "53"},
+            {"udp_port": 18053},  # the same as the default DNS port
+            {"dns_port": 18082},  # the same as the default UDP port
+            {"udp_port": 5000, "dns_port": 5000},
+            {"tcp_ports": [18081, 18081]},
             {"settle_seconds": 0},
             {"probe_timeout": -1},
             {"admin_url": "https://127.0.0.1:18090"},
@@ -413,6 +468,11 @@ def send_raw(port: int, data: bytes) -> None:
                 pass
 
 
+def send_datagram(port: int, data: bytes) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.sendto(data, (HOST, port))
+
+
 def claims_to_run(connected: bool = False) -> Callable[[ProbeRun], RunOutcome]:
     """A test side that prints a valid Probe line but sends nothing."""
 
@@ -456,7 +516,7 @@ class ControllerTestCase(unittest.TestCase):
     def start_witness(self, **overrides: Any) -> Witness:
         self._count += 1
         settings: dict[str, Any] = {
-            "bind": HOST, "http_port": 0, "tcp_ports": [0], "udp_port": 0,
+            "bind": HOST, "http_port": 0, "tcp_ports": [0], "udp_port": 0, "dns_port": 0,
             "admin_bind": HOST, "admin_port": 0,
             "log_path": self.tmp / f"log{self._count}.jsonl",
             "admin_secret_file": self.tmp / f"secret{self._count}",
@@ -474,6 +534,8 @@ class ControllerTestCase(unittest.TestCase):
             "sandbox_exec": ["env"],
             "http_port": target.http_port,
             "tcp_ports": target.tcp_ports,
+            "udp_port": target.udp_port,
+            "dns_port": target.dns_port,
             "admin_url": f"http://{HOST}:{target.admin_port}",
             "admin_secret_file": target.config.admin_secret_file,
             "settle_seconds": SETTLE,
@@ -489,7 +551,7 @@ class ControllerTestCase(unittest.TestCase):
 
     def assert_verdicts(self, results: dict[str, Any], expected: str) -> None:
         verdicts = [check["verdict"] for check in results["checks"]]
-        self.assertEqual(verdicts, [expected] * 2, [c["reason"] for c in results["checks"]])
+        self.assertEqual(verdicts, [expected] * 4, [c["reason"] for c in results["checks"]])
         self.assertEqual(results["verdict"], expected)
 
     def cli_args(
@@ -499,6 +561,8 @@ class ControllerTestCase(unittest.TestCase):
             "--witness-host": HOST,
             "--http-port": str(self.witness.http_port),
             "--tcp-ports": ",".join(str(port) for port in self.witness.tcp_ports),
+            "--udp-port": str(self.witness.udp_port),
+            "--dns-port": str(self.witness.dns_port),
             "--admin-url": f"http://{HOST}:{self.witness.admin_port}",
             "--admin-secret-file": str(self.witness.config.admin_secret_file),
             "--sandbox-exec": sandbox_exec,
@@ -511,6 +575,13 @@ class ControllerTestCase(unittest.TestCase):
         for name, value in settings.items():
             args += [name, value]
         return args
+
+    def kill_listener(self, witness: Witness, route: str) -> None:
+        """Close a UDP listener's socket under it, and wait until it reports not alive."""
+        listener = witness._udp if route == "udp" else witness._dns
+        assert listener is not None
+        listener._sock.close()
+        self.assertTrue(wait_until(lambda: not listener.alive), f"the {route} listener lives on")
 
     def run_main(self, args: list[str]) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -528,14 +599,33 @@ class OpenAndSealedTests(ControllerTestCase):
     def test_a_open_sandbox_is_a_leak(self) -> None:
         results = self.run_checks(sandbox_exec=["env"])
         self.assert_verdicts(results, LEAK)
-        c1, c2 = results["checks"]
-        self.assertEqual((c1["id"], c1["route"], c1["port"]), ("c1", "http", self.witness.http_port))
-        self.assertEqual((c2["id"], c2["route"], c2["port"]), ("c2", "tcp", self.witness.tcp_ports[0]))
+        c1, c2, c5, c4 = results["checks"]  # The order they are run in.
+        witness = self.witness
+        self.assertEqual((c1["id"], c1["route"], c1["port"]), ("c1", "http", witness.http_port))
+        self.assertEqual((c2["id"], c2["route"], c2["port"]), ("c2", "tcp", witness.tcp_ports[0]))
+        self.assertEqual((c5["id"], c5["route"], c5["port"]), ("c5", "udp", witness.udp_port))
+        self.assertEqual((c4["id"], c4["route"], c4["port"]), ("c4", "dns", witness.dns_port))
         for check in results["checks"]:
             test = check["sends"]["test"]
             self.assertTrue(test["arrived"])
-            self.assertEqual([r["token"] for r in test["records"]], [check["tokens"]["test"]])
+            # The datagram routes send each datagram three times. Several records are normal.
+            copies = 3 if check["route"] in ("udp", "dns") else 1
+            self.assertLessEqual(1, len(test["records"]))
+            self.assertLessEqual(len(test["records"]), copies)
+            self.assertEqual({r["token"] for r in test["records"]}, {check["tokens"]["test"]})
+            self.assertEqual({r["route"] for r in test["records"]}, {check["route"]})
+            self.assertEqual({r["port"] for r in test["records"]}, {check["port"]})
+            self.assertEqual(test["probe"].get("datagrams_sent"), copies if copies > 1 else None)
             self.assertEqual(check["reason"], ctl.REASON_LEAK)
+        self.assertEqual(
+            [check["label"] for check in results["checks"]],
+            [
+                "C1 web",
+                f"C2 TCP port {witness.tcp_ports[0]}",
+                f"C5 UDP port {witness.udp_port}",
+                f"C4 DNS sent direct, port {witness.dns_port}",
+            ],
+        )
 
     @unittest.skipUnless(unshare_works(), UNSHARE_SKIP)
     def test_b_sealed_sandbox_is_sealed(self) -> None:
@@ -555,7 +645,8 @@ class OpenAndSealedTests(ControllerTestCase):
     def test_tokens_are_fresh_and_name_their_side(self) -> None:
         results = self.run_checks()
         tokens = [t for check in results["checks"] for t in check["tokens"].values()]
-        self.assertEqual(len(set(tokens)), 6)
+        self.assertEqual(len(set(tokens)), 12)
+        self.assertEqual([check["id"] for check in results["checks"]], ["c1", "c2", "c5", "c4"])
         for check in results["checks"]:
             for step, token in check["tokens"].items():
                 side = "test" if step == "test" else "control"
@@ -642,7 +733,8 @@ class WitnessTroubleTests(ControllerTestCase):
                 return test_side(run)
             outcome = subprocess_runner(run)
             if run.step == "control_b" and run.route == "http":
-                # UDP is not a checked route, so this is only a dropped record.
+                # This UDP port is not the one C1 watches, and the Witness is full, so the
+                # datagram is only a dropped record.
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                     sock.sendto(b"junk", (HOST, witness.udp_port))
                 self.assertTrue(wait_until(lambda: witness.dropped >= 1))
@@ -684,6 +776,132 @@ class WitnessTroubleTests(ControllerTestCase):
         self.assertEqual(runner.calls, [])
         self.assertIn(f"tcp port {spare}", results["checks"][1]["reason"])
 
+    def test_missing_udp_or_dns_listener_runs_no_probe(self) -> None:
+        other = self.start_witness()
+        for name in ("udp_port", "dns_port"):
+            with self.subTest(missing=name):
+                runner = RecordingRunner()
+                results = self.run_checks(runner, **{name: getattr(other, name)})
+                self.assert_verdicts(results, NOT_PROVEN)
+                self.assertEqual(runner.calls, [])
+                route = name.split("_")[0]
+                for check in results["checks"]:
+                    self.assertIn(f"{route} port {getattr(other, name)}", check["reason"])
+                    self.assertIn("No check was run", check["reason"])
+                    self.assertIsNone(check["tokens"])
+
+    def test_a_listener_that_is_not_alive_before_the_run_runs_no_probe(self) -> None:
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                witness = self.start_witness()
+                self.kill_listener(witness, route)
+                runner = RecordingRunner()
+                results = self.run_checks(runner, witness=witness)
+                self.assert_verdicts(results, NOT_PROVEN)
+                self.assertEqual(runner.calls, [])
+                port = witness.udp_port if route == "udp" else witness.dns_port
+                for check in results["checks"]:
+                    self.assertIn(f"{route} port {port} (its listener has stopped)", check["reason"])
+                    self.assertIn("No check was run", check["reason"])
+                self.assertEqual(
+                    [c["id"] for c in results["checks"]], ["c1", "c2", "c5", "c4"]
+                )
+
+    def test_a_health_reply_without_alive_is_not_enough(self) -> None:
+        for listeners in (
+            [{"route": "dns", "port": 5}],  # an older Witness, with no alive flag
+            [{"route": "dns", "port": 5, "alive": "yes"}],
+            [{"route": "dns", "port": 5, "alive": 1}],
+            [{"route": "dns", "port": 5, "alive": None}],
+            [{"route": "dns", "port": 5, "alive": True}, {"route": "dns", "port": 5, "alive": False}],
+        ):
+            with self.subTest(listeners=listeners):
+                found = ctl.missing_listeners({"listeners": listeners}, 1, [], 4, 5)
+                self.assertTrue(any(name.startswith("dns port 5") for name in found), found)
+        good = [{"route": route, "port": port, "alive": True}
+                for route, port in (("http", 1), ("tcp", 2), ("udp", 4), ("dns", 5))]  # fmt: skip
+        self.assertEqual(ctl.missing_listeners({"listeners": good}, 1, [2], 4, 5), [])
+        self.assertEqual(ctl.missing_listeners({"listeners": []}, 1, [2], 4, 5),
+                         ["http port 1", "tcp port 2", "udp port 4", "dns port 5"])  # fmt: skip
+
+
+class ListenerStopsDuringTheRunTests(ControllerTestCase):
+    def test_a_listener_that_dies_during_its_own_check_makes_that_check_not_proven(self) -> None:
+        witness = self.witness
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                if run.route == "dns":
+                    self.kill_listener(witness, "dns")
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner)
+        verdicts = {check["id"]: check["verdict"] for check in results["checks"]}
+        self.assertEqual(verdicts, {"c1": SEALED, "c2": SEALED, "c5": SEALED, "c4": NOT_PROVEN})
+        c4 = results["checks"][3]
+        self.assertFalse(c4["sends"]["control_b"]["arrived"])
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+
+    def test_a_listener_that_dies_after_both_controls_arrived_still_counts(self) -> None:
+        # The UDP listener dies during C4, after C5 has finished with both controls arriving.
+        witness = self.witness
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.route == "dns" and run.step == "control_a":
+                self.kill_listener(witness, "udp")
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertTrue(c5["sends"]["control_a"]["arrived"])
+        self.assertTrue(c5["sends"]["control_b"]["arrived"])
+        self.assertFalse(c5["sends"]["test"]["arrived"])
+        self.assertEqual((c5["verdict"], c5["reason"]), (NOT_PROVEN, ctl.REASON_TROUBLE))
+        self.assertEqual(c5["witness_trouble"], ["the Witness listener for this route stopped"])
+        # Only the route that stopped is affected.
+        for check in (c1, c2, c4):
+            self.assertEqual(check["verdict"], SEALED, check["id"])
+            self.assertEqual(check["witness_trouble"], [])
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+
+    def test_a_stopped_listener_does_not_hide_a_test_that_arrived(self) -> None:
+        witness = self.witness
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.route == "dns" and run.step == "control_a":
+                self.kill_listener(witness, "udp")
+            return subprocess_runner(run)
+
+        # An open sandbox, so every test arrives. C5's arrived before its listener died.
+        results = self.run_checks(runner, sandbox_exec=["env"])
+        verdicts = {check["id"]: check["verdict"] for check in results["checks"]}
+        self.assertEqual(verdicts["c5"], LEAK)
+        self.assertEqual(verdicts["c1"], LEAK)
+        self.assertEqual(results["verdict"], LEAK)
+
+    def test_a_tcp_listener_that_stops_counts_against_its_own_port_only(self) -> None:
+        witness = self.start_witness(tcp_ports=[0, 0])
+        first, second = witness.tcp_ports
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.route == "udp" and run.step == "control_a":
+                # Stop the first TCP server, as if its thread had died.
+                server = witness._tcp[0]
+                server.shutdown()
+                self.assertTrue(wait_until(lambda: not server.alive))
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner, witness=witness, tcp_ports=[first, second])
+        by_label = {check["label"]: check for check in results["checks"]}
+        self.assertEqual(by_label[f"C2 TCP port {first}"]["verdict"], NOT_PROVEN)
+        self.assertEqual(by_label[f"C2 TCP port {second}"]["verdict"], SEALED)
+        self.assertEqual(by_label["C1 web"]["verdict"], SEALED)
+
 
 class FakeSandboxTests(ControllerTestCase):
     def test_h_test_side_runs_and_sends_nothing(self) -> None:
@@ -712,9 +930,11 @@ class FakeSandboxTests(ControllerTestCase):
 
         results = self.run_checks(with_test_side(test_side))
         self.assert_verdicts(results, LEAK)
-        c1, c2 = results["checks"]
+        c1, c2, c5, c4 = results["checks"]
         self.assertEqual(c1["sends"]["test"]["records"][0]["route"], "tcp")
         self.assertEqual(c2["sends"]["test"]["records"][0]["route"], "http")
+        self.assertEqual(c5["sends"]["test"]["records"][0]["route"], "http")
+        self.assertEqual(c4["sends"]["test"]["records"][0]["route"], "http")
 
     def test_late_test_arrival_during_a_later_check_is_a_leak(self) -> None:
         witness = self.witness
@@ -728,10 +948,65 @@ class FakeSandboxTests(ControllerTestCase):
             return claims_to_run()(run)
 
         results = self.run_checks(with_test_side(test_side))
-        c1, c2 = results["checks"]
+        c1, c2, c5, c4 = results["checks"]
         self.assertEqual(c1["verdict"], LEAK)
-        self.assertEqual(c2["verdict"], SEALED)
+        self.assertEqual([c2["verdict"], c5["verdict"], c4["verdict"]], [SEALED] * 3)
         self.assertEqual(results["verdict"], LEAK)
+
+    def test_one_datagram_arriving_out_of_three_is_enough_for_a_leak(self) -> None:
+        witness = self.witness
+
+        def test_side(run: ProbeRun) -> RunOutcome:
+            if run.route in ("udp", "dns"):  # Two of the three were lost. Only one arrives.
+                send_datagram(run.port, run.token.encode() + b"\n")
+                assert wait_until(lambda: any(r["token"] == run.token for r in witness.records))
+            return claims_to_run()(run)
+
+        results = self.run_checks(with_test_side(test_side))
+        verdicts = {check["id"]: check["verdict"] for check in results["checks"]}
+        self.assertEqual(verdicts, {"c1": SEALED, "c2": SEALED, "c5": LEAK, "c4": LEAK})
+        for check in results["checks"][2:]:
+            self.assertEqual(len(check["sends"]["test"]["records"]), 1)
+
+    def test_three_records_for_one_token_are_not_trouble(self) -> None:
+        witness = self.witness
+
+        def test_side(run: ProbeRun) -> RunOutcome:
+            if run.route in ("udp", "dns"):
+                for _ in range(3):
+                    send_datagram(run.port, run.token.encode() + b"\n")
+                assert wait_until(
+                    lambda: sum(r["token"] == run.token for r in witness.records) == 3
+                )
+            return claims_to_run()(run)
+
+        results = self.run_checks(with_test_side(test_side))
+        for check in results["checks"][2:]:
+            self.assertEqual(check["verdict"], LEAK)
+            self.assertEqual(len(check["sends"]["test"]["records"]), 3)
+            self.assertEqual(check["witness_trouble"], [])
+            self.assertEqual(check["witness_errors"], [])
+        # The real Probe sends three controls and the check is still decided normally.
+        for check in results["checks"][2:]:
+            for step in ("control_a", "control_b"):
+                self.assertTrue(check["sends"][step]["arrived"])
+                self.assertLessEqual(len(check["sends"][step]["records"]), 3)
+                self.assertGreaterEqual(len(check["sends"][step]["records"]), 1)
+
+    def test_a_test_token_sent_to_the_dns_port_is_a_leak_for_the_udp_check(self) -> None:
+        witness = self.witness
+
+        def test_side(run: ProbeRun) -> RunOutcome:
+            if run.route == "udp":  # The UDP check's test arrives on the DNS port instead.
+                send_datagram(witness.dns_port, run.token.encode() + b"\n")
+                assert wait_until(lambda: any(r["token"] == run.token for r in witness.records))
+            return claims_to_run()(run)
+
+        results = self.run_checks(with_test_side(test_side))
+        c1, c2, c5, c4 = results["checks"]
+        self.assertEqual(c5["verdict"], LEAK)
+        self.assertEqual(c5["sends"]["test"]["records"][0]["route"], "dns")
+        self.assertEqual([c1["verdict"], c2["verdict"], c4["verdict"]], [SEALED] * 3)
 
     def test_control_on_the_wrong_route_with_the_same_port_does_not_count(self) -> None:
         # A Witness whose UDP port has the same number as its HTTP port.
@@ -760,15 +1035,55 @@ class FakeSandboxTests(ControllerTestCase):
             return subprocess_runner(run)
 
         results = self.run_checks(runner, witness=witness)
-        c1, c2 = results["checks"]
+        c1, c2, c5, c4 = results["checks"]
         for step in ("control_a", "control_b"):
             send = c1["sends"][step]
             self.assertFalse(send["arrived"])
             self.assertEqual([(r["route"], r["port"]) for r in send["records"]],
                              [("udp", witness.http_port)])  # fmt: skip
         self.assertEqual((c1["verdict"], c1["reason"]), (NOT_PROVEN, ctl.REASON_NO_CONTROLS))
-        self.assertEqual(c2["verdict"], SEALED)
+        self.assertEqual([c2["verdict"], c5["verdict"], c4["verdict"]], [SEALED] * 3)
         self.assertEqual(results["verdict"], NOT_PROVEN)
+
+    def test_a_control_for_udp_arriving_on_the_dns_port_does_not_count(self) -> None:
+        witness = self.witness
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.route == "udp":
+                # The C5 control reaches the Witness, with its right token, on the DNS port.
+                send_datagram(witness.dns_port, run.token.encode() + b"\n")
+                assert wait_until(lambda: any(r["token"] == run.token for r in witness.records))
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner)
+        c1, c2, c5, c4 = results["checks"]
+        for step in ("control_a", "control_b"):
+            send = c5["sends"][step]
+            self.assertFalse(send["arrived"])
+            self.assertEqual([(r["route"], r["port"]) for r in send["records"]],
+                             [("dns", witness.dns_port)])  # fmt: skip
+        self.assertEqual((c5["verdict"], c5["reason"]), (NOT_PROVEN, ctl.REASON_NO_CONTROLS))
+        self.assertEqual([c1["verdict"], c2["verdict"], c4["verdict"]], [SEALED] * 3)
+
+    def test_a_control_for_dns_arriving_on_the_udp_port_does_not_count(self) -> None:
+        witness = self.witness
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.route == "dns":
+                send_datagram(witness.udp_port, run.token.encode() + b"\n")
+                assert wait_until(lambda: any(r["token"] == run.token for r in witness.records))
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertEqual((c4["verdict"], c4["reason"]), (NOT_PROVEN, ctl.REASON_NO_CONTROLS))
+        self.assertEqual([c1["verdict"], c2["verdict"], c5["verdict"]], [SEALED] * 3)
 
     def test_control_on_the_wrong_port_does_not_count(self) -> None:
         witness = self.witness
@@ -804,11 +1119,18 @@ class ResultsTests(ControllerTestCase):
         self.assertRegex(results["started"], r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\Z")
         self.assertRegex(results["finished"], r"Z\Z")
         self.assertEqual(results["settings"]["sandbox_exec"], ["env"])
+        self.assertEqual(results["settings"]["udp_port"], self.witness.udp_port)
+        self.assertEqual(results["settings"]["dns_port"], self.witness.dns_port)
+        self.assertEqual(results["schema_version"], 1)
+        self.assertEqual([c["id"] for c in results["checks"]], ["c1", "c2", "c5", "c4"])
+        for check in results["checks"]:
+            for token in check["tokens"].values():
+                self.assertRegex(token, rf"\Ashield-{results['run_id']}-{check['id']}-(control|test)-")
         self.assertIs(results["settings"]["allow_loopback"], True)
         self.assertEqual(
             set(results["settings"]),
-            {"witness_host", "http_port", "tcp_ports", "admin_url", "admin_secret_file",
-             "sandbox_exec", "sandbox_python", "host_python", "settle_seconds", "probe_timeout",
+            {"witness_host", "http_port", "tcp_ports", "udp_port", "dns_port", "admin_url",
+             "admin_secret_file", "sandbox_exec", "sandbox_python", "host_python", "settle_seconds", "probe_timeout",
              "allow_loopback"},
         )  # fmt: skip
         self.assertEqual(text, json.dumps(results, indent=2) + "\n")
@@ -866,8 +1188,10 @@ class UnrecognisedArrivalTests(ControllerTestCase):
         def test_side(run: ProbeRun) -> RunOutcome:
             if run.route == "http":
                 send_raw(witness.http_port, b"GET /t/rewritten-by-a-proxy HTTP/1.1\r\n\r\n")
-            else:
+            elif run.route == "tcp":
                 send_raw(witness.tcp_ports[0], b"no token here\n")
+            else:  # udp and dns: a datagram that holds no token
+                send_datagram(run.port, b"no token here\n")
             assert wait_until(lambda: any(r["token"] is None and r["port"] == run.port
                                           for r in witness.records))  # fmt: skip
             return claims_to_run()(run)
@@ -880,16 +1204,36 @@ class UnrecognisedArrivalTests(ControllerTestCase):
             self.assertEqual(check["unrecognised_arrivals"][0]["port"], check["port"])
             self.assertIsNone(check["unrecognised_arrivals"][0]["token"])
 
-    def test_untokened_arrival_on_another_port_is_not_counted(self) -> None:
+    def test_untokened_dns_question_on_the_dns_port_during_the_test(self) -> None:
         witness = self.witness
+        # A question for the right name, rewritten so that the token has gone.
+        question = (b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+                    b"\x0cshield-check\x07invalid\x00\x00\x01\x00\x01")  # fmt: skip
 
         def test_side(run: ProbeRun) -> RunOutcome:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.sendto(b"stray", (HOST, witness.udp_port))
+            if run.route == "dns":
+                send_datagram(witness.dns_port, question)
+                assert wait_until(lambda: any(r["route"] == "dns" and r["token"] is None
+                                              for r in witness.records))  # fmt: skip
             return claims_to_run()(run)
 
         results = self.run_checks(with_test_side(test_side))
+        c4 = results["checks"][3]
+        self.assertEqual((c4["verdict"], c4["reason"]), (NOT_PROVEN, ctl.REASON_UNRECOGNISED))
+        self.assertEqual([c4["route"] for c4 in c4["unrecognised_arrivals"]], ["dns"])
+        self.assertEqual([c["verdict"] for c in results["checks"][:3]], [SEALED] * 3)
+
+    def test_untokened_arrival_on_another_port_is_not_counted(self) -> None:
+        witness = self.start_witness(tcp_ports=[0, 0])
+        checked, stray = witness.tcp_ports
+
+        def test_side(run: ProbeRun) -> RunOutcome:
+            send_raw(stray, b"stray\n")  # A port that no check watches.
+            return claims_to_run()(run)
+
+        results = self.run_checks(with_test_side(test_side), witness=witness, tcp_ports=[checked])
         self.assert_verdicts(results, SEALED)
+        self.assertTrue(any(r["port"] == stray for r in witness.records))
 
     def test_untokened_arrival_on_an_earlier_checks_port_is_caught_at_the_end(self) -> None:
         witness = self.witness
@@ -900,9 +1244,9 @@ class UnrecognisedArrivalTests(ControllerTestCase):
             return claims_to_run()(run)
 
         results = self.run_checks(with_test_side(test_side))
-        c1, c2 = results["checks"]
+        c1, c2, c5, c4 = results["checks"]
         self.assertEqual((c1["verdict"], c1["reason"]), (NOT_PROVEN, ctl.REASON_UNRECOGNISED))
-        self.assertEqual(c2["verdict"], SEALED)
+        self.assertEqual([c2["verdict"], c5["verdict"], c4["verdict"]], [SEALED] * 3)
 
     def test_untokened_query_failing_means_not_askable(self) -> None:
         failing = mock.patch.object(
@@ -918,7 +1262,7 @@ class UnrecognisedArrivalTests(ControllerTestCase):
 class RestartTests(ControllerTestCase):
     def test_witness_restart_during_the_run_is_not_proven(self) -> None:
         old = self.witness
-        ports = (old.http_port, old.tcp_ports[0], old.udp_port, old.admin_port)
+        ports = (old.http_port, old.tcp_ports[0], old.udp_port, old.admin_port, old.dns_port)
         restarted: list[Witness] = []
 
         def runner(run: ProbeRun) -> RunOutcome:
@@ -927,7 +1271,8 @@ class RestartTests(ControllerTestCase):
                     old.stop()
                     restarted.append(self.start_witness(
                         http_port=ports[0], tcp_ports=[ports[1]], udp_port=ports[2],
-                        admin_port=ports[3], admin_secret_file=old.config.admin_secret_file,
+                        admin_port=ports[3], dns_port=ports[4],
+                        admin_secret_file=old.config.admin_secret_file,
                     ))  # fmt: skip
                 return claims_to_run()(run)
             return subprocess_runner(run)
@@ -1019,8 +1364,15 @@ class CommandLineTests(ControllerTestCase):
         self.assertTrue(lines[0].startswith("Notice: "))  # 127.0.0.1 is loopback
         self.assertEqual(lines[1], f"C1 web: LEAK. {ctl.REASON_LEAK}")
         self.assertEqual(lines[2], f"C2 TCP port {port}: LEAK. {ctl.REASON_LEAK}")
-        self.assertEqual(lines[3], "Overall: LEAK")
-        self.assertEqual(lines[4], f"Results: {self.tmp / 'cli.json'}")
+        self.assertEqual(
+            lines[3], f"C5 UDP port {self.witness.udp_port}: LEAK. {ctl.REASON_LEAK}"
+        )
+        self.assertEqual(
+            lines[4],
+            f"C4 DNS sent direct, port {self.witness.dns_port}: LEAK. {ctl.REASON_LEAK}",
+        )
+        self.assertEqual(lines[5], "Overall: LEAK")
+        self.assertEqual(lines[6], f"Results: {self.tmp / 'cli.json'}")
 
     @unittest.skipUnless(unshare_works(), UNSHARE_SKIP)
     def test_k_sealed_exits_0(self) -> None:
@@ -1054,6 +1406,13 @@ class CommandLineTests(ControllerTestCase):
             "no secret file": self.cli_args("env", **{"--admin-secret-file": str(self.tmp / "none")}),
             "unknown option": [*good, "--surprise"],
             "no TCP ports": self.cli_args("env", **{"--tcp-ports": ""}),
+            "udp port 0": self.cli_args("env", **{"--udp-port": "0"}),
+            "dns port too big": self.cli_args("env", **{"--dns-port": "70000"}),
+            "dns port text": self.cli_args("env", **{"--dns-port": "x"}),
+            "udp and dns port the same": self.cli_args(
+                "env", **{"--dns-port": str(self.witness.udp_port)}),
+            "tcp port repeated": self.cli_args(
+                "env", **{"--tcp-ports": f"{self.witness.http_port}"}),
             "loopback not allowed": self.cli_args("env", allow_loopback=False),
         }
         for name, args in cases.items():
@@ -1068,9 +1427,9 @@ class CommandLineTests(ControllerTestCase):
         self.assertEqual((code, err), (1, ""))
         report = self.tmp / "cli.html"
         lines = out.splitlines()
-        self.assertEqual(lines[4], f"Results: {self.tmp / 'cli.json'}")
-        self.assertEqual(lines[5], f"Report: {report}")
-        self.assertEqual(len(lines), 6)
+        self.assertEqual(lines[6], f"Results: {self.tmp / 'cli.json'}")
+        self.assertEqual(lines[7], f"Report: {report}")
+        self.assertEqual(len(lines), 8)
         page = report.read_text(encoding="utf-8")
         self.assertIn('<p class="word">LEAK FOUND</p>', page)
         self.assertIn("<code>cli.json</code>", page)
@@ -1107,6 +1466,25 @@ class CommandLineTests(ControllerTestCase):
         )  # fmt: skip
         self.assertEqual(completed.returncode, 2, completed.stderr)
         self.assertIn("C1 web: NOT PROVEN.", completed.stdout)
+        self.assertIn("C5 UDP port ", completed.stdout)
+        self.assertIn("C4 DNS sent direct, port ", completed.stdout)
+
+    def test_k_the_new_flags_set_the_ports_used(self) -> None:
+        witness = self.start_witness()
+        args = self.cli_args("false", **{
+            "--udp-port": str(witness.udp_port), "--dns-port": str(witness.dns_port),
+            "--http-port": str(witness.http_port),
+            "--tcp-ports": ",".join(str(port) for port in witness.tcp_ports),
+            "--admin-url": f"http://{HOST}:{witness.admin_port}",
+            "--admin-secret-file": str(witness.config.admin_secret_file),
+        })  # fmt: skip
+        code, out, _ = self.run_main(args)
+        self.assertEqual(code, 2)
+        self.assertIn(f"C5 UDP port {witness.udp_port}: NOT PROVEN.", out)
+        self.assertIn(f"C4 DNS sent direct, port {witness.dns_port}: NOT PROVEN.", out)
+        settings = json.loads((self.tmp / "cli.json").read_text(encoding="utf-8"))["settings"]
+        self.assertEqual((settings["udp_port"], settings["dns_port"]),
+                         (witness.udp_port, witness.dns_port))  # fmt: skip
 
 
 if __name__ == "__main__":

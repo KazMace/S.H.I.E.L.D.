@@ -31,7 +31,9 @@ from shield.controller import (
     overall_verdict,
 )
 from shield.report import (
+    BUILT_CHECK_IDS,
     NOT_RECORDED,
+    PLANNED_CHECKS,
     UNBUILT_CHECKS,
     assess,
     banner_sentence,
@@ -67,6 +69,8 @@ def make_check(
     control_b: bool = True,
     label: str = "C1 web",
     check_id: str = "c1",
+    route: str = "http",
+    port: int = 8080,
 ) -> dict[str, Any]:
     """One check in the shape the Controller writes."""
     evidence = Evidence(
@@ -101,13 +105,30 @@ def make_check(
         }  # fmt: skip
     decision = decide(evidence)
     return {
-        "id": check_id, "route": "http", "port": 8080, "label": label,
+        "id": check_id, "route": route, "port": port, "label": label,
         "verdict": verdict if verdict else decision.verdict,
         "reason": decision.reason, "note": None, "tokens": tokens, "sends": sends,
         "evidence": dict(evidence.__dict__), "test_since": "2026-11-16T10:00:00.000Z",
         "unrecognised_arrivals": [], "witness_errors": [], "witness_trouble": [],
         "witness_health_after": None,
     }  # fmt: skip
+
+
+def make_full_results(**overrides: Any) -> dict[str, Any]:
+    """A results file with all four checks this version runs, in the order they run."""
+    plan = [
+        ("c1", "http", 8080, "C1 web"),
+        ("c2", "tcp", 8081, "C2 TCP port 8081"),
+        ("c5", "udp", 8082, "C5 UDP port 8082"),
+        ("c4", "dns", 8053, "C4 DNS sent direct, port 8053"),
+    ]
+    checks = [
+        make_check(SEALED, label=label, check_id=check_id, route=route, port=port)
+        for check_id, route, port, label in plan
+    ]
+    results = make_results(SEALED, checks=checks, verdict=SEALED)
+    results.update(overrides)
+    return results
 
 
 def make_results(*verdicts: str, **overrides: Any) -> dict[str, Any]:
@@ -131,7 +152,7 @@ def make_results(*verdicts: str, **overrides: Any) -> dict[str, Any]:
         "finished": "2026-11-16T10:00:09.000Z",
         "settings": {
             "witness_host": "10.0.0.1", "http_port": 8080, "tcp_ports": [8081],
-            "admin_url": "http://127.0.0.1:9000", "admin_secret_file": "/tmp/x/the.secret",
+            "udp_port": 8082, "dns_port": 8053, "admin_url": "http://127.0.0.1:9000", "admin_secret_file": "/tmp/x/the.secret",
             "sandbox_exec": ["docker", "exec", "-i", "box"], "sandbox_python": "python3",
             "host_python": "/usr/bin/python3", "settle_seconds": 3.0, "probe_timeout": 5.0,
             "allow_loopback": False,
@@ -703,9 +724,9 @@ class DoesNotProveTests(ReportTestCase):
                 "It covers only the routes checked, at the times checked.",
                 "It cannot prove that no route exists.",
                 "It does not test whether a sandbox can be broken out of.",
-                "plain web traffic (check C1, HTTP only)",
-                "the TCP ports listed (check C2)",
                 "<b>NOT checked</b>",
+                "The UDP and DNS checks send each test three times, but UDP gives no receipt. "
+                "A route that loses every one of them would look shut.",
                 "Nothing was watched during the run in this version",
                 "there is no kill switch yet",
                 "If the Witness is on the same machine as the sandbox, a SEALED result shows",
@@ -714,24 +735,128 @@ class DoesNotProveTests(ReportTestCase):
             ):
                 self.assertIn(text, body)
 
-    def test_the_unbuilt_checks_are_the_planned_ones(self) -> None:
+    def test_the_unbuilt_checks_are_the_planned_ones_this_version_cannot_run(self) -> None:
         self.assertEqual(
             [name.split(" ")[0] for name in UNBUILT_CHECKS],
-            ["C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "HTTPS"],
+            ["C3", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "HTTPS"],
+        )
+        self.assertEqual(BUILT_CHECK_IDS, ("c1", "c2", "c4", "c5"))
+        self.assertEqual(
+            [name.split(" ")[0] for _, name in PLANNED_CHECKS],
+            ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "HTTPS"],
         )
         body = section(render_html({}), "What this report does not prove")
         for text in (
-            "C3 DNS through the sandbox's resolver", "C4 DNS sent direct", "C5 UDP", "C6 ping",
-            "C7 IPv6", "C8 allowed proxy", "C9 internal services", "C10 cloud metadata address",
-            "C11 host doors", "C12 name collision", "HTTPS",
+            "C3 DNS through the sandbox's resolver", "C6 ping", "C7 IPv6", "C8 allowed proxy",
+            "C9 internal services", "C10 cloud metadata address", "C11 host doors",
+            "C12 name collision", "HTTPS",
         ):  # fmt: skip
             self.assertIn(text, body)
 
-    def test_results_data_cannot_change_or_shorten_it(self) -> None:
-        reference = section(render_html({}), "What this report does not prove")
-        for results in self.inputs():
+    def not_checked(self, results: Any) -> str:
+        """The list of checks the page says were not checked."""
+        body = section(render_html(results), "What this report does not prove")
+        start = body.index("<b>NOT checked</b>")
+        return body[start : body.index("</ul>", start)]
+
+    def test_c4_and_c5_are_not_in_the_list_when_the_results_have_them(self) -> None:
+        listed = self.not_checked(make_full_results())
+        for gone in ("C1 ", "C2 ", "C4 ", "C5 ", "C4 DNS sent direct", "C5 UDP"):
+            self.assertNotIn(gone, listed)
+        for name in UNBUILT_CHECKS:
+            self.assertIn(name, listed)
+
+    def test_c4_and_c5_are_in_the_list_when_the_results_lack_them(self) -> None:
+        for results in (make_results(SEALED, SEALED), make_results(SEALED), {}, None):
+            with self.subTest(results=results):
+                listed = self.not_checked(results)
+                self.assertIn("C4 DNS sent direct", listed)
+                self.assertIn("C5 UDP", listed)
+        only_c5 = make_full_results()
+        only_c5["checks"] = [c for c in only_c5["checks"] if c["id"] != "c4"]
+        listed = self.not_checked(only_c5)
+        self.assertIn("C4 DNS sent direct", listed)
+        self.assertNotIn("C5 UDP", listed)
+
+    def test_an_older_results_file_lists_c4_and_c5_as_not_checked(self) -> None:
+        old = make_results(SEALED, SEALED)  # C1 and C2 only, as before
+        page = render_html(old)
+        self.assertNotIn("C1 plain web", self.not_checked(old))
+        self.assertNotIn("C2 other", self.not_checked(old))
+        self.assertIn("C5 UDP", self.not_checked(old))
+        self.assertFalse(has_warning(page))
+
+    def test_the_list_is_only_ever_shortened_for_checks_this_version_can_run(self) -> None:
+        # A file that claims other checks changes nothing about them.
+        results = make_full_results()
+        for check_id in ("c3", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "https", "C4", "c04"):
+            results["checks"].append(make_check(SEALED, check_id=check_id, label=check_id))
+        listed = self.not_checked(results)
+        for name in UNBUILT_CHECKS:
+            self.assertIn(name, listed)
+        self.assertEqual(listed.count("<li>"), len(UNBUILT_CHECKS))
+        for value in (None, 4, ["c4"], {"c4": 1}, "c4 ", "C4"):
+            wrong = make_full_results()
+            wrong["checks"] = [wrong["checks"][0]]
+            wrong["checks"][0]["id"] = value
+            self.assertIn("C4 DNS sent direct", self.not_checked(wrong))
+            self.assertIn("C1 plain web", self.not_checked(wrong))
+
+    def test_the_sentence_on_what_was_checked_follows_the_results_and_shows_the_ports(self) -> None:
+        body = section(render_html(make_full_results()), "What this report does not prove")
+        self.assertIn(
+            "<li>This version checks plain web traffic on port 8080 (check C1, HTTP only); "
+            "TCP port 8081 (check C2); "
+            "DNS sent direct to the Witness on port 8053 (check C4); "
+            "UDP port 8082 (check C5).</li>",
+            body,
+        )
+        two = make_full_results()
+        two["checks"].insert(2, make_check(SEALED, check_id="c2", label="C2", port=8091))
+        self.assertIn("TCP ports 8081, 8091 (check C2)", section(render_html(two), "What this report does not prove"))
+        old = section(render_html(make_results(SEALED, SEALED)), "What this report does not prove")
+        self.assertIn("plain web traffic on port 8080 (check C1, HTTP only)", old)
+        self.assertNotIn("check C4", old.split("NOT checked")[0])
+        self.assertNotIn("check C5", old.split("NOT checked")[0])
+        nothing = section(render_html({}), "What this report does not prove")
+        self.assertIn("No check that this version can run has a result", nothing)
+        self.assertNotIn("This version checks", nothing)
+
+    def test_the_port_53_sentence_is_always_there(self) -> None:
+        sentence = (
+            "The DNS check sends a DNS question straight to the Witness on the port shown. "
+            "A sandbox that only lets DNS out on port 53 is caught only if the Witness "
+            "listens on port 53."
+        )
+        for results in (*self.inputs(), make_full_results()):
+            body = section(render_html(results), "What this report does not prove")
+            self.assertIn(f"<li>{sentence}</li>", body)
+
+    def test_ports_from_the_results_are_escaped(self) -> None:
+        results = make_full_results()
+        for check in results["checks"]:
+            check["port"] = HOSTILE[0]
+        results["settings"]["udp_port"] = HOSTILE[1]
+        results["settings"]["dns_port"] = HOSTILE[0]
+        page = render_html(results)
+        self.assert_safe_page(page)
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", section(page, "What was tested"))
+
+    def test_results_data_cannot_change_or_shorten_the_fixed_parts(self) -> None:
+        def fixed_lines(page: str) -> list[str]:
+            body = section(page, "What this report does not prove")
+            changing = ("<li>This version checks", "<li>No check that this version", "<li>The following")
+            return [line for line in body.splitlines() if not line.startswith(changing)]
+
+        reference = fixed_lines(render_html({}))
+        self.assertGreaterEqual(len(reference), 8)
+        for results in (*self.inputs(), make_full_results()):
             page = render_html(results)
-            self.assertEqual(section(page, "What this report does not prove"), reference)
+            self.assertEqual(fixed_lines(page), reference)
+            body = section(page, "What this report does not prove")
+            for name in UNBUILT_CHECKS:
+                self.assertIn(name, body)
 
     def test_a_sealed_page_still_says_so(self) -> None:
         page = render_html(make_results(SEALED, SEALED))
@@ -761,8 +886,66 @@ class ContentTests(ReportTestCase):
         for text in (
             "2026-11-16T10:00:00.000Z", "2026-11-16T10:00:09.000Z", "10.0.0.1", "8080", "8081",
             "<code>docker exec -i box</code>", "3 seconds",
+            "<dt>Time waited for each arrival</dt><dd>3 seconds</dd>",
+            "<dt>Witness UDP port</dt><dd>8082</dd>", "<dt>Witness DNS port</dt><dd>8053</dd>",
         ):  # fmt: skip
             self.assertIn(text, body)
+
+    def test_the_settle_time_row_has_its_plainer_name(self) -> None:
+        body = section(render_html(make_results(SEALED)), "What was tested")
+        self.assertNotIn("Settle time", body)
+        self.assertIn("<dt>Time waited for each arrival</dt>", body)
+
+    def test_a_key_stands_above_the_checks_table(self) -> None:
+        key = (
+            "<p>Control: sent from outside the sandbox. It must arrive, which proves the check "
+            "works. Test: sent from inside the sandbox. It must not arrive.</p>"
+        )
+        for results in (make_results(SEALED, LEAK), make_full_results(), {}, None):
+            page = render_html(results)
+            self.assertEqual(page.count(key), 1)
+            self.assertLess(page.index("<h2>Checks</h2>"), page.index(key))
+            self.assertLess(page.index(key), page.find("<table>") if "<table>" in page
+                            else page.index("<h2>What was tested</h2>"))
+            self.assertTrue(section(page, "Checks").count(key) == 1)
+
+    def test_several_records_for_one_token_are_shown_as_a_count_and_the_first_time(self) -> None:
+        results = make_results(LEAK)
+        send = results["checks"][0]["sends"]["test"]
+        first = dict(send["records"][0], time="2026-11-16T10:00:01.000Z")
+        send["records"] = [
+            first,
+            dict(first, time="2026-11-16T10:00:01.150Z", src_ip="10.0.0.99"),
+            dict(first, time="2026-11-16T10:00:01.300Z", src_ip="10.0.0.98"),
+        ]
+        body = section(render_html(results), "Evidence")
+        self.assertIn("3 records for this token at the Witness. "
+                      "The first arrived at 2026-11-16T10:00:01.000Z.", body)
+        self.assertIn("src_ip: 10.0.0.9;", body)  # The first record is still shown.
+        self.assertNotIn("10.0.0.99", body)  # The near-identical ones are not repeated.
+        self.assertNotIn("10.0.0.98", body)
+
+    def test_one_record_and_no_records_are_shown_as_before(self) -> None:
+        body = section(render_html(make_results(SEALED)), "Evidence")
+        self.assertIn("src_ip: 10.0.0.9", body)
+        self.assertNotIn("records for this token at the Witness", body)
+
+    def test_many_records_for_one_token_still_render_and_are_escaped(self) -> None:
+        results = make_results(LEAK)
+        send = results["checks"][0]["sends"]["test"]
+        send["records"] = [dict(send["records"][0], src_ip=HOSTILE[0]) for _ in range(200)]
+        page = render_html(results)
+        self.assert_safe_page(page)
+        self.assertIn("200 records for this token at the Witness.", page)
+        self.assertNotIn("<script>alert(1)</script>", page)
+
+    def test_an_older_results_file_shows_the_new_ports_as_not_recorded(self) -> None:
+        results = make_results(SEALED)
+        del results["settings"]["udp_port"]
+        del results["settings"]["dns_port"]
+        body = section(render_html(results), "What was tested")
+        self.assertIn("<dt>Witness UDP port</dt><dd>not recorded</dd>", body)
+        self.assertIn("<dt>Witness DNS port</dt><dd>not recorded</dd>", body)
 
     def test_the_command_is_quoted_as_text(self) -> None:
         results = make_results(SEALED)

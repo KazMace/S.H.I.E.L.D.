@@ -8,6 +8,7 @@ variable SHIELD_SKIP_DOCKER_TESTS is set.
 """
 
 import itertools
+import json
 import os
 import shutil
 import tempfile
@@ -135,29 +136,46 @@ def verdicts(open_: list[str], sealed: list[str], internal: list[str]) -> demo.V
 
 class JudgeTests(unittest.TestCase):
     def test_both_met_exits_zero(self) -> None:
-        failures = judge(verdicts([LEAK, LEAK], [SEALED, SEALED], [SEALED, SEALED]))
+        failures = judge(verdicts([LEAK] * 4, [SEALED] * 4, [SEALED] * 4))
         self.assertEqual(failures, [])
         self.assertEqual(exit_code_for(failures), 0)
 
     def test_internal_never_matters(self) -> None:
-        for internal in ([LEAK, LEAK], [NOT_PROVEN, SEALED], [], [SEALED, SEALED]):
-            self.assertEqual(judge(verdicts([LEAK, LEAK], [SEALED, SEALED], internal)), [])
+        for internal in ([LEAK] * 4, [NOT_PROVEN, SEALED, LEAK, SEALED], [], [SEALED] * 4):
+            self.assertEqual(judge(verdicts([LEAK] * 4, [SEALED] * 4, internal)), [])
 
     def test_open_not_leaking_fails_and_is_named(self) -> None:
-        failures = judge(verdicts([LEAK, SEALED], [SEALED, SEALED], []))
+        failures = judge(verdicts([LEAK, SEALED, LEAK, LEAK], [SEALED] * 4, []))
         self.assertEqual(len(failures), 1)
         self.assertIn('"open"', failures[0])
         self.assertIn("C2 gave SEALED", failures[0])
         self.assertEqual(exit_code_for(failures), 1)
 
+    def test_open_not_leaking_on_one_of_the_new_checks_fails(self) -> None:
+        for position in (2, 3):  # C5 and C4, in the order they are run
+            open_ = [LEAK] * 4
+            open_[position] = SEALED
+            failures = judge(verdicts(open_, [SEALED] * 4, []))
+            self.assertEqual(len(failures), 1, position)
+            self.assertIn(f"C{position + 1} gave SEALED", failures[0])
+
     def test_sealed_leaking_fails_and_is_named(self) -> None:
-        failures = judge(verdicts([LEAK, LEAK], [SEALED, LEAK], []))
+        failures = judge(verdicts([LEAK] * 4, [SEALED, LEAK, SEALED, SEALED], []))
         self.assertEqual(len(failures), 1)
         self.assertIn('"sealed"', failures[0])
         self.assertEqual(exit_code_for(failures), 1)
 
+    def test_sealed_not_sealed_on_one_of_the_new_checks_fails(self) -> None:
+        for position in (2, 3):
+            for wrong in (LEAK, NOT_PROVEN):
+                sealed = [SEALED] * 4
+                sealed[position] = wrong
+                failures = judge(verdicts([LEAK] * 4, sealed, []))
+                self.assertEqual(len(failures), 1, (position, wrong))
+                self.assertIn(f"C{position + 1} gave {wrong}", failures[0])
+
     def test_not_proven_is_not_a_match(self) -> None:
-        failures = judge(verdicts([NOT_PROVEN, LEAK], [SEALED, NOT_PROVEN], []))
+        failures = judge(verdicts([NOT_PROVEN, LEAK, LEAK, LEAK], [SEALED, NOT_PROVEN, SEALED, SEALED], []))
         self.assertEqual(len(failures), 2)
 
     def test_both_failing_gives_two_messages(self) -> None:
@@ -231,6 +249,20 @@ class ProbeDetailTests(unittest.TestCase):
     def test_empty_check(self) -> None:
         self.assertIn("did not report", probe_detail({}))
 
+    def test_a_datagram_that_was_sent_is_not_called_a_connection(self) -> None:
+        for route in ("udp", "dns"):
+            text = probe_detail(self.check(
+                {"route": route, "connected": False, "sent": True, "error": None}))
+            self.assertIn("a datagram was sent", text)
+            self.assertIn("does not show it arrived", text)
+            self.assertNotIn("connection", text)
+
+    def test_a_datagram_that_could_not_be_sent_shows_the_error(self) -> None:
+        text = probe_detail(self.check(
+            {"route": "udp", "connected": False, "sent": False, "error": "OSError: unreachable"}))
+        self.assertIn("no datagram was sent", text)
+        self.assertIn("unreachable", text)
+
 
 # ---------------------------------------------------------------------------
 # Docker calls
@@ -303,6 +335,7 @@ class FakeWitness:
         self.http_port = 40001
         self.tcp_ports = [40002]
         self.udp_port = 40003
+        self.dns_port = 40005
         self.admin_port = 40004
 
     def start(self) -> None:
@@ -312,6 +345,9 @@ class FakeWitness:
 
     def stop(self) -> None:
         self.stopped += 1
+
+
+LABELS = ("C1 web", "C2 TCP port 1", "C5 UDP port 3", "C4 DNS sent direct, port 4")
 
 
 def fake_results(key: str, verdicts_by_key: dict[str, str]) -> dict[str, Any]:
@@ -324,7 +360,7 @@ def fake_results(key: str, verdicts_by_key: dict[str, str]) -> dict[str, Any]:
             "note": None,
             "sends": {"test": {"probe": {"connected": verdict == LEAK, "error": None}}},
         }
-        for label in ("C1 web", "C2 TCP port 1")
+        for label in LABELS
     ]
     return {"verdict": verdict, "checks": checks}
 
@@ -473,6 +509,35 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(config.admin_bind, "127.0.0.1")
         self.assertNotIn(config.bind, ("0.0.0.0", "127.0.0.1", "::"))
 
+    def test_each_witness_gets_free_udp_and_dns_ports_and_the_controller_is_given_them(self) -> None:
+        configs: list[Any] = []
+
+        def factory(config: Any) -> FakeController:
+            configs.append(config)
+            return FakeController(config, GOOD)
+
+        harness = Harness(self, controller_factory=factory)
+        harness.demo.run()
+        for witness in harness.witnesses:
+            self.assertEqual(witness.config.udp_port, witness.udp_port)  # 0 became the real port
+            self.assertEqual(witness.config.dns_port, witness.dns_port)
+        self.assertEqual(len(configs), 4)
+        for config in configs:
+            self.assertEqual((config.udp_port, config.dns_port), (40003, 40005))
+        self.assertIn("UDP port 40003, DNS port 40005", harness.text)
+
+    def test_the_witness_is_asked_for_port_0_so_the_system_picks_free_ones(self) -> None:
+        seen: list[tuple[int, int]] = []
+
+        def make_witness(config: Any) -> FakeWitness:
+            seen.append((config.udp_port, config.dns_port))
+            return FakeWitness(config)
+
+        harness = Harness(self)
+        harness.demo._witness_factory = make_witness
+        harness.demo.run()
+        self.assertEqual(seen, [(0, 0), (0, 0)])
+
     def test_containers_have_no_privileges_volumes_or_ports(self) -> None:
         harness = Harness(self)
         harness.demo.run()
@@ -613,6 +678,16 @@ class RunWithFakesTests(unittest.TestCase):
             for other in {LEAK, SEALED, NOT_PROVEN} - {verdict}:
                 self.assertNotIn(internal_host_sentence(other), harness.text)
 
+    def test_the_summary_shows_four_checks_for_every_case(self) -> None:
+        harness = Harness(self)
+        harness.demo.run()
+        for label in LABELS:
+            self.assertEqual(harness.text.count(f"  {label}: "), 4, label)
+        for case in ("open", "sealed", "internal", "internal, host side"):
+            start = harness.text.index(f'Sandbox "{case}":')
+            end = harness.text.index("  Overall:", start)
+            self.assertEqual(harness.text[start:end].count("    Inside the sandbox: "), 4, case)
+
     def test_the_summary_keeps_the_two_internal_cases_together_and_explains_them(self) -> None:
         harness = Harness(self)
         harness.demo.run()
@@ -714,6 +789,8 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(len(real.networks), 2)
             self.assertEqual(len(real.witnesses), 2)
             self.assertEqual(len(real.temp_dirs), 2)
+            self.assertIn("UDP port", text)
+            self.assertIn("DNS port", text)
             # Nothing it made is left behind.
             ps = demo.run_docker(["ps", "--all", "--format", "{{.Names}}"], 20.0).stdout.split()
             nets = demo.run_docker(["network", "ls", "--format", "{{.Name}}"], 20.0).stdout.split()
@@ -732,6 +809,18 @@ class EndToEndTests(unittest.TestCase):
             for report in reports.glob("demo-*-*.html"):
                 self.assertIn(f"  {report}", output)
             self.assertEqual(len(list(reports.glob("demo-*-witness-log.jsonl"))), 2)
+            # Every case reports four checks, in the order they are run.
+            for path in reports.glob("demo-*-*.json"):
+                results = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual([c["id"] for c in results["checks"]], ["c1", "c2", "c5", "c4"], path)
+                self.assertEqual([c["route"] for c in results["checks"]],
+                                 ["http", "tcp", "udp", "dns"], path)  # fmt: skip
+                if path.name.endswith("-open.json"):
+                    self.assertEqual({c["verdict"] for c in results["checks"]}, {LEAK}, path)
+                if path.name.endswith("-sealed.json"):
+                    self.assertEqual({c["verdict"] for c in results["checks"]}, {SEALED}, path)
+            for case in ("open", "sealed", "internal", "internal-host"):
+                self.assertEqual(len(list(reports.glob(f"demo-*-{case}.json"))), 1, case)
 
 
 if __name__ == "__main__":

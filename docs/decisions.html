@@ -169,6 +169,24 @@
 <p><b>Reason:</b> A reader who sees SEALED must also see its limits on the same page. Some of the text in a results file comes from inside the sandbox and must not be able to change how the page behaves.</p>
 <p><b>Rules out:</b> a report without its limits; scripts or links built from results data.</p>
 
+<h2>D22. UDP and DNS tests are sent three times</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> For the UDP and DNS checks, each control and each test is sent three times, a short moment apart. Any one arriving counts. Every report states that a route which loses all three would still look shut.</p>
+<p><b>Reason:</b> UDP gives no receipt. A single packet lost by chance on an open route would otherwise look like a sealed sandbox.</p>
+<p><b>Rules out:</b> judging a UDP route on one packet.</p>
+
+<h2>D23. The DNS check goes straight to the Witness on a stated port</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Check C4 sends a real DNS question, carrying the token in its name, straight to the Witness on a port the operator chooses. The Witness never answers. The report states the port used and says that a sandbox which lets DNS out only on port 53 is caught only if the Witness listens on port 53.</p>
+<p><b>Reason:</b> Listening on port 53 needs extra rights on most machines, so it is the operator's choice. Saying the port plainly stops a reader assuming more was checked than was.</p>
+<p><b>Rules out:</b> describing C4 as proof that all DNS is shut.</p>
+
+<h2>D24. A stopped listener means NOT PROVEN</h2>
+<p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The Witness reports whether each of its listeners is alive. No check is run unless every listener is present and alive. If a listener stops during a run, the checks on that route are NOT PROVEN, unless the test had arrived, which is a LEAK.</p>
+<p><b>Reason:</b> A listener that has stopped cannot record a test arriving.</p>
+<p><b>Rules out:</b> a SEALED verdict on a route whose listener was not running.</p>
+
 </main>
 </body>
 </html>

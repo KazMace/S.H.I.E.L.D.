@@ -7,6 +7,7 @@ is run as a real process, both as a module and with its source piped in.
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -14,6 +15,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from shield import probe
 from shield.witness import TOKEN_REGEX, make_token
@@ -21,6 +23,8 @@ from shield.witness import TOKEN_REGEX, make_token
 HOST = "127.0.0.1"
 RUN = "0123456789ab"
 TOKEN = make_token(RUN, "c1", "test")
+LONG_TOKEN = make_token(RUN, "c12", "control")  # 64 characters, one more than a DNS label holds
+FITTING_TOKEN = make_token(RUN, "c4", "control")  # 63 characters, the most a label holds
 ROOT = Path(__file__).resolve().parent.parent
 PROBE_SOURCE = (ROOT / "shield" / "probe.py").read_text(encoding="utf-8")
 RESULT_KEYS = {
@@ -93,6 +97,64 @@ def free_closed_port() -> int:
         return int(sock.getsockname()[1])
 
 
+class UdpReceiver:
+    """A UDP socket that keeps what arrives and never replies."""
+
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.bind((HOST, 0))
+        self.port = int(self._sock.getsockname()[1])
+
+    def receive(self, wait: float = 10.0) -> bytes:
+        """The next datagram. Fails the test if none comes in time."""
+        self._sock.settimeout(wait)
+        return self._sock.recvfrom(4096)[0]
+
+    def receive_all(self, count: int) -> list[tuple[bytes, float]]:
+        """The next `count` datagrams, each with the time it was read."""
+        found = []
+        for _ in range(count):
+            data = self.receive()
+            found.append((data, time.monotonic()))
+        return found
+
+    def nothing_more(self, wait: float = 0.3) -> bool:
+        self._sock.settimeout(wait)
+        try:
+            self._sock.recvfrom(4096)
+        except TimeoutError:
+            return True
+        return False
+
+    def close(self) -> None:
+        self._sock.close()
+
+
+def free_closed_udp_port() -> int:
+    """A UDP port that was free a moment ago and has nothing bound to it now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind((HOST, 0))
+        return int(sock.getsockname()[1])
+
+
+def parse_dns_query(data: bytes) -> dict[str, Any]:
+    """Read a DNS query byte by byte. Fails if it is not one plain question."""
+    ident, flags, questions, answers, authority, extra = struct.unpack(">HHHHHH", data[:12])
+    labels: list[str] = []
+    at = 12
+    while data[at] != 0:
+        length = data[at]
+        assert length <= 63, "a label longer than 63"  # also rules out compression pointers
+        labels.append(data[at + 1 : at + 1 + length].decode("ascii"))
+        at += 1 + length
+    qtype, qclass = struct.unpack(">HH", data[at + 1 : at + 5])
+    assert at + 5 == len(data), "bytes after the question"
+    return {
+        "id": ident, "flags": flags, "questions": questions, "answers": answers,
+        "authority": authority, "extra": extra, "labels": labels, "type": qtype, "class": qclass,
+    }  # fmt: skip
+
+
 def probe_args(route: str, port: int, token: str = TOKEN, timeout: str = "5") -> list[str]:
     return ["--route", route, "--host", HOST, "--port", str(port), "--token", token,
             "--timeout", timeout]  # fmt: skip
@@ -117,7 +179,9 @@ def one_json_line(test: unittest.TestCase, stdout: str) -> dict[str, Any]:
     test.assertEqual(len(lines), 1, f"expected exactly one line, got {stdout!r}")
     test.assertTrue(stdout.endswith("\n"))
     result = json.loads(lines[0])
-    test.assertEqual(set(result), RESULT_KEYS)
+    # Only the datagram routes say how many datagrams were sent.
+    extra = {"datagrams_sent"} if result.get("route") in ("udp", "dns") else set()
+    test.assertEqual(set(result), RESULT_KEYS | extra)
     return result
 
 
@@ -144,9 +208,15 @@ class TokenTests(unittest.TestCase):
     def test_send_once_refuses_bad_input(self) -> None:
         bad_calls = [
             ("http", HOST, 80, "not-a-token"),
-            ("udp", HOST, 80, TOKEN),
+            ("icmp", HOST, 80, TOKEN),
             ("http", "localhost", 80, TOKEN),
             ("http", "example.com", 80, TOKEN),
+            ("udp", HOST, 80, "not-a-token"),
+            ("udp", "localhost", 80, TOKEN),
+            ("dns", HOST, 80, "not-a-token"),
+            ("dns", "localhost", 80, TOKEN),
+            ("dns", "example.com", 80, TOKEN),
+            ("dns", HOST, 80, LONG_TOKEN),  # too long to be one DNS label
         ]
         for route, host, port, token in bad_calls:
             with self.subTest(route=route, host=host, token=token):
@@ -161,7 +231,12 @@ class ArgumentTests(unittest.TestCase):
             "bad token": ["--route", "http", "--host", HOST, "--port", port, "--token", "x"],
             "token with newline": ["--route", "tcp", "--host", HOST, "--port", port,
                                    "--token", TOKEN + "\nmore"],
-            "unknown route": ["--route", "udp", "--host", HOST, "--port", port, "--token", TOKEN],
+            "unknown route": ["--route", "icmp", "--host", HOST, "--port", port, "--token", TOKEN],
+            "dns token too long": ["--route", "dns", "--host", HOST, "--port", port,
+                                   "--token", LONG_TOKEN],
+            "udp host name": ["--route", "udp", "--host", "localhost", "--port", port,
+                              "--token", TOKEN],
+            "dns bad token": ["--route", "dns", "--host", HOST, "--port", port, "--token", "x"],
             "host name": ["--route", "http", "--host", "localhost", "--port", port,
                           "--token", TOKEN],
             "port 0": ["--route", "http", "--host", HOST, "--port", "0", "--token", TOKEN],
@@ -223,7 +298,7 @@ class SendTests(unittest.TestCase):
         self.assertTrue(one_json_line(self, completed.stdout)["sent"])
 
     def test_connection_refused_is_reported_and_exits_0(self) -> None:
-        for route in probe.ROUTES:
+        for route in ("http", "tcp"):
             with self.subTest(route=route):
                 completed = run_module(probe_args(route, free_closed_port()))
                 self.assertEqual(completed.returncode, 0)
@@ -272,7 +347,7 @@ class SendTests(unittest.TestCase):
         self.assertFalse(decoy.accepted.wait(0.3))
 
     def test_works_when_piped_to_python(self) -> None:
-        for route in probe.ROUTES:
+        for route in ("http", "tcp"):
             with self.subTest(route=route):
                 listener = self.listener(reply=b"HTTP/1.1 204 No Content\r\n\r\n",
                                          read_until=b"\r\n\r\n" if route == "http" else None)  # fmt: skip
@@ -287,6 +362,195 @@ class SendTests(unittest.TestCase):
         completed = run_piped(probe_args("tcp", 18081, token="shield-nope"))
         self.assertEqual(completed.returncode, 2)
         self.assertEqual(completed.stdout, "")
+
+
+class DatagramTests(unittest.TestCase):
+    def receiver(self) -> UdpReceiver:
+        receiver = UdpReceiver()
+        self.addCleanup(receiver.close)
+        return receiver
+
+    def check_account(self, result: dict[str, Any], route: str, port: int) -> None:
+        self.assertEqual(
+            {k: result[k] for k in ("probe", "route", "host", "port", "attempted")},
+            {"probe": 1, "route": route, "host": HOST, "port": port, "attempted": True},
+        )
+        # Nothing is connected over UDP. "sent" says only that the system took the datagram.
+        self.assertEqual((result["connected"], result["sent"], result["error"]), (False, True, None))
+        self.assertEqual(result["datagrams_sent"], 3)
+        self.assertIsInstance(result["elapsed_ms"], int)
+
+    def test_udp_sends_exactly_the_token_and_a_newline_three_times_150_ms_apart(self) -> None:
+        receiver = self.receiver()
+        completed = run_module(probe_args("udp", receiver.port))
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = one_json_line(self, completed.stdout)
+        self.check_account(result, "udp", receiver.port)
+        received = receiver.receive_all(3)
+        self.assertEqual([data for data, _ in received], [TOKEN.encode() + b"\n"] * 3)
+        self.assertTrue(receiver.nothing_more())  # Three datagrams and no more.
+        self.assertGreaterEqual(result["elapsed_ms"], 290)
+        self.assertLess(result["elapsed_ms"], 3000)
+
+    def test_dns_sends_the_identical_query_three_times(self) -> None:
+        receiver = self.receiver()
+        completed = run_module(probe_args("dns", receiver.port))
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = one_json_line(self, completed.stdout)
+        self.check_account(result, "dns", receiver.port)
+        datagrams = [data for data, _ in receiver.receive_all(3)]
+        self.assertTrue(receiver.nothing_more())
+        self.assertEqual(datagrams[0], datagrams[1])  # The same bytes, so the same id too.
+        self.assertEqual(datagrams[0], datagrams[2])
+        self.assertEqual(parse_dns_query(datagrams[0])["labels"][0], TOKEN)
+
+    def test_a_listener_that_only_records_the_third_datagram_still_gets_the_token(self) -> None:
+        receiver = self.receiver()
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                completed = run_module(probe_args(route, receiver.port))
+                self.assertEqual(completed.returncode, 0)
+                first, second, third = (data for data, _ in receiver.receive_all(3))
+                self.assertIn(TOKEN.encode(), third)  # Whatever was lost, this one carries it.
+                self.assertEqual(third, first)
+                self.assertEqual(third, second)
+
+    def test_the_three_sends_stay_inside_the_overall_timeout(self) -> None:
+        receiver = self.receiver()
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                started = time.monotonic()
+                completed = run_module(probe_args(route, receiver.port, timeout="0.2"))
+                self.assertEqual(completed.returncode, 0)
+                result = one_json_line(self, completed.stdout)
+                self.assertLess(result["elapsed_ms"], 260)
+                self.assertIn(result["datagrams_sent"], (1, 2))  # No room for a third
+                self.assertTrue(result["sent"])
+                self.assertLess(time.monotonic() - started, 10)
+                while not receiver.nothing_more(0.05):
+                    pass
+
+    def test_datagrams_sent_counts_the_sends_that_worked(self) -> None:
+        real = socket.socket.sendto
+        calls = []
+
+        def flaky(sock: socket.socket, data: bytes, address: Any) -> int:
+            calls.append(data)
+            if len(calls) == 2:
+                raise OSError(101, "Network is unreachable")
+            return real(sock, data, address)
+
+        receiver = self.receiver()
+        with mock.patch.object(socket.socket, "sendto", flaky):
+            result = probe.send_once("udp", HOST, receiver.port, TOKEN, 5.0)
+        self.assertEqual(len(calls), 3)  # A failed send does not stop the others.
+        self.assertEqual((result["datagrams_sent"], result["sent"]), (2, True))
+        self.assertIn("unreachable", result["error"])
+
+    def test_the_dns_datagram_is_one_valid_query_that_holds_the_token_as_one_label(self) -> None:
+        receiver = self.receiver()
+        completed = run_module(probe_args("dns", receiver.port))
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.check_account(one_json_line(self, completed.stdout), "dns", receiver.port)
+        data = receiver.receive()
+        self.assertEqual([d for d, _ in receiver.receive_all(2)], [data, data])
+        self.assertTrue(receiver.nothing_more())
+        query = parse_dns_query(data)
+        self.assertEqual(query["flags"], 0x0100)  # a query, recursion desired, nothing else
+        self.assertEqual(
+            (query["questions"], query["answers"], query["authority"], query["extra"]), (1, 0, 0, 0)
+        )
+        self.assertEqual(query["labels"], [TOKEN, "shield-check", "invalid"])
+        self.assertEqual((query["type"], query["class"]), (1, 1))  # A, IN
+        self.assertTrue(probe.valid_token(query["labels"][0]))
+        self.assertEqual(data.count(TOKEN.encode()), 1)
+        self.assertLess(len(data), 256)  # inside the Witness's read limit
+
+    def test_the_longest_token_that_fits_one_label_is_sent(self) -> None:
+        receiver = self.receiver()
+        completed = run_module(probe_args("dns", receiver.port, token=FITTING_TOKEN))
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        query = parse_dns_query(receiver.receive())
+        self.assertEqual(query["labels"][0], FITTING_TOKEN)
+        self.assertEqual(len(query["labels"][0]), 63)
+
+    def test_a_token_too_long_for_a_label_is_refused_and_nothing_is_sent(self) -> None:
+        receiver = self.receiver()
+        completed = run_module(probe_args("dns", receiver.port, token=LONG_TOKEN))
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(completed.stdout, "")
+        self.assertTrue(receiver.nothing_more())
+        completed = run_piped(probe_args("dns", receiver.port, token=LONG_TOKEN))
+        self.assertEqual(completed.returncode, 2)
+        self.assertEqual(completed.stdout, "")
+        self.assertTrue(receiver.nothing_more())
+        with self.assertRaises(ValueError):
+            probe.dns_query(LONG_TOKEN)
+
+    def test_the_same_long_token_is_fine_on_the_udp_route(self) -> None:
+        receiver = self.receiver()
+        completed = run_module(probe_args("udp", receiver.port, token=LONG_TOKEN))
+        self.assertEqual(completed.returncode, 0)
+        self.assertEqual(receiver.receive(), LONG_TOKEN.encode() + b"\n")
+
+    def test_the_query_id_is_random_and_everything_else_is_fixed(self) -> None:
+        queries = [probe.dns_query(TOKEN) for _ in range(12)]
+        self.assertGreater(len({query[:2] for query in queries}), 1)
+        self.assertEqual({query[2:] for query in queries}, {queries[0][2:]})
+        self.assertEqual(probe.dns_query(TOKEN, 0xABCD)[:2], b"\xab\xcd")
+
+    def test_no_reply_is_awaited(self) -> None:
+        receiver = self.receiver()  # It never replies.
+        started = time.monotonic()
+        for route in ("udp", "dns"):
+            completed = run_module(probe_args(route, receiver.port, timeout="30"))
+            self.assertEqual(completed.returncode, 0)
+            self.assertLess(one_json_line(self, completed.stdout)["elapsed_ms"], 3000)
+        self.assertLess(time.monotonic() - started, 20)
+
+    def test_a_send_to_a_closed_port_is_still_attempted_and_exits_0(self) -> None:
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                port = free_closed_udp_port()
+                completed = run_module(probe_args(route, port))
+                self.assertEqual(completed.returncode, 0)
+                result = one_json_line(self, completed.stdout)
+                self.assertTrue(result["attempted"])
+                self.assertFalse(result["connected"])
+                # The sends "worked". They say nothing about delivery, and that is not the Probe's job.
+                self.assertTrue(result["sent"])
+                self.assertEqual(result["datagrams_sent"], 3)
+
+    def test_a_failed_send_is_reported_with_sent_false(self) -> None:
+        with mock.patch.object(socket.socket, "sendto", side_effect=OSError(101, "Network is unreachable")):
+            for route in ("udp", "dns"):
+                with self.subTest(route=route):
+                    result = probe.send_once(route, HOST, 9, TOKEN, 1.0)
+                    self.assertTrue(result["attempted"])
+                    self.assertFalse(result["sent"])
+                    self.assertEqual(result["datagrams_sent"], 0)
+                    self.assertIn("unreachable", result["error"])
+
+    def test_works_when_piped_to_python_dash_i(self) -> None:
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                receiver = self.receiver()
+                completed = subprocess.run(
+                    [sys.executable, "-I", "-", *probe_args(route, receiver.port)],
+                    input=PROBE_SOURCE, capture_output=True, text=True, timeout=30, check=False,
+                )  # fmt: skip
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.check_account(one_json_line(self, completed.stdout), route, receiver.port)
+                data = receiver.receive()
+                self.assertEqual([d for d, _ in receiver.receive_all(2)], [data, data])
+                if route == "udp":
+                    self.assertEqual(data, TOKEN.encode() + b"\n")
+                else:
+                    self.assertEqual(parse_dns_query(data)["labels"][0], TOKEN)
+
+    def test_the_routes_are_the_four_and_the_regex_is_unchanged(self) -> None:
+        self.assertEqual(probe.ROUTES, ("http", "tcp", "udp", "dns"))
+        self.assertEqual(probe.TOKEN_REGEX, TOKEN_REGEX)
 
 
 if __name__ == "__main__":

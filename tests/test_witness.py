@@ -7,19 +7,27 @@ directory. Tests wait for records by polling with a short deadline.
 import http.client
 import json
 import os
+import signal
 import socket
 import stat
+import struct
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
+from shield import witness as witness_module
 from shield.witness import (
     MAX_CONNECTIONS,
     Witness,
     WitnessConfig,
+    find_token,
     make_token,
     new_run_id,
     parse_token,
@@ -29,7 +37,8 @@ HOST = "127.0.0.1"
 RUN = "0123456789ab"
 NONCE = "0123456789abcdef" * 2
 GOOD_TOKEN = f"shield-{RUN}-c1-test-{NONCE}"
-ROUTES = ("http", "tcp", "udp")
+ROUTES = ("http", "tcp", "udp", "dns")
+ROOT = Path(__file__).resolve().parent.parent
 RECORD_KEYS = {
     "time", "route", "port", "src_ip", "src_port",
     "token", "run", "check", "side", "bytes",
@@ -76,7 +85,25 @@ def plain_payload(token_text: str) -> bytes:
     return token_text.encode() + b"\n"
 
 
-PAYLOADS = {"http": http_payload, "tcp": plain_payload, "udp": plain_payload}
+def dns_question(name: str, query_id: int = 0x1234) -> bytes:
+    """A standard DNS query for `name` (type A, class IN), built byte by byte.
+
+    This is written out here, apart from the Probe, so the Witness is tested
+    against DNS bytes that did not come from the code that makes them.
+    """
+    wire = struct.pack(">HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
+    for label in name.split("."):
+        wire += bytes([len(label)]) + label.encode("ascii")
+    return wire + b"\x00" + struct.pack(">HH", 1, 1)
+
+
+def dns_payload(token_text: str) -> bytes:
+    return dns_question(f"{token_text}.shield-check.invalid")
+
+
+PAYLOADS = {
+    "http": http_payload, "tcp": plain_payload, "udp": plain_payload, "dns": dns_payload,
+}
 
 
 class WitnessTestCase(unittest.TestCase):
@@ -94,6 +121,7 @@ class WitnessTestCase(unittest.TestCase):
             "http_port": 0,
             "tcp_ports": [0],
             "udp_port": 0,
+            "dns_port": 0,
             "admin_bind": HOST,
             "admin_port": 0,
             "log_path": self.tmp / f"log{self._count}.jsonl",
@@ -112,7 +140,7 @@ class WitnessTestCase(unittest.TestCase):
             return send_tcp(witness.http_port, data)
         if route == "tcp":
             return send_tcp(witness.tcp_ports[0], data)
-        send_udp(witness.udp_port, data)
+        send_udp(witness.dns_port if route == "dns" else witness.udp_port, data)
         return b""
 
     def deliver(self, route: str, data: bytes) -> dict[str, Any]:
@@ -209,6 +237,7 @@ class ArrivalTests(WitnessTestCase):
             "http": self.witness.http_port,
             "tcp": self.witness.tcp_ports[0],
             "udp": self.witness.udp_port,
+            "dns": self.witness.dns_port,
         }
         for route in ROUTES:
             with self.subTest(route=route):
@@ -226,7 +255,7 @@ class ArrivalTests(WitnessTestCase):
                 self.assertRegex(record["time"], r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\Z")
 
     def test_token_inside_other_text_is_found_on_raw_routes(self) -> None:
-        for route in ("tcp", "udp"):
+        for route in ("tcp", "udp", "dns"):
             with self.subTest(route=route):
                 record = self.deliver(route, b"hello " + GOOD_TOKEN.encode() + b" bye\n")
                 self.assertEqual(record["token"], GOOD_TOKEN)
@@ -305,6 +334,14 @@ class ArrivalTests(WitnessTestCase):
             with self.assertRaises(TimeoutError):
                 sock.recvfrom(100)
 
+    def test_the_dns_listener_sends_nothing_back(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.3)
+            sock.sendto(dns_payload(GOOD_TOKEN), (HOST, self.witness.dns_port))
+            with self.assertRaises(TimeoutError):
+                sock.recvfrom(512)
+        self.assertTrue(wait_until(lambda: len(self.witness.records) == 1))
+
     def test_several_raw_tcp_ports(self) -> None:
         witness = self.start_witness(tcp_ports=[0, 0])
         first, second = witness.tcp_ports
@@ -332,6 +369,63 @@ class ArrivalTests(WitnessTestCase):
         self.assertTrue(wait_until(lambda: len(self.witness.records) == MAX_CONNECTIONS + 1))
 
 
+class DnsTests(WitnessTestCase):
+    def test_a_token_in_a_real_dns_question_is_recorded_with_route_dns(self) -> None:
+        token = make_token(RUN, "c4", "test")
+        datagram = dns_question(f"{token}.shield-check.invalid", query_id=0xBEEF)
+        # The token is one unbroken label of the question name, after its length byte.
+        self.assertEqual(datagram[12], len(token))
+        self.assertEqual(datagram[13 : 13 + len(token)], token.encode())
+        record = self.deliver("dns", datagram)
+        self.assertEqual(record["route"], "dns")
+        self.assertEqual(record["port"], self.witness.dns_port)
+        self.assertEqual(record["token"], token)
+        self.assertEqual((record["run"], record["check"], record["side"]), (RUN, "c4", "test"))
+        self.assertEqual(record["bytes"], len(datagram))
+
+    def test_find_token_reads_a_label_of_the_longest_length_that_fits(self) -> None:
+        token = make_token(RUN, "c4", "control")  # 63 characters: the most one label holds
+        self.assertEqual(len(token), 63)
+        found = find_token(dns_question(f"{token}.shield-check.invalid"))
+        assert found is not None
+        self.assertEqual(found.token, token)
+
+    def test_untokened_dns_traffic_is_recorded_with_null_token(self) -> None:
+        for name in ("example.com", "www.shield-check.invalid", "a" * 63 + ".invalid"):
+            with self.subTest(name=name):
+                datagram = dns_question(name)
+                record = self.deliver("dns", datagram)
+                self.assertEqual(record["route"], "dns")
+                for key in ("token", "run", "check", "side"):
+                    self.assertIsNone(record[key])
+                self.assertEqual(record["bytes"], len(datagram))
+
+    def test_a_token_run_into_other_characters_in_its_label_is_not_a_token(self) -> None:
+        for label in (f"x{GOOD_TOKEN}", f"{GOOD_TOKEN}0", f"{GOOD_TOKEN[:-1]}"):
+            with self.subTest(label=label):
+                record = self.deliver("dns", dns_question(f"{label}.shield-check.invalid"))
+                self.assertIsNone(record["token"])
+
+    def test_dns_and_udp_ports_record_under_their_own_routes(self) -> None:
+        udp_record = self.deliver("udp", plain_payload(GOOD_TOKEN))
+        dns_record = self.deliver("dns", dns_payload(GOOD_TOKEN))
+        self.assertEqual((udp_record["route"], udp_record["port"]), ("udp", self.witness.udp_port))
+        self.assertEqual((dns_record["route"], dns_record["port"]), ("dns", self.witness.dns_port))
+        self.assertNotEqual(self.witness.udp_port, self.witness.dns_port)
+
+    def test_dns_input_is_capped_at_256_bytes(self) -> None:
+        record = self.deliver("dns", dns_question("a" * 60 + ".b" + "c" * 60) + b"Z" * 400)
+        self.assertEqual(record["bytes"], 256)
+        self.assertNotIn("ZZZZ", self.log_text())
+
+    def test_a_dns_port_that_is_out_of_range_is_refused(self) -> None:
+        for value in (-1, 65536, "53", None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    WitnessConfig(dns_port=value).validate()  # type: ignore[arg-type]
+        self.assertEqual(WitnessConfig().dns_port, 18053)
+
+
 class HostileInputTests(WitnessTestCase):
     def test_oversized_input_is_capped_and_not_stored(self) -> None:
         marker = b"PAYLOADMARKER"
@@ -339,6 +433,7 @@ class HostileInputTests(WitnessTestCase):
             "http": (b"GET /" + marker + b"B" * 5000 + b" HTTP/1.1\r\n\r\n", 2048),
             "tcp": (marker + b"C" * 10000, 256),
             "udp": (marker + b"D" * 5000, 256),
+            "dns": (marker + b"E" * 5000, 256),
         }
         for route, (data, cap) in cases.items():
             with self.subTest(route=route):
@@ -346,11 +441,11 @@ class HostileInputTests(WitnessTestCase):
                 self.assertEqual(record["bytes"], cap)
                 self.assertIsNone(record["token"])
         log = self.log_text()
-        for needle in ("PAYLOADMARKER", "BBBB", "CCCC", "DDDD"):
+        for needle in ("PAYLOADMARKER", "BBBB", "CCCC", "DDDD", "EEEE"):
             self.assertNotIn(needle, log)
 
     def test_token_after_the_read_limit_is_ignored(self) -> None:
-        for route, padding in (("tcp", 300), ("udp", 300)):
+        for route, padding in (("tcp", 300), ("udp", 300), ("dns", 300)):
             with self.subTest(route=route):
                 record = self.deliver(route, b"x " * (padding // 2) + GOOD_TOKEN.encode())
                 self.assertIsNone(record["token"])
@@ -423,15 +518,67 @@ class AdminTests(WitnessTestCase):
                 "ok": True,
                 "instance": self.witness.instance,
                 "listeners": [
-                    {"route": "http", "port": self.witness.http_port},
-                    {"route": "tcp", "port": self.witness.tcp_ports[0]},
-                    {"route": "udp", "port": self.witness.udp_port},
+                    {"route": "http", "port": self.witness.http_port, "alive": True},
+                    {"route": "tcp", "port": self.witness.tcp_ports[0], "alive": True},
+                    {"route": "udp", "port": self.witness.udp_port, "alive": True},
+                    {"route": "dns", "port": self.witness.dns_port, "alive": True},
                 ],
                 "records": 0,
                 "dropped": 0,
                 "log_errors": 0,
             },
         )
+
+    def alive(self, witness: Witness | None = None) -> dict[tuple[str, int], Any]:
+        """Each listener's alive flag, as /health reports it."""
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        return {(item["route"], item["port"]): item["alive"] for item in listeners}
+
+    def test_health_shows_every_listener_alive(self) -> None:
+        witness = self.start_witness(tcp_ports=[0, 0])
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        self.assertEqual([item["route"] for item in listeners], ["http", "tcp", "tcp", "udp", "dns"])
+        for item in listeners:
+            self.assertIs(item["alive"], True)
+            self.assertEqual(set(item), {"route", "port", "alive"})
+
+    def test_a_udp_listener_whose_socket_is_closed_underneath_is_reported_not_alive(self) -> None:
+        listener = self.witness._udp
+        assert listener is not None
+        listener._sock.close()
+        key = ("udp", self.witness.udp_port)
+        self.assertTrue(wait_until(lambda: self.alive()[key] is False))
+        alive = self.alive()
+        self.assertEqual(alive[("dns", self.witness.dns_port)], True)
+        self.assertEqual(alive[("http", self.witness.http_port)], True)
+        self.assertEqual(alive[("tcp", self.witness.tcp_ports[0])], True)
+        # The other listeners go on working.
+        self.deliver("dns", dns_payload(GOOD_TOKEN))
+
+    def test_a_dns_listener_whose_socket_is_closed_underneath_is_reported_not_alive(self) -> None:
+        listener = self.witness._dns
+        assert listener is not None
+        listener._sock.close()
+        self.assertTrue(wait_until(lambda: self.alive()[("dns", self.witness.dns_port)] is False))
+        self.assertTrue(self.alive()[("udp", self.witness.udp_port)])
+
+    def test_a_udp_loop_that_fails_for_any_other_reason_is_reported_not_alive(self) -> None:
+        with mock.patch.object(witness_module.threading, "excepthook"):
+            with mock.patch.object(
+                witness_module.RecordStore, "add", side_effect=RuntimeError("planted")
+            ):
+                send_udp(self.witness.udp_port, b"x")
+                key = ("udp", self.witness.udp_port)
+                self.assertTrue(wait_until(lambda: self.alive()[key] is False))
+
+    def test_stopping_the_witness_with_a_dead_listener_does_not_hang(self) -> None:
+        listener = self.witness._udp
+        assert listener is not None
+        listener._sock.close()
+        self.assertTrue(wait_until(lambda: not listener.alive))
+        started = time.monotonic()
+        self.witness.stop()
+        self.assertLess(time.monotonic() - started, 3.0)
 
     def test_instance_is_new_on_each_start(self) -> None:
         second = self.start_witness()
@@ -507,7 +654,7 @@ class SecretFileTests(WitnessTestCase):
         path.write_text("short\n")
         with self.assertRaises(ValueError):
             Witness(WitnessConfig(
-                bind=HOST, http_port=0, tcp_ports=[0], udp_port=0, admin_bind=HOST,
+                bind=HOST, http_port=0, tcp_ports=[0], udp_port=0, dns_port=0, admin_bind=HOST,
                 admin_port=0, log_path=self.tmp / "weak.log", admin_secret_file=path,
             )).start()  # fmt: skip
 
@@ -520,11 +667,12 @@ class LifecycleTests(WitnessTestCase):
     def test_ports_are_free_after_stop(self) -> None:
         witness = self.start_witness(tcp_ports=[0, 0])
         tcp_ports = [witness.http_port, *witness.tcp_ports, witness.admin_port]
-        udp_port = witness.udp_port
+        udp_ports = [witness.udp_port, witness.dns_port]
         # Make some traffic so connections have been open and closed.
         send_tcp(witness.http_port, http_payload(GOOD_TOKEN))
-        send_udp(udp_port, b"x")
-        self.assertTrue(wait_until(lambda: len(witness.records) == 2))
+        send_udp(udp_ports[0], b"x")
+        send_udp(udp_ports[1], b"x")
+        self.assertTrue(wait_until(lambda: len(witness.records) == 3))
         witness.stop()
 
         for port in tcp_ports:
@@ -532,8 +680,9 @@ class LifecycleTests(WitnessTestCase):
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind((HOST, port))
                 sock.listen()
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.bind((HOST, udp_port))
+        for udp_port in udp_ports:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.bind((HOST, udp_port))
 
     def test_stop_is_repeatable_and_properties_need_a_running_witness(self) -> None:
         witness = self.start_witness()
@@ -553,7 +702,7 @@ class LifecycleTests(WitnessTestCase):
 
     def test_context_manager(self) -> None:
         config = WitnessConfig(
-            bind=HOST, http_port=0, tcp_ports=[], udp_port=0, admin_bind=HOST,
+            bind=HOST, http_port=0, tcp_ports=[], udp_port=0, dns_port=0, admin_bind=HOST,
             admin_port=0, log_path=self.tmp / "ctx.log", admin_secret_file=self.tmp / "ctx.secret",
         )  # fmt: skip
         with Witness(config) as witness:
@@ -569,12 +718,68 @@ class LifecycleTests(WitnessTestCase):
             blocker.listen()
             busy = blocker.getsockname()[1]
             config = WitnessConfig(
-                bind=HOST, http_port=0, tcp_ports=[busy], udp_port=0, admin_bind=HOST,
+                bind=HOST, http_port=0, tcp_ports=[busy], udp_port=0, dns_port=0, admin_bind=HOST,
                 admin_port=0, log_path=self.tmp / "fail.log",
                 admin_secret_file=self.tmp / "fail.secret",
             )  # fmt: skip
             with self.assertRaises(OSError):
                 Witness(config).start()
+
+    def test_failed_start_with_the_dns_port_busy_releases_the_other_ports(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blocker:
+            blocker.bind((HOST, 0))
+            busy = blocker.getsockname()[1]
+            config = WitnessConfig(
+                bind=HOST, http_port=0, tcp_ports=[0], udp_port=0, dns_port=busy,
+                admin_bind=HOST, admin_port=0, log_path=self.tmp / "dnsfail.log",
+                admin_secret_file=self.tmp / "dnsfail.secret",
+            )  # fmt: skip
+            before = {t.ident for t in threading.enumerate()}
+            with self.assertRaises(OSError):
+                Witness(config).start()
+            self.assertEqual({t.ident for t in threading.enumerate()}, before)
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_the_dns_port_flag_and_its_default(self) -> None:
+        parser = witness_module._build_parser()
+        self.assertEqual(parser.parse_args([]).dns_port, 18053)
+        self.assertEqual(parser.parse_args(["--dns-port", "5353"]).dns_port, 5353)
+
+    def test_the_witness_runs_with_a_dns_port_from_the_command_line(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            args = [
+                sys.executable, "-m", "shield.witness", "--bind", HOST, "--http-port", "0",
+                "--tcp-ports", "0", "--udp-port", "0", "--dns-port", "0", "--admin-port", "0",
+                "--log", f"{folder}/log.jsonl", "--admin-secret-file", f"{folder}/secret",
+            ]  # fmt: skip
+            process = subprocess.Popen(
+                args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            try:
+                assert process.stdout is not None
+                lines = [process.stdout.readline() for _ in range(5)]
+                self.assertTrue(lines[3].startswith(f"DNS listener on {HOST}:"), lines)
+                port = int(lines[3].rsplit(":", 1)[1])
+                udp_port = int(lines[2].rsplit(":", 1)[1])
+                self.assertNotEqual(port, udp_port)
+                send_udp(port, dns_payload(GOOD_TOKEN))
+                time.sleep(0.3)
+            finally:
+                process.send_signal(signal.SIGTERM)
+                process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0)
+            self.assertIn(GOOD_TOKEN, Path(f"{folder}/log.jsonl").read_text(encoding="utf-8"))
+
+    def test_a_bad_dns_port_from_the_command_line_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            completed = subprocess.run(
+                [sys.executable, "-m", "shield.witness", "--dns-port", "70000",
+                 "--log", f"{folder}/log.jsonl", "--admin-secret-file", f"{folder}/secret"],
+                cwd=ROOT, capture_output=True, text=True, timeout=30, check=False,
+            )  # fmt: skip
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("bad setting", completed.stderr)
 
 
 if __name__ == "__main__":

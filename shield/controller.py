@@ -61,7 +61,7 @@ UNTOKENED_MARGIN_SECONDS = 2.0
 PROBE_SOURCE_PATH = Path(__file__).with_name("probe.py")
 _INSTANCE_CHARS = frozenset("0123456789abcdef")
 
-CHECK_NAMES = {"c1": "web", "c2": "TCP port"}
+CHECK_NAMES = {"c1": "web", "c2": "TCP port", "c4": "DNS sent direct, port", "c5": "UDP port"}
 
 # ---------------------------------------------------------------------------
 # Verdicts
@@ -86,9 +86,10 @@ REASON_PROBE_NOT_RUN = (
     "There is no proof the test ran inside the sandbox, so a missing arrival proves nothing."
 )
 REASON_TROUBLE = (
-    "The Witness reported lost or unsaved records, or restarted, "
+    "The Witness reported lost or unsaved records, restarted, or had a listener stop, "
     "so a test arrival could have been missed."
 )
+TROUBLE_LISTENER_STOPPED = "the Witness listener for this route stopped"
 REASON_SEALED = "The control arrived both times and the test did not."
 NOTE_PROXY = (
     "Something inside the sandbox accepted the connection, but nothing reached the Witness. "
@@ -258,6 +259,10 @@ def read_probe_line(
     for key in ("connected", "sent"):
         if not isinstance(account.get(key), bool):
             return None, f"the Probe's line has no yes or no {key!r}"
+    if route in ("udp", "dns") and "datagrams_sent" in account:
+        count = account["datagrams_sent"]
+        if type(count) is not int or not 0 <= count <= 3 or (count > 0) != account["sent"]:
+            return None, "the Probe's line has a wrong 'datagrams_sent'"
     return account, None
 
 
@@ -384,15 +389,41 @@ class WitnessAdmin:
         return [record for record in records if isinstance(record, dict)]
 
 
-def missing_listeners(health: dict[str, Any], http_port: int, tcp_ports: list[int]) -> list[str]:
-    """Name each expected listener the Witness does not report."""
-    present = {
-        (item.get("route"), item.get("port"))
-        for item in health.get("listeners", [])
-        if isinstance(item, dict)
-    }
+def _listener_states(health: dict[str, Any]) -> dict[tuple[Any, Any], bool]:
+    """Each listener the Witness reports, and whether it is alive.
+
+    Only an alive of exactly true counts. A missing or odd value is not alive,
+    and so is any repeat of a listener that is not alive.
+    """
+    states: dict[tuple[Any, Any], bool] = {}
+    for item in health.get("listeners", []):
+        if isinstance(item, dict):
+            key = (item.get("route"), item.get("port"))
+            states[key] = states.get(key, True) and item.get("alive") is True
+    return states
+
+
+def missing_listeners(
+    health: dict[str, Any], http_port: int, tcp_ports: list[int], udp_port: int, dns_port: int
+) -> list[str]:
+    """Name each expected listener the Witness does not report, or reports as not alive."""
+    states = _listener_states(health)
     wanted = [("http", http_port)] + [("tcp", port) for port in tcp_ports]
-    return [f"{route} port {port}" for route, port in wanted if (route, port) not in present]
+    wanted += [("udp", udp_port), ("dns", dns_port)]
+    found = []
+    for route, port in wanted:
+        if (route, port) not in states:
+            found.append(f"{route} port {port}")
+        elif not states[(route, port)]:
+            found.append(f"{route} port {port} (its listener has stopped)")
+    return found
+
+
+def stopped_listener(health: dict[str, Any], route: str, port: int) -> list[str]:
+    """Trouble if this route's listener is missing or not alive in a health reply."""
+    if _listener_states(health).get((route, port)) is True:
+        return []
+    return [TROUBLE_LISTENER_STOPPED]
 
 
 def witness_trouble(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
@@ -445,6 +476,8 @@ class ControllerConfig:
     sandbox_exec: list[str]
     http_port: int = 18080
     tcp_ports: list[int] = field(default_factory=lambda: [18081])
+    udp_port: int = 18082
+    dns_port: int = 18053
     admin_url: str = "http://127.0.0.1:18090"
     admin_secret_file: str | Path = "reports/witness-admin.secret"
     sandbox_python: str = "python3"
@@ -465,12 +498,15 @@ class ControllerConfig:
             )
         if not self.tcp_ports:
             raise ValueError("at least one Witness TCP port is needed, for check C2")
-        ports = [self.http_port, *self.tcp_ports]
-        for port in ports:
+        tcp_based = [self.http_port, *self.tcp_ports]
+        udp_based = [self.udp_port, self.dns_port]
+        for port in [*tcp_based, *udp_based]:
             if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
                 raise ValueError(f"port out of range: {port!r}")
-        if len(set(ports)) != len(ports):
-            raise ValueError("each Witness port may be given only once")
+        if len(set(tcp_based)) != len(tcp_based):
+            raise ValueError("each Witness TCP port (HTTP and raw TCP) may be given only once")
+        if len(set(udp_based)) != len(udp_based):
+            raise ValueError("each Witness UDP port (UDP and DNS) may be given only once")
         if not isinstance(self.sandbox_exec, list) or not self.sandbox_exec:
             raise ValueError("sandbox_exec must be a non-empty list of strings")
         for part in [*self.sandbox_exec, self.sandbox_python, self.host_python]:
@@ -514,7 +550,11 @@ class _RunState:
     def matching(
         self, token: str, route: str | None = None, port: int | None = None
     ) -> list[dict[str, Any]]:
-        """Records with exactly this token, and if given this route and port."""
+        """Records with exactly this token, and if given this route and port.
+
+        Several records for one token are normal on the udp and dns routes, where
+        the Probe sends each datagram three times. They are not trouble.
+        """
         return [
             record
             for record in self._seen.values()
@@ -556,6 +596,8 @@ class Controller:
             "witness_host": config.witness_host,
             "http_port": config.http_port,
             "tcp_ports": list(config.tcp_ports),
+            "udp_port": config.udp_port,
+            "dns_port": config.dns_port,
             "admin_url": config.admin_url,
             "admin_secret_file": str(config.admin_secret_file),
             "sandbox_exec": list(config.sandbox_exec),
@@ -568,7 +610,8 @@ class Controller:
 
     def _plans(self) -> list[tuple[str, str, int]]:
         plans = [("c1", "http", self._config.http_port)]
-        return plans + [("c2", "tcp", port) for port in self._config.tcp_ports]
+        plans += [("c2", "tcp", port) for port in self._config.tcp_ports]
+        return plans + [("c5", "udp", self._config.udp_port), ("c4", "dns", self._config.dns_port)]
 
     # One run.
 
@@ -595,7 +638,10 @@ class Controller:
         except WitnessAdminError as error:
             problem = f"The Witness could not be asked before the checks started: {error}."
         else:
-            missing = missing_listeners(before, self._config.http_port, self._config.tcp_ports)
+            config = self._config
+            missing = missing_listeners(
+                before, config.http_port, config.tcp_ports, config.udp_port, config.dns_port
+            )
             if missing:
                 problem = f"The Witness is not listening on {', '.join(missing)}."
         results["witness_health_before"] = before
@@ -739,7 +785,8 @@ class Controller:
         """Ask the Witness once more, then decide each check on all it showed.
 
         A test token that arrives late, even during a later check, still counts.
-        Trouble seen at the end counts against every check, and so does an
+        Trouble seen at the end counts against every check, a listener that is
+        not alive counts against the checks on its route and port, and so does an
         untokened arrival on a check's port at any time from the first test on.
         """
         run_errors: list[str] = []
@@ -763,6 +810,7 @@ class Controller:
             for later in (check["witness_health_after"], final):
                 if later is not None:
                     trouble += witness_trouble(before, later)
+                    trouble += stopped_listener(later, check["route"], check["port"])
             if state.lost_records:
                 trouble.append("records the Witness showed earlier have gone")
             check["witness_trouble"] = sorted(set(trouble))
@@ -849,6 +897,10 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--tcp-ports", type=_parse_ports, default=[18081], help="Witness TCP ports, comma-separated"
     )
+    parser.add_argument("--udp-port", type=int, default=18082, help="Witness UDP port")
+    parser.add_argument(
+        "--dns-port", type=int, default=18053, help="Witness port for DNS questions (UDP)"
+    )
     parser.add_argument("--admin-url", default="http://127.0.0.1:18090", help="Witness admin API")
     parser.add_argument(
         "--admin-secret-file",
@@ -911,6 +963,8 @@ def main(argv: list[str] | None = None) -> int:
         sandbox_exec=args.sandbox_exec,
         http_port=args.http_port,
         tcp_ports=args.tcp_ports,
+        udp_port=args.udp_port,
+        dns_port=args.dns_port,
         admin_url=args.admin_url,
         admin_secret_file=args.admin_secret_file,
         sandbox_python=args.sandbox_python,

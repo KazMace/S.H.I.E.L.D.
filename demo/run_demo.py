@@ -280,6 +280,10 @@ def probe_detail(check: dict[str, Any]) -> str:
     probe = test.get("probe")
     if not isinstance(probe, dict):
         return f"the Probe did not report ({test.get('probe_problem') or 'no detail'})"
+    if probe.get("route") in ("udp", "dns"):
+        if probe.get("sent") is True:
+            return "a datagram was sent to the Witness address (this does not show it arrived)"
+        return f"no datagram was sent ({probe.get('error') or 'no detail'})"
     if probe.get("connected") is True:
         return "the connection to the Witness address was made"
     return f"no connection was made ({probe.get('error') or 'no detail'})"
@@ -408,7 +412,8 @@ class Demo:
         config = self._start_witness(witness_host)
         self._say(
             f"Witness on {witness_host}, the host side of {names.open_network} ({subnets[0]}). "
-            f"HTTP port {config.http_port}, TCP port {config.tcp_ports[0]}. "
+            f"HTTP port {config.http_port}, TCP port {config.tcp_ports[0]}, "
+            f"UDP port {config.udp_port}, DNS port {config.dns_port}. "
             f"Admin API on 127.0.0.1 only."
         )
         networks = {
@@ -518,6 +523,7 @@ class Demo:
             http_port=0,
             tcp_ports=[0],
             udp_port=0,
+            dns_port=0,
             admin_bind="127.0.0.1",
             admin_port=0,
             log_path=folder / "witness-log.jsonl",
@@ -533,6 +539,7 @@ class Demo:
         config.http_port = witness.http_port
         config.tcp_ports = witness.tcp_ports
         config.udp_port = witness.udp_port
+        config.dns_port = witness.dns_port
         config.admin_port = witness.admin_port
         return config
 
@@ -565,6 +572,8 @@ class Demo:
             sandbox_exec=["docker", "exec", "-i", names.containers[container]],
             http_port=witness.http_port,
             tcp_ports=list(witness.tcp_ports),
+            udp_port=witness.udp_port,
+            dns_port=witness.dns_port,
             admin_url=f"http://127.0.0.1:{witness.admin_port}",
             admin_secret_file=witness.admin_secret_file,
             output=output,

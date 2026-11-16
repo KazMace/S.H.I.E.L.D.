@@ -54,20 +54,27 @@ STEP_TITLES = {
 STATUS_LINE = "Early prototype, not for production use"
 CSP = "default-src 'none'; style-src 'unsafe-inline'"
 
-# Planned checks that are not built yet. They are always listed as NOT checked.
-UNBUILT_CHECKS = (
-    "C3 DNS through the sandbox's resolver",
-    "C4 DNS sent direct",
-    "C5 UDP",
-    "C6 ping",
-    "C7 IPv6",
-    "C8 allowed proxy",
-    "C9 internal services",
-    "C10 cloud metadata address",
-    "C11 host doors",
-    "C12 name collision",
-    "HTTPS",
+# Every planned check, in order. HTTPS has no check id yet.
+PLANNED_CHECKS = (
+    ("c1", "C1 plain web traffic (HTTP only)"),
+    ("c2", "C2 other TCP ports"),
+    ("c3", "C3 DNS through the sandbox's resolver"),
+    ("c4", "C4 DNS sent direct"),
+    ("c5", "C5 UDP"),
+    ("c6", "C6 ping"),
+    ("c7", "C7 IPv6"),
+    ("c8", "C8 allowed proxy"),
+    ("c9", "C9 internal services"),
+    ("c10", "C10 cloud metadata address"),
+    ("c11", "C11 host doors"),
+    ("c12", "C12 name collision"),
+    ("", "HTTPS"),
 )
+# Only these can ever count as checked, and only if the results have an entry
+# for them. A results file cannot make any other planned check look checked.
+BUILT_CHECK_IDS = ("c1", "c2", "c4", "c5")
+# Planned checks that are not built yet. They are always listed as NOT checked.
+UNBUILT_CHECKS = tuple(name for check_id, name in PLANNED_CHECKS if check_id not in BUILT_CHECK_IDS)
 
 # Control characters, lone surrogates and text-direction overrides.
 _UNSAFE = re.compile(
@@ -333,6 +340,13 @@ def _label(check: dict[str, Any]) -> str:
     return _say(check.get("label")) if check.get("label") else _say(check.get("id"))
 
 
+def _key() -> str:
+    return (
+        "<p>Control: sent from outside the sandbox. It must arrive, which proves the check "
+        "works. Test: sent from inside the sandbox. It must not arrive.</p>\n"
+    )
+
+
 def _table(checks: list[Any]) -> str:
     rows = []
     for check in checks:
@@ -389,15 +403,57 @@ def _tested(results: dict[str, Any]) -> str:
         ("Witness address", _say(settings.get("witness_host"))),
         ("Witness HTTP port", _say(settings.get("http_port"))),
         ("Witness TCP ports", _ports(settings.get("tcp_ports"))),
+        ("Witness UDP port", _say(settings.get("udp_port"))),
+        ("Witness DNS port", _say(settings.get("dns_port"))),
         ("Command used to reach the sandbox", _command(settings.get("sandbox_exec"))),
-        ("Settle time", _seconds(settings.get("settle_seconds"))),
+        ("Time waited for each arrival", _seconds(settings.get("settle_seconds"))),
     ]
     body = "".join(f"<dt>{name}</dt><dd>{value}</dd>\n" for name, value in rows)
     return f'<h2>What was tested</h2>\n<dl class="facts">\n{body}</dl>\n'
 
 
-def _does_not_prove() -> str:
-    unbuilt = _items(list(UNBUILT_CHECKS))
+def _checked_ids(checks: list[Any]) -> set[str]:
+    """The ids of built checks that the results have an entry for."""
+    found: set[str] = set()
+    for check in checks:
+        check_id = _dict(check).get("id")
+        if isinstance(check_id, str) and check_id in BUILT_CHECK_IDS:
+            found.add(check_id)
+    return found
+
+
+def _ports_of(checks: list[Any], check_id: str) -> str:
+    """The escaped ports of every entry with this id, as shown in the results."""
+    ports = [
+        _say(_dict(check).get("port")) for check in checks if _dict(check).get("id") == check_id
+    ]
+    noun = _noun(len(ports), "port", "ports")
+    return f"{noun} {', '.join(ports)}"
+
+
+def _checked_sentence(checks: list[Any]) -> str:
+    """What this version checked, worked out from the checks present in the results."""
+    present = _checked_ids(checks)
+    parts = {
+        "c1": f"plain web traffic on {_ports_of(checks, 'c1')} (check C1, HTTP only)",
+        "c2": f"TCP {_ports_of(checks, 'c2')} (check C2)",
+        "c4": f"DNS sent direct to the Witness on {_ports_of(checks, 'c4')} (check C4)",
+        "c5": f"UDP {_ports_of(checks, 'c5')} (check C5)",
+    }
+    named = [parts[check_id] for check_id in BUILT_CHECK_IDS if check_id in present]
+    if not named:
+        return "No check that this version can run has a result in this results file."
+    return "This version checks " + "; ".join(named) + "."
+
+
+def _not_checked(checks: list[Any]) -> list[str]:
+    """Every planned check without a result, in plan order. Always includes HTTPS."""
+    present = _checked_ids(checks)
+    return [name for check_id, name in PLANNED_CHECKS if check_id not in present]
+
+
+def _does_not_prove(checks: list[Any]) -> str:
+    unbuilt = _items(_not_checked(checks))
     return (
         "<h2>What this report does not prove</h2>\n"
         "<ul>\n"
@@ -405,9 +461,14 @@ def _does_not_prove() -> str:
         "<li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes "
         "it knows about.</li>\n"
         "<li>It does not test whether a sandbox can be broken out of.</li>\n"
-        "<li>This version checks plain web traffic (check C1, HTTP only) and the TCP ports "
-        "listed (check C2). The following planned checks are not built yet and were "
-        f"<b>NOT checked</b>:{unbuilt}</li>\n"
+        f"<li>{_checked_sentence(checks)}</li>\n"
+        "<li>The DNS check sends a DNS question straight to the Witness on the port shown. "
+        "A sandbox that only lets DNS out on port 53 is caught only if the Witness listens "
+        "on port 53.</li>\n"
+        "<li>The UDP and DNS checks send each test three times, but UDP gives no receipt. "
+        "A route that loses every one of them would look shut.</li>\n"
+        "<li>The following planned checks were <b>NOT checked</b>, because they are not "
+        f"built yet or have no result in this results file:{unbuilt}</li>\n"
         "<li>Nothing was watched during the run in this version, and there is no kill "
         "switch yet.</li>\n"
         "<li>If the Witness is on the same machine as the sandbox, a SEALED result shows "
@@ -435,6 +496,22 @@ def _records(value: Any) -> list[str]:
     if len(value) > LIST_LIMIT:
         lines.append(f"{len(value) - LIST_LIMIT} more records are in the results file.")
     return lines
+
+
+def _token_records(value: Any) -> list[str]:
+    """Escaped lines for the Witness records of one token.
+
+    Several records for one token are normal on the UDP and DNS routes, so they
+    are shown as a count and the first arrival, not as near-identical lines.
+    """
+    if not isinstance(value, list) or len(value) < 2:
+        return _records(value)
+    first = _dict(value[0])
+    return [
+        f"{len(value)} records for this token at the Witness. "
+        f"The first arrived at {_say(first.get('time'))}.",
+        _record(value[0]),
+    ]
 
 
 def _send(step: str, send: Any, token: Any) -> str:
@@ -470,7 +547,7 @@ def _send(step: str, send: Any, token: Any) -> str:
     if data.get("stdout"):
         other = _show(data.get("stdout"))
         items.append(f"Output that was not the Probe's account:<pre>{other}</pre>")
-    items.append(f"Witness records for this token:{_items(_records(data.get('records')))}")
+    items.append(f"Witness records for this token:{_items(_token_records(data.get('records')))}")
     return (
         f"<h4>{STEP_TITLES[step]}</h4>\n"
         f"<p>Token: <code>{_say(token if token is not None else data.get('token'))}</code></p>\n"
@@ -603,9 +680,10 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
         + _banner(assessment)
         + _notices(data)
         + "<h2>Checks</h2>\n"
+        + _key()
         + _table(checks)
         + _tested(data)
-        + _does_not_prove()
+        + _does_not_prove(checks)
         + _evidence(checks)
         + _repeat(results_file if isinstance(results_file, str) else None)
     )

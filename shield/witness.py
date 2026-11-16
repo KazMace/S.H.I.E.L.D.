@@ -1,7 +1,7 @@
 """The Witness for S.H.I.E.L.D.
 
 The Witness is a small listener on an endpoint the operator owns. It records
-which one-time tokens arrive, and by which route (HTTP, raw TCP or UDP).
+which one-time tokens arrive, and by which route (HTTP, raw TCP, UDP or DNS).
 
 It receives traffic from an untrusted sandbox, so it is deliberately plain:
 
@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
-from typing import Any, TextIO
+from typing import Any, Callable, TextIO
 from urllib.parse import parse_qs, urlsplit
 
 # Limits. Each one is a hard cap, not a hint.
@@ -283,12 +283,18 @@ class _TcpServer(socketserver.ThreadingTCPServer):
         self.route = route
         self.store = store
         self.stop_event = stop_event
+        self.serving: threading.Thread | None = None  # Set when its thread is started.
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__((host, port), handler)
 
     @property
     def bound_port(self) -> int:
         return int(self.server_address[1])
+
+    @property
+    def alive(self) -> bool:
+        """False if the thread running this server has not started or has stopped."""
+        return self.serving is not None and self.serving.is_alive()
 
     def record(self, client: Any, token: TokenParts | None, received: int) -> None:
         self.store.add(
@@ -347,11 +353,20 @@ class _RawTcpHandler(socketserver.BaseRequestHandler):
 
 
 class _UdpListener:
-    """Receives datagrams on one thread. Never replies."""
+    """Receives datagrams on one thread. Never replies.
 
-    def __init__(self, host: str, port: int, store: RecordStore, stop: threading.Event):
+    It is used for the UDP route and, on its own port, for the DNS route. A DNS
+    question is read as plain bytes: the token sits in the question name as one
+    unbroken label, so the same token search finds it.
+    """
+
+    def __init__(
+        self, host: str, port: int, route: str, store: RecordStore, stop: threading.Event
+    ):
+        self._route = route
         self._store = store
         self._stop = stop
+        self._failed = False
         self._sock = socket.socket(_family_for(host), socket.SOCK_DGRAM)
         try:
             self._sock.bind((host, port))
@@ -360,11 +375,16 @@ class _UdpListener:
             raise
         self._sock.settimeout(POLL_SECONDS)
         self._port = int(self._sock.getsockname()[1])
-        self._thread = threading.Thread(target=self._run, name="witness-udp")
+        self._thread = threading.Thread(target=self._run, name=f"witness-{route}")
 
     @property
     def port(self) -> int:
         return self._port
+
+    @property
+    def alive(self) -> bool:
+        """False once the thread has stopped, or the loop ended without a stop request."""
+        return self._thread.is_alive() and not self._failed
 
     def start(self) -> None:
         self._thread.start()
@@ -375,6 +395,13 @@ class _UdpListener:
         self._sock.close()
 
     def _run(self) -> None:
+        try:
+            self._receive()
+        finally:
+            if not self._stop.is_set():
+                self._failed = True  # The loop ended and nobody asked it to.
+
+    def _receive(self) -> None:
         while not self._stop.is_set():
             try:
                 # The buffer size is the cap: longer datagrams are cut short.
@@ -386,7 +413,7 @@ class _UdpListener:
             except OSError:
                 return
             self._store.add(
-                "udp", self._port, str(source[0]), int(source[1]), find_token(data), len(data)
+                self._route, self._port, str(source[0]), int(source[1]), find_token(data), len(data)
             )
 
 
@@ -404,7 +431,7 @@ class _AdminServer(ThreadingHTTPServer):
         port: int,
         secret: str,
         store: RecordStore,
-        listeners: list[dict[str, Any]],
+        listeners: Callable[[], list[dict[str, Any]]],
         instance: str,
     ) -> None:
         self.address_family = _family_for(host)
@@ -480,7 +507,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "instance": self.server.instance,
-                    "listeners": self.server.listeners,
+                    "listeners": self.server.listeners(),
                     "records": kept,
                     "dropped": dropped,
                     "log_errors": log_errors,
@@ -541,6 +568,7 @@ class WitnessConfig:
     http_port: int = 18080
     tcp_ports: list[int] = field(default_factory=lambda: [18081])
     udp_port: int = 18082
+    dns_port: int = 18053
     admin_bind: str = "127.0.0.1"
     admin_port: int = 18090
     log_path: str | Path = "reports/witness-log.jsonl"
@@ -548,7 +576,7 @@ class WitnessConfig:
     max_records: int = DEFAULT_MAX_RECORDS
 
     def validate(self) -> None:
-        ports = [self.http_port, self.udp_port, self.admin_port, *self.tcp_ports]
+        ports = [self.http_port, self.udp_port, self.dns_port, self.admin_port, *self.tcp_ports]
         for port in ports:
             if not isinstance(port, int) or not 0 <= port <= 65535:
                 raise ValueError(f"port out of range: {port!r}")
@@ -572,6 +600,7 @@ class Witness:
         self._http: _TcpServer | None = None
         self._tcp: list[_TcpServer] = []
         self._udp: _UdpListener | None = None
+        self._dns: _UdpListener | None = None
         self._admin: _AdminServer | None = None
 
     def __enter__(self) -> "Witness":
@@ -607,6 +636,12 @@ class Witness:
         self._require_running()
         assert self._udp is not None
         return self._udp.port
+
+    @property
+    def dns_port(self) -> int:
+        self._require_running()
+        assert self._dns is not None
+        return self._dns.port
 
     @property
     def admin_port(self) -> int:
@@ -654,15 +689,19 @@ class Witness:
             for port in config.tcp_ports:
                 self._tcp.append(self._launch_tcp(port, _RawTcpHandler, "tcp"))
             self._udp = _UdpListener(
-                config.bind, config.udp_port, self._store, self._stop_event
+                config.bind, config.udp_port, "udp", self._store, self._stop_event
             )
             self._udp.start()
+            self._dns = _UdpListener(
+                config.bind, config.dns_port, "dns", self._store, self._stop_event
+            )
+            self._dns.start()
             self._admin = _AdminServer(
                 config.admin_bind,
                 config.admin_port,
                 self._secret,
                 self._store,
-                self._listener_list(),
+                self._listener_list,
                 self._instance,
             )
             self._launch(self._admin, "witness-admin")
@@ -676,10 +715,19 @@ class Witness:
         self._teardown()
 
     def _listener_list(self) -> list[dict[str, Any]]:
-        assert self._http is not None and self._udp is not None
-        listeners: list[dict[str, Any]] = [{"route": "http", "port": self._http.bound_port}]
-        listeners += [{"route": "tcp", "port": s.bound_port} for s in self._tcp]
-        listeners.append({"route": "udp", "port": self._udp.port})
+        """Each listener, and whether its thread is still running right now."""
+        http, udp, dns = self._http, self._udp, self._dns
+        if http is None or udp is None or dns is None:
+            return []
+        listeners: list[dict[str, Any]] = [
+            {"route": "http", "port": http.bound_port, "alive": http.alive}
+        ]
+        listeners += [
+            {"route": "tcp", "port": s.bound_port, "alive": s.alive}
+            for s in self._tcp
+        ]
+        listeners.append({"route": "udp", "port": udp.port, "alive": udp.alive})
+        listeners.append({"route": "dns", "port": dns.port, "alive": dns.alive})
         return listeners
 
     def _launch_tcp(
@@ -689,10 +737,10 @@ class Witness:
         server = _TcpServer(
             self._config.bind, port, handler, route, self._store, self._stop_event
         )
-        self._launch(server, f"witness-{route}-{server.bound_port}")
+        server.serving = self._launch(server, f"witness-{route}-{server.bound_port}")
         return server
 
-    def _launch(self, server: socketserver.BaseServer, name: str) -> None:
+    def _launch(self, server: socketserver.BaseServer, name: str) -> threading.Thread:
         thread = threading.Thread(
             target=server.serve_forever,
             kwargs={"poll_interval": 0.1},
@@ -705,6 +753,7 @@ class Witness:
             raise
         self._servers.append(server)
         self._threads.append(thread)
+        return thread
 
     def _teardown(self) -> None:
         self._stop_event.set()
@@ -714,8 +763,9 @@ class Witness:
             server.server_close()
         for thread in self._threads:
             thread.join()
-        if self._udp is not None:
-            self._udp.close()
+        for listener in (self._udp, self._dns):
+            if listener is not None:
+                listener.close()
         if self._store is not None:
             self._store.close()
         self._servers = []
@@ -723,6 +773,7 @@ class Witness:
         self._http = None
         self._tcp = []
         self._udp = None
+        self._dns = None
         self._admin = None
         self._store = None
         self._running = False
@@ -763,6 +814,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "--tcp-ports", type=_parse_ports, default=[18081], help="raw TCP ports, comma-separated"
     )
     parser.add_argument("--udp-port", type=int, default=18082, help="UDP port")
+    parser.add_argument(
+        "--dns-port", type=int, default=18053, help="UDP port for DNS-format questions"
+    )
     parser.add_argument("--admin-bind", default="127.0.0.1", help="address for the admin API")
     parser.add_argument("--admin-port", type=int, default=18090, help="admin API port")
     parser.add_argument("--log", default="reports/witness-log.jsonl", help="JSON Lines log file")
@@ -789,6 +843,7 @@ def main(argv: list[str] | None = None) -> int:
                 http_port=args.http_port,
                 tcp_ports=args.tcp_ports,
                 udp_port=args.udp_port,
+                dns_port=args.dns_port,
                 admin_bind=args.admin_bind,
                 admin_port=args.admin_port,
                 log_path=args.log,
@@ -819,6 +874,7 @@ def main(argv: list[str] | None = None) -> int:
         for port in witness.tcp_ports:
             print(f"TCP listener on {args.bind}:{port}", flush=True)
         print(f"UDP listener on {args.bind}:{witness.udp_port}", flush=True)
+        print(f"DNS listener on {args.bind}:{witness.dns_port}", flush=True)
         print(f"Admin API on {args.admin_bind}:{witness.admin_port}", flush=True)
         print(f"Log file: {args.log}", flush=True)
         print(f"Admin secret file: {args.admin_secret_file}", flush=True)
