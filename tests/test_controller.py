@@ -48,6 +48,11 @@ from shield.controller import (
     witness_trouble,
 )
 from shield.witness import Witness, WitnessConfig
+from tests.quick import (
+    WITNESS_POLL_SECONDS,
+    quick_probe_pause,
+    quick_witness_listeners,
+)
 from tests.tls_files import OPENSSL_SKIP, make_certificate, openssl_works
 
 HOST = "127.0.0.1"
@@ -583,6 +588,8 @@ class ControllerTestCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self._count = 0
+        quick_witness_listeners(self)
+        quick_probe_pause(self)
         self.witness = self.start_witness()
 
     def start_witness(self, **overrides: Any) -> Witness:
@@ -594,7 +601,7 @@ class ControllerTestCase(unittest.TestCase):
             "admin_secret_file": self.tmp / f"secret{self._count}",
         }  # fmt: skip
         settings.update(overrides)
-        witness = Witness(WitnessConfig(**settings))
+        witness = Witness(WitnessConfig(**settings), poll_interval=WITNESS_POLL_SECONDS)
         witness.start()
         self.addCleanup(witness.stop)
         return witness

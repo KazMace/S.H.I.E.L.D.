@@ -26,6 +26,7 @@ from unittest import mock
 
 from demo import forward_proxy
 from demo import run_demo as demo
+from shield import watch as watch_module
 from shield.controller import NOT_PROVEN
 from shield.watch import _now_text
 from demo.run_demo import (
@@ -668,7 +669,11 @@ class FakeWatch:
         if self.mode == "early":
             self.alarm("untokened")
         self.emit(kind="heartbeat", number=1, started=_now_text(), verdict=SEALED, text="One.")
-        attached = self.attached.wait(5.0)
+        # Up to 5 seconds for the attaching, but not past a request to stop.
+        attached = self.attached.is_set()
+        give_up = time.monotonic() + 5.0
+        while not attached and not self.stopped.is_set() and time.monotonic() < give_up:
+            attached = self.attached.wait(0.01)
         self.stopped.wait(0.01)  # So nothing below shares a millisecond with the attaching.
         if attached and self.mode != "silent":
             started = _now_text()
@@ -1420,6 +1425,10 @@ class Upstream:
         self.done.set()
 
     def close(self) -> None:
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)  # Ends an accept that nothing came to.
+        except OSError:
+            pass  # Nothing was waiting, or the system does not allow it. The wait times out.
         self._thread.join(timeout=10)
         self._sock.close()
 
@@ -1716,6 +1725,11 @@ def _skip_reason() -> str | None:
     return None
 
 
+# Shorter than the demo's own 3 seconds and 5 seconds. Real Docker answers in well under a second.
+E2E_SETTLE_SECONDS = 1.0
+E2E_HEARTBEAT_SECONDS = 2.0
+
+
 class EndToEndTests(unittest.TestCase):
     def test_the_real_demo(self) -> None:
         reason = _skip_reason()
@@ -1723,8 +1737,13 @@ class EndToEndTests(unittest.TestCase):
             self.skipTest(reason)
         output: list[str] = []
         with tempfile.TemporaryDirectory() as folder:
-            real = Demo(say=output.append, reports_dir=Path(folder) / "reports")
-            code = real.run()
+            # A shorter wait for an arrival and shorter heartbeats. The demo is the real one, on
+            # real Docker, and every check below is the same.
+            with mock.patch.object(watch_module, "MIN_INTERVAL_SECONDS", E2E_HEARTBEAT_SECONDS):
+                real = Demo(say=output.append, reports_dir=Path(folder) / "reports",
+                            settle_seconds=E2E_SETTLE_SECONDS,
+                            midrun_interval=E2E_HEARTBEAT_SECONDS)  # fmt: skip
+                code = real.run()
             text = "\n".join(output)
             self.assertEqual(code, 0, text)
             self.assertEqual(len(real.containers), 8)

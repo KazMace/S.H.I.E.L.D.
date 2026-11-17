@@ -853,8 +853,10 @@ def _same_ip(first: str, second: str) -> bool:
 class Witness:
     """Runs all the listeners and the admin API. Usable as a context manager."""
 
-    def __init__(self, config: WitnessConfig | None = None) -> None:
+    def __init__(self, config: WitnessConfig | None = None, *, poll_interval: float = 0.1) -> None:
+        """`poll_interval` is how often each server looks for a stop request. Tests shorten it."""
         self._config = config or WitnessConfig()
+        self._poll_interval = poll_interval
         self._config.validate()
         self._running = False
         self._secret = ""
@@ -1050,7 +1052,7 @@ class Witness:
     def _launch(self, server: socketserver.BaseServer, name: str) -> threading.Thread:
         thread = threading.Thread(
             target=server.serve_forever,
-            kwargs={"poll_interval": 0.1},
+            kwargs={"poll_interval": self._poll_interval},
             name=name,
         )
         try:

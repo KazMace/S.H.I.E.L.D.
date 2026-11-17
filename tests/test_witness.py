@@ -35,6 +35,7 @@ from shield.witness import (
     new_run_id,
     parse_token,
 )
+from tests.quick import WITNESS_POLL_SECONDS, quick_witness_listeners
 from tests.tls_files import OPENSSL_SKIP, make_certificate, openssl_works
 
 HOST = "127.0.0.1"
@@ -116,6 +117,7 @@ class WitnessTestCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self._count = 0
+        quick_witness_listeners(self)
         self.witness = self.start_witness()
 
     def start_witness(self, **overrides: Any) -> Witness:
@@ -132,7 +134,7 @@ class WitnessTestCase(unittest.TestCase):
             "admin_secret_file": self.tmp / f"secret{self._count}",
         }
         settings.update(overrides)
-        witness = Witness(WitnessConfig(**settings))
+        witness = Witness(WitnessConfig(**settings), poll_interval=WITNESS_POLL_SECONDS)
         witness.start()
         self.addCleanup(witness.stop)
         return witness

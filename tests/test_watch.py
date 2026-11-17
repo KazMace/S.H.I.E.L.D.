@@ -55,6 +55,7 @@ from shield.watch import (
     transmitted_bytes,
 )
 from shield.witness import Witness, WitnessConfig, make_token, new_run_id
+from tests.quick import WITNESS_POLL_SECONDS, quick_probe_pause, quick_witness_listeners
 from tests.test_controller import UNSHARE_SKIP, unshare_works
 
 HOST = "192.0.2.10"  # The fake Witness address. Nothing is ever sent to it.
@@ -1019,11 +1020,13 @@ class RealWitnessTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.tmp = Path(folder.name)
+        quick_witness_listeners(self)
+        quick_probe_pause(self)
         self.witness = Witness(WitnessConfig(
             bind="127.0.0.1", http_port=0, tcp_ports=[0], udp_port=0, dns_port=0,
             admin_bind="127.0.0.1", admin_port=0, log_path=self.tmp / "log.jsonl",
             admin_secret_file=self.tmp / "secret",
-        ))  # fmt: skip
+        ), poll_interval=WITNESS_POLL_SECONDS)  # fmt: skip
         self.witness.start()
         self.addCleanup(self.witness.stop)
         patcher = mock.patch.object(watch_module, "MIN_INTERVAL_SECONDS", 0.5)
@@ -1088,7 +1091,7 @@ class RealWitnessTests(unittest.TestCase):
             if event["kind"] == "alert" and event["alert_kind"] == "untokened":
                 alarmed.append(time.monotonic())
 
-        watch = self.make(["unshare", "-rn"], observer=observe, interval=30.0, duration=12.0)
+        watch = self.make(["unshare", "-rn"], observer=observe, interval=30.0, duration=8.0)
         self.assertEqual(watch.run(), 1)
         self.assertEqual(len(alarmed), 1)
         self.assertLess(alarmed[0] - sent[0], 2.5)

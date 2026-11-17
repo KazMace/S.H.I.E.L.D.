@@ -434,6 +434,25 @@
 </table>
 </div>
 
+<h2>17 November 2026: faster tests (part of step 8)</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>17 November 2026</td></tr>
+  <tr><td>Step</td><td>Part of step 8. Make the test suite faster without weakening it</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>Most of the test time was spent waiting: for listeners to notice a stop request, between the three UDP and DNS sends, and for arrivals in the Docker demonstration test.</li>
+      <li>Two optional settings were added so tests can shorten those waits: how often the Witness checks for a stop request, and the demonstration's wait and heartbeat interval. The tool's own defaults are unchanged.</li>
+      <li>Controller and watch tests use a copy of the Probe with a shorter pause between its three sends. The Probe's own tests still check the real pause.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>The reviewer read every change to the tool's own code, confirmed the number of tests was unchanged at 598, and ran the full suite.</td></tr>
+  <tr><td>Result</td><td>All 598 tests pass. The full suite took 5 minutes 12 seconds on the reviewer's run, down from about ten minutes.</td></tr>
+  <tr><td>Open issues</td><td>The Docker demonstration test now waits one second for an arrival, not the demonstration's own three seconds, so the default timings are no longer exercised by that test. Real Docker answered well inside one second in every run so far.</td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

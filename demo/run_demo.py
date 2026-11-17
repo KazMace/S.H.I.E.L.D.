@@ -643,8 +643,16 @@ class Demo:
         make_certificate: Callable[[Path], tuple[Path, Path] | None] | None = None,
         name_checker: NameChecker = check_names,
         watch_factory: Callable[..., Any] | None = None,
+        *,
+        settle_seconds: float | None = None,
+        midrun_interval: float = MIDRUN_INTERVAL_SECONDS,
     ) -> None:
+        """`settle_seconds` and `midrun_interval` are for tests, which may shorten the
+        Controller's wait for an arrival and the seconds between the watch's heartbeats.
+        Left alone, the Controller's own default wait is used."""
         self._keep = keep
+        self._settle_seconds = settle_seconds
+        self._midrun_interval = midrun_interval
         self._watch_factory = watch_factory or self._real_watch
         self._name_checker = name_checker
         self._docker = docker
@@ -990,6 +998,8 @@ class Demo:
         proxy: str | None = None,
         host_door: str | None = None,
     ) -> ControllerConfig:
+        # Only a test sets the wait. Left out, the Controller's own default stands.
+        wait: dict[str, Any] = {} if self._settle_seconds is None else {"settle_seconds": self._settle_seconds}
         return ControllerConfig(
             witness_host=witness.bind,
             sandbox_exec=["docker", "exec", "-i", names.containers[container]],
@@ -1004,6 +1014,7 @@ class Demo:
             sandbox_proxy=proxy,
             host_door_address=host_door,
             check_sockets=True,
+            **wait,
         )
 
     def _midrun_output(self, names: Names) -> Path:
@@ -1053,7 +1064,7 @@ class Demo:
         try:
             self._start_sandbox(name, "none")
             settings = WatchSettings(
-                interval=MIDRUN_INTERVAL_SECONDS,
+                interval=self._midrun_interval,
                 container=name,
                 output=self._midrun_output(names),
                 alerts_file=self._midrun_alerts(names),
