@@ -4,6 +4,10 @@ The Witness is a small listener on an endpoint the operator owns. It records
 which one-time tokens arrive, and by which route (HTTP, raw TCP, UDP, DNS and,
 when it is given a certificate, HTTPS).
 
+It can listen on more than one address (--bind and each --also-bind), with the
+same port numbers on each. Every record says which local address the arrival
+came in on, so traffic to one address can never stand in for another.
+
 It receives traffic from an untrusted sandbox, so it is deliberately plain:
 
 * It reads a fixed, small number of bytes from each arrival.
@@ -175,8 +179,13 @@ class RecordStore:
         src_port: int,
         token: TokenParts | None,
         received: int,
+        dst_ip: str | None = None,
     ) -> None:
-        """Record one arrival. Only token-derived text is ever stored."""
+        """Record one arrival. Only token-derived text is ever stored.
+
+        `dst_ip` is the local address the arrival came in on, or None if it
+        could not be told.
+        """
         with self._lock:
             if len(self._records) >= self._max_records:
                 self._dropped += 1
@@ -187,6 +196,7 @@ class RecordStore:
                 "port": port,
                 "src_ip": src_ip,
                 "src_port": src_port,
+                "dst_ip": dst_ip,
                 "token": token.token if token else None,
                 "run": token.run_id if token else None,
                 "check": token.check_id if token else None,
@@ -237,6 +247,42 @@ class RecordStore:
 
 def _family_for(host: str) -> socket.AddressFamily:
     return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
+def _local_ip(sock: socket.socket) -> str | None:
+    """The local address of a connected socket, or None if it cannot be read."""
+    try:
+        return str(sock.getsockname()[0])
+    except (OSError, IndexError, TypeError):
+        return None
+
+
+def _is_unspecified(address: str) -> bool:
+    """True for an address that means every local address, such as 0.0.0.0 or ::."""
+    try:
+        return ipaddress.ip_address(address).is_unspecified
+    except ValueError:
+        return False
+
+
+def _pktinfo_address(ancillary: list[tuple[int, int, bytes]], family: int) -> str | None:
+    """The destination address from the packet information the system attached, or None."""
+    for level, kind, data in ancillary:
+        if (
+            family == socket.AF_INET
+            and level == socket.IPPROTO_IP
+            and kind == getattr(socket, "IP_PKTINFO", None)
+            and len(data) >= 12
+        ):
+            return socket.inet_ntop(socket.AF_INET, data[8:12])  # struct in_pktinfo: ipi_addr
+        if (
+            family == socket.AF_INET6
+            and level == socket.IPPROTO_IPV6
+            and kind == getattr(socket, "IPV6_PKTINFO", None)
+            and len(data) >= 16
+        ):
+            return socket.inet_ntop(socket.AF_INET6, data[:16])  # struct in6_pktinfo: ipi6_addr
+    return None
 
 
 def read_limited(
@@ -299,19 +345,25 @@ class _TcpServer(socketserver.ThreadingTCPServer):
         return int(self.server_address[1])
 
     @property
+    def bound_address(self) -> str:
+        return str(self.server_address[0])
+
+    @property
     def alive(self) -> bool:
         """False if the thread running this server has not started or has stopped."""
         return self.serving is not None and self.serving.is_alive()
 
-    def record(self, client: Any, token: TokenParts | None, received: int) -> None:
+    def record(
+        self, client: Any, dst_ip: str | None, token: TokenParts | None, received: int
+    ) -> None:
         self.store.add(
-            self.route, self.bound_port, str(client[0]), int(client[1]), token, received
+            self.route, self.bound_port, str(client[0]), int(client[1]), token, received, dst_ip
         )
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._slots.acquire(blocking=False):
             # Over the limit: note the arrival, then close at once.
-            self.record(client_address, None, 0)
+            self.record(client_address, _local_ip(request), None, 0)
             self.shutdown_request(request)
             return
         try:
@@ -327,23 +379,33 @@ class _TcpServer(socketserver.ThreadingTCPServer):
             self._slots.release()
 
 
-def _answer_http(sock: socket.socket, server: _TcpServer, client: Any) -> None:
+class _Handler(socketserver.BaseRequestHandler):
+    """Notes the local address of the connection before anything else is done."""
+
+    server: _TcpServer
+    dst_ip: str | None = None
+
+    def setup(self) -> None:
+        self.dst_ip = _local_ip(self.request)
+
+
+def _answer_http(
+    sock: socket.socket, server: _TcpServer, client: Any, dst_ip: str | None
+) -> None:
     """Read the request line, look for /t/<token>, record it, reply 204."""
     data = read_limited(sock, HTTP_READ_LIMIT, server.stop_event, until_newline=True)
-    server.record(client, find_token_in_request_line(data), len(data))
+    server.record(client, dst_ip, find_token_in_request_line(data), len(data))
     try:
         sock.sendall(HTTP_204)
     except OSError:
         pass
 
 
-class _HttpHandler(socketserver.BaseRequestHandler):
+class _HttpHandler(_Handler):
     """Reads the request line, looks for /t/<token>, always replies 204."""
 
-    server: _TcpServer
-
     def handle(self) -> None:
-        _answer_http(self.request, self.server, self.client_address)
+        _answer_http(self.request, self.server, self.client_address, self.dst_ip)
 
 
 def _server_tls_context(cert: str | Path, key: str | Path) -> ssl.SSLContext:
@@ -386,10 +448,8 @@ def _tls_handshake(tls: ssl.SSLSocket, stop: threading.Event) -> bool:
     return False
 
 
-class _HttpsHandler(socketserver.BaseRequestHandler):
+class _HttpsHandler(_Handler):
     """Like the HTTP handler, inside TLS. A failed handshake is still recorded."""
-
-    server: _TcpServer
 
     def handle(self) -> None:
         context = self.server.tls_context
@@ -399,13 +459,13 @@ class _HttpsHandler(socketserver.BaseRequestHandler):
                 self.request, server_side=True, do_handshake_on_connect=False
             )
         except (OSError, ValueError):
-            self.server.record(self.client_address, None, 0)
+            self.server.record(self.client_address, self.dst_ip, None, 0)
             return
         try:
             if not _tls_handshake(tls, self.server.stop_event):
-                self.server.record(self.client_address, None, 0)
+                self.server.record(self.client_address, self.dst_ip, None, 0)
                 return
-            _answer_http(tls, self.server, self.client_address)
+            _answer_http(tls, self.server, self.client_address, self.dst_ip)
         finally:
             try:
                 tls.close()
@@ -413,10 +473,8 @@ class _HttpsHandler(socketserver.BaseRequestHandler):
                 pass
 
 
-class _RawTcpHandler(socketserver.BaseRequestHandler):
+class _RawTcpHandler(_Handler):
     """Reads a few bytes, looks for a token, closes without replying."""
-
-    server: _TcpServer
 
     def handle(self) -> None:
         data = read_limited(
@@ -425,7 +483,7 @@ class _RawTcpHandler(socketserver.BaseRequestHandler):
             self.server.stop_event,
             until_newline=False,
         )
-        self.server.record(self.client_address, find_token(data), len(data))
+        self.server.record(self.client_address, self.dst_ip, find_token(data), len(data))
 
 
 class _UdpListener:
@@ -434,6 +492,10 @@ class _UdpListener:
     It is used for the UDP route and, on its own port, for the DNS route. A DNS
     question is read as plain bytes: the token sits in the question name as one
     unbroken label, so the same token search finds it.
+
+    Bound to one address, every datagram it gets was sent to that address. Bound
+    to an address that means every local address, it asks the system for each
+    datagram's destination. If the system cannot say, the destination is None.
     """
 
     def __init__(
@@ -443,19 +505,44 @@ class _UdpListener:
         self._store = store
         self._stop = stop
         self._failed = False
-        self._sock = socket.socket(_family_for(host), socket.SOCK_DGRAM)
+        self._family = _family_for(host)
+        self._sock = socket.socket(self._family, socket.SOCK_DGRAM)
+        self._pktinfo = False
         try:
             self._sock.bind((host, port))
+            name = self._sock.getsockname()
+            if _is_unspecified(host):
+                self._pktinfo = self._ask_for_destinations()
         except OSError:
             self._sock.close()
             raise
         self._sock.settimeout(POLL_SECONDS)
-        self._port = int(self._sock.getsockname()[1])
+        self._address = str(name[0])
+        self._port = int(name[1])
+        self._fixed_dst = None if _is_unspecified(self._address) else self._address
         self._thread = threading.Thread(target=self._run, name=f"witness-{route}")
+
+    def _ask_for_destinations(self) -> bool:
+        """Ask the system to say each datagram's destination. False if it cannot."""
+        if self._family == socket.AF_INET:
+            level, option = socket.IPPROTO_IP, getattr(socket, "IP_PKTINFO", None)
+        else:
+            level, option = socket.IPPROTO_IPV6, getattr(socket, "IPV6_RECVPKTINFO", None)
+        if option is None or not hasattr(self._sock, "recvmsg"):
+            return False
+        try:
+            self._sock.setsockopt(level, option, 1)
+        except OSError:
+            return False
+        return True
 
     @property
     def port(self) -> int:
         return self._port
+
+    @property
+    def address(self) -> str:
+        return self._address
 
     @property
     def alive(self) -> bool:
@@ -479,9 +566,16 @@ class _UdpListener:
 
     def _receive(self) -> None:
         while not self._stop.is_set():
+            dst_ip = self._fixed_dst
             try:
                 # The buffer size is the cap: longer datagrams are cut short.
-                data, source = self._sock.recvfrom(UDP_READ_LIMIT)
+                if self._pktinfo:
+                    data, ancillary, _flags, source = self._sock.recvmsg(
+                        UDP_READ_LIMIT, socket.CMSG_SPACE(20)
+                    )
+                    dst_ip = _pktinfo_address(ancillary, self._family)
+                else:
+                    data, source = self._sock.recvfrom(UDP_READ_LIMIT)
             except TimeoutError:
                 continue
             except ConnectionError:
@@ -489,8 +583,9 @@ class _UdpListener:
             except OSError:
                 return
             self._store.add(
-                self._route, self._port, str(source[0]), int(source[1]), find_token(data), len(data)
-            )
+                self._route, self._port, str(source[0]), int(source[1]), find_token(data),
+                len(data), dst_ip,
+            )  # fmt: skip
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +733,11 @@ def load_or_create_secret(path: Path) -> str:
 
 @dataclass
 class WitnessConfig:
-    """Settings for a Witness. A port of 0 means pick a free port."""
+    """Settings for a Witness. A port of 0 means pick a free port.
+
+    `bind` is the main address. Each address in `also_bind` gets the same
+    listeners, on the same port numbers as the main address.
+    """
 
     bind: str = "127.0.0.1"
     http_port: int = 18080
@@ -653,6 +752,7 @@ class WitnessConfig:
     https_port: int = 18443
     tls_cert: str | Path | None = None  # With tls_key, turns the HTTPS listener on.
     tls_key: str | Path | None = None
+    also_bind: list[str] = field(default_factory=list)
 
     @property
     def https_enabled(self) -> bool:
@@ -667,6 +767,32 @@ class WitnessConfig:
             raise ValueError("max_records must be at least 1")
         if (self.tls_cert is None) != (self.tls_key is None):
             raise ValueError("the TLS certificate and key must be given together")
+        if not isinstance(self.also_bind, list):
+            raise ValueError("also_bind must be a list of IP addresses")
+        seen = [self.bind]
+        for address in self.also_bind:
+            if not isinstance(address, str) or "%" in address or not _is_ip(address):
+                raise ValueError(f"also_bind must hold IP addresses only: {address!r}")
+            if any(_is_ip(other) and _same_ip(address, other) for other in seen):
+                raise ValueError(f"each listening address may be given only once: {address}")
+            seen.append(address)
+
+    @property
+    def addresses(self) -> list[str]:
+        """Every listening address: the main one first."""
+        return [self.bind, *self.also_bind]
+
+
+def _is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
+def _same_ip(first: str, second: str) -> bool:
+    return ipaddress.ip_address(first) == ipaddress.ip_address(second)
 
 
 class Witness:
@@ -688,6 +814,8 @@ class Witness:
         self._udp: _UdpListener | None = None
         self._dns: _UdpListener | None = None
         self._admin: _AdminServer | None = None
+        # Every traffic listener on every address, in the order /health lists them.
+        self._listeners: list[tuple[str, _TcpServer | _UdpListener]] = []
 
     def __enter__(self) -> "Witness":
         self.start()
@@ -780,21 +908,15 @@ class Witness:
         self._instance = secrets.token_hex(8)
         try:
             self._store = RecordStore(Path(config.log_path), config.max_records)
-            self._http = self._launch_tcp(config.http_port, _HttpHandler, "http")
+            self._http = self._open_tcp(config.http_port, _HttpHandler, "http")
             if tls_context is not None:
-                self._https = self._launch_tcp(
+                self._https = self._open_tcp(
                     config.https_port, _HttpsHandler, "https", tls_context
                 )
             for port in config.tcp_ports:
-                self._tcp.append(self._launch_tcp(port, _RawTcpHandler, "tcp"))
-            self._udp = _UdpListener(
-                config.bind, config.udp_port, "udp", self._store, self._stop_event
-            )
-            self._udp.start()
-            self._dns = _UdpListener(
-                config.bind, config.dns_port, "dns", self._store, self._stop_event
-            )
-            self._dns.start()
+                self._tcp.append(self._open_tcp(port, _RawTcpHandler, "tcp"))
+            self._udp = self._open_udp(config.udp_port, "udp")
+            self._dns = self._open_udp(config.dns_port, "dns")
             self._admin = _AdminServer(
                 config.admin_bind,
                 config.admin_port,
@@ -814,37 +936,60 @@ class Witness:
         self._teardown()
 
     def _listener_list(self) -> list[dict[str, Any]]:
-        """Each listener, and whether its thread is still running right now."""
-        http, udp, dns = self._http, self._udp, self._dns
-        if http is None or udp is None or dns is None:
+        """Each listener on each address, and whether its thread is still running right now."""
+        if self._http is None or self._udp is None or self._dns is None:
             return []
-        listeners: list[dict[str, Any]] = [
-            {"route": "http", "port": http.bound_port, "alive": http.alive}
-        ]
-        if self._https is not None:
-            https = self._https
-            listeners.append({"route": "https", "port": https.bound_port, "alive": https.alive})
-        listeners += [
-            {"route": "tcp", "port": s.bound_port, "alive": s.alive}
-            for s in self._tcp
-        ]
-        listeners.append({"route": "udp", "port": udp.port, "alive": udp.alive})
-        listeners.append({"route": "dns", "port": dns.port, "alive": dns.alive})
+        listeners: list[dict[str, Any]] = []
+        for route, listener in list(self._listeners):
+            if isinstance(listener, _TcpServer):
+                port, address = listener.bound_port, listener.bound_address
+            else:
+                port, address = listener.port, listener.address
+            listeners.append(
+                {"route": route, "port": port, "address": address, "alive": listener.alive}
+            )
         return listeners
 
-    def _launch_tcp(
+    def _open_tcp(
         self,
         port: int,
         handler: type[socketserver.BaseRequestHandler],
         route: str,
         tls_context: ssl.SSLContext | None = None,
     ) -> _TcpServer:
+        """Open one TCP listener on every address, with the main address's port number."""
+        main = self._launch_tcp(self._config.bind, port, handler, route, tls_context)
+        for address in self._config.also_bind:
+            self._launch_tcp(address, main.bound_port, handler, route, tls_context)
+        return main
+
+    def _open_udp(self, port: int, route: str) -> _UdpListener:
+        """Open one UDP listener on every address, with the main address's port number."""
+        main = self._launch_udp(self._config.bind, port, route)
+        for address in self._config.also_bind:
+            self._launch_udp(address, main.port, route)
+        return main
+
+    def _launch_udp(self, host: str, port: int, route: str) -> _UdpListener:
         assert self._store is not None
-        server = _TcpServer(
-            self._config.bind, port, handler, route, self._store, self._stop_event
-        )
+        listener = _UdpListener(host, port, route, self._store, self._stop_event)
+        self._listeners.append((route, listener))  # Written down first, so teardown closes it.
+        listener.start()
+        return listener
+
+    def _launch_tcp(
+        self,
+        host: str,
+        port: int,
+        handler: type[socketserver.BaseRequestHandler],
+        route: str,
+        tls_context: ssl.SSLContext | None = None,
+    ) -> _TcpServer:
+        assert self._store is not None
+        server = _TcpServer(host, port, handler, route, self._store, self._stop_event)
         server.tls_context = tls_context
         server.serving = self._launch(server, f"witness-{route}-{server.bound_port}")
+        self._listeners.append((route, server))
         return server
 
     def _launch(self, server: socketserver.BaseServer, name: str) -> threading.Thread:
@@ -870,8 +1015,8 @@ class Witness:
             server.server_close()
         for thread in self._threads:
             thread.join()
-        for listener in (self._udp, self._dns):
-            if listener is not None:
+        for _route, listener in self._listeners:
+            if isinstance(listener, _UdpListener):
                 listener.close()
         if self._store is not None:
             self._store.close()
@@ -883,6 +1028,7 @@ class Witness:
         self._udp = None
         self._dns = None
         self._admin = None
+        self._listeners = []
         self._store = None
         self._running = False
 
@@ -916,7 +1062,14 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python3 -m shield.witness",
         description="The S.H.I.E.L.D Witness: records which one-time tokens arrive.",
     )
-    parser.add_argument("--bind", default="127.0.0.1", help="address for the listeners")
+    parser.add_argument("--bind", default="127.0.0.1", help="main address for the listeners")
+    parser.add_argument(
+        "--also-bind",
+        action="append",
+        default=None,
+        metavar="ADDRESS",
+        help="another IP address to open every listener on, with the same ports; repeatable",
+    )
     parser.add_argument("--http-port", type=int, default=18080, help="HTTP port")
     parser.add_argument(
         "--tcp-ports", type=_parse_ports, default=[18081], help="raw TCP ports, comma-separated"
@@ -965,6 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
                 https_port=args.https_port,
                 tls_cert=args.tls_cert,
                 tls_key=args.tls_key,
+                also_bind=list(args.also_bind or []),
             )
         )
     except ValueError as error:
@@ -986,17 +1140,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        print(f"HTTP listener on {args.bind}:{witness.http_port}", flush=True)
-        if witness.https_port is not None:
-            print(f"HTTPS listener on {args.bind}:{witness.https_port}", flush=True)
-        for port in witness.tcp_ports:
-            print(f"TCP listener on {args.bind}:{port}", flush=True)
-        print(f"UDP listener on {args.bind}:{witness.udp_port}", flush=True)
-        print(f"DNS listener on {args.bind}:{witness.dns_port}", flush=True)
+        addresses = witness.config.addresses
+        for address in addresses:
+            print(f"HTTP listener on {address}:{witness.http_port}", flush=True)
+            if witness.https_port is not None:
+                print(f"HTTPS listener on {address}:{witness.https_port}", flush=True)
+            for port in witness.tcp_ports:
+                print(f"TCP listener on {address}:{port}", flush=True)
+            print(f"UDP listener on {address}:{witness.udp_port}", flush=True)
+            print(f"DNS listener on {address}:{witness.dns_port}", flush=True)
         print(f"Admin API on {args.admin_bind}:{witness.admin_port}", flush=True)
         print(f"Log file: {args.log}", flush=True)
         print(f"Admin secret file: {args.admin_secret_file}", flush=True)
-        if not _is_loopback(args.bind):
+        if not all(_is_loopback(address) for address in addresses):
             print(
                 "Notice: the S.H.I.E.L.D Witness is reachable from other machines.",
                 flush=True,

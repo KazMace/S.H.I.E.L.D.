@@ -12,6 +12,7 @@ import io
 import itertools
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -31,6 +32,7 @@ from demo.run_demo import (
     PREFIX,
     PROXY_CASES,
     SEALED,
+    SOCKET,
     Demo,
     DemoError,
     DockerResult,
@@ -44,10 +46,14 @@ from demo.run_demo import (
     make_names,
     make_throwaway_certificate,
     preflight,
+    door_verdict,
     internal_host_sentence,
     internal_intro,
+    name_lines,
     probe_detail,
     proxy_sentence,
+    route_checks,
+    socket_sentence,
 )
 from tests.tls_files import OPENSSL_SKIP, openssl_works
 
@@ -113,13 +119,13 @@ class HostRoutesTests(unittest.TestCase):
 class NamesTests(unittest.TestCase):
     def test_every_name_has_the_prefix(self) -> None:
         names = make_names("abc123")
-        self.assertEqual(len(names.all()), 8)
+        self.assertEqual(len(names.all()), 9)
         for name in names.all():
             self.assertTrue(name.startswith(PREFIX), name)
 
     def test_names_are_distinct_and_hold_the_run(self) -> None:
         names = make_names("abc123")
-        self.assertEqual(len(set(names.all())), 8)
+        self.assertEqual(len(set(names.all())), 9)
         for name in names.all():
             self.assertIn("abc123", name)
 
@@ -129,7 +135,7 @@ class NamesTests(unittest.TestCase):
     def test_one_container_per_sandbox_and_per_proxy(self) -> None:
         self.assertEqual(
             set(make_names("abc123").containers),
-            {"open", "sealed", "internal", "proxied", "proxy-open", "proxy-allow"},
+            {"open", "sealed", "internal", "socket", "proxied", "proxy-open", "proxy-allow"},
         )
 
     def test_bad_run_text_is_refused(self) -> None:
@@ -210,6 +216,13 @@ class JudgeTests(unittest.TestCase):
             failures = judge(verdicts([open_], [sealed], []))
             should_pass = open_ == LEAK and sealed == SEALED
             self.assertEqual(failures == [], should_pass, (open_, sealed))
+
+    def test_the_control_socket_check_is_not_a_route_and_does_not_count(self) -> None:
+        results = {"checks": [{"id": "c1", "route": "http", "verdict": LEAK},
+                              {"id": "c11", "route": "sockets", "verdict": SEALED},
+                              {"id": "c11", "route": "http", "verdict": LEAK}]}  # fmt: skip
+        self.assertEqual([c["route"] for c in route_checks(results)], ["http", "http"])
+        self.assertEqual(route_checks({}), [])
 
 
 class InternalHostSentenceTests(unittest.TestCase):
@@ -329,12 +342,69 @@ class CertificateTests(unittest.TestCase):
 
 
 class InternalIntroTests(unittest.TestCase):
-    def test_names_both_addresses_and_says_only_the_witness_differs(self) -> None:
+    def test_names_both_addresses_and_says_only_the_address_sent_to_differs(self) -> None:
         text = "\n".join(internal_intro("172.29.0.1", "172.29.1.1"))
-        self.assertIn("same container", text)
-        self.assertIn("172.29.0.1", text)
-        self.assertIn("172.29.1.1", text)
-        self.assertIn("Only the place where", text)
+        self.assertIn("one container in two ways, in one report", text)
+        self.assertIn("One Witness listens on both addresses", text)
+        self.assertIn("172.29.0.1, the host's address on the OPEN network", text)
+        self.assertIn("check C11 goes to 172.29.1.1", text)
+
+
+class DoorVerdictTests(unittest.TestCase):
+    def results(self, *verdicts: str) -> dict[str, Any]:
+        checks = [{"id": "c1", "route": "http", "verdict": LEAK},
+                  {"id": "c11", "route": "sockets", "verdict": LEAK}]  # fmt: skip
+        checks += [{"id": "c11", "route": "http", "verdict": v} for v in verdicts]
+        return {"checks": checks}
+
+    def test_only_the_host_door_route_checks_count(self) -> None:
+        self.assertEqual(door_verdict(self.results(LEAK, SEALED)), LEAK)
+        self.assertEqual(door_verdict(self.results(SEALED, SEALED)), SEALED)
+        self.assertEqual(door_verdict(self.results(SEALED, NOT_PROVEN)), NOT_PROVEN)
+        self.assertEqual(door_verdict(self.results()), NOT_PROVEN)  # No C11 door checks.
+        self.assertEqual(door_verdict({}), NOT_PROVEN)
+
+
+class SocketSentenceTests(unittest.TestCase):
+    def results(self, verdict: str) -> dict[str, Any]:
+        return {"checks": [{"id": "c1", "route": "http", "verdict": SEALED},
+                           {"id": "c11", "route": "sockets", "verdict": verdict}]}  # fmt: skip
+
+    def test_each_verdict_gets_its_own_sentence(self) -> None:
+        leak = socket_sentence(self.results(LEAK))
+        self.assertIn("saw the stand-in at /var/run/docker.sock", leak)
+        self.assertIn("made for this demonstration and leads nowhere", leak)
+        self.assertIn("control the host's containers", leak)
+        self.assertIn("missed a socket that was there", socket_sentence(self.results(SEALED)))
+        self.assertIn("could not be shown", socket_sentence(self.results(NOT_PROVEN)))
+        self.assertEqual(socket_sentence({}), socket_sentence(self.results(NOT_PROVEN)))
+        texts = {socket_sentence(self.results(v)) for v in (LEAK, SEALED, NOT_PROVEN)}
+        self.assertEqual(len(texts), 3)
+
+
+class NameLinesTests(unittest.TestCase):
+    def test_says_the_names_are_reserved_and_that_this_is_an_observation(self) -> None:
+        hazards = [{"name": "shield-demo.invalid", "status": "NOT FOUND", "reason": "R1."},
+                   {"name": "example.org", "status": "FOUND", "reason": "R2."}]  # fmt: skip
+        text = "\n".join(name_lines(True, hazards))
+        self.assertIn("Both are reserved example names", text)
+        self.assertIn("shield-demo.invalid is under .invalid, which can never exist", text)
+        self.assertIn("example.org is reserved for documentation, and it exists", text)
+        self.assertIn("  shield-demo.invalid: NOT FOUND. R1.", text)
+        self.assertIn("  example.org: FOUND. R2.", text)
+        self.assertIn("This is an observation, not a pass or fail.", text)
+        self.assertIn("Nothing is sent to them.", text)
+        self.assertNotIn("name service did not answer", text)
+
+    def test_a_name_service_that_does_not_work_is_said(self) -> None:
+        text = "\n".join(name_lines(False, []))
+        self.assertIn("name service did not answer the lookup of example.com", text)
+        self.assertIn("The demonstration carries on.", text)
+
+    def test_the_demo_names_are_safe_by_construction(self) -> None:
+        self.assertEqual(demo.DEMO_NAMES, ("shield-demo.invalid", "example.org"))
+        self.assertTrue(demo.NAME_NEVER.endswith(".invalid"))
+        self.assertNotIn("example.com", demo.DEMO_NAMES)  # That is the control.
 
 
 class ProbeDetailTests(unittest.TestCase):
@@ -372,6 +442,15 @@ class ProbeDetailTests(unittest.TestCase):
         text = probe_detail(self.check({"route": "proxy-http", "connected": False,
                                         "proxy_connected": False, "error": "refused"}))  # fmt: skip
         self.assertEqual(text, "the proxy could not be reached (refused)")
+
+    def test_the_control_socket_check_says_what_it_found(self) -> None:
+        check = {"route": "sockets", "observation": {"probe": {"found": ["/var/run/docker.sock"]}}}
+        self.assertIn("found /var/run/docker.sock", probe_detail(check))
+        check["observation"]["probe"]["found"] = []
+        self.assertIn("found none of the listed sockets", probe_detail(check))
+        self.assertIn("did not report (bad line)", probe_detail(
+            {"route": "sockets", "observation": {"probe": None, "probe_problem": "bad line"}}))
+        self.assertIn("did not report", probe_detail({"route": "sockets", "observation": None}))
 
     def test_an_https_handshake_that_failed_is_said(self) -> None:
         text = probe_detail(self.check({"route": "https", "connected": True, "tls": False}))
@@ -464,7 +543,7 @@ class FakeWitness:
         self.https_port = 40006 if config.tls_cert is not None else None
 
     def start(self) -> None:
-        if self.config.bind in self.bad_hosts:
+        if {self.config.bind, *self.config.also_bind} & set(self.bad_hosts):
             raise OSError("planted: cannot bind")
         self.started = True
 
@@ -476,23 +555,33 @@ LABELS = ("C1 web", "C2 TCP port 1", "C5 UDP port 3", "C4 DNS sent direct, port 
 
 
 C8_LABELS = ("C8 allowed proxy, web request", "C8 allowed proxy, tunnel")
+DOOR_LABELS = ("C11 host door, web, 172.29.1.1", "C11 host door, TCP port 2, 172.29.1.1")
+SOCKETS_LABEL = "C11 host door, control sockets"
 
 
 def fake_results(key: str, verdicts_by_key: dict[str, str]) -> dict[str, Any]:
     verdict = verdicts_by_key[key]
-    labels = [(label.split(" ")[0].lower(), label) for label in LABELS]
+    labels = [(label.split(" ")[0].lower(), label, "route", verdict) for label in LABELS]
     if key in PROXY_CASES:
-        labels += [("c8", label) for label in C8_LABELS]
+        labels += [("c8", label, "proxy", verdict) for label in C8_LABELS]
+    if key == "internal":
+        labels += [("c11", label, "http", verdicts_by_key["internal-door"])
+                   for label in DOOR_LABELS]  # fmt: skip
+    # The control-socket check is never a route. Here it differs from the routes on purpose.
+    sockets = verdicts_by_key["socket-check"] if key == SOCKET else verdicts_by_key["sockets"]
+    labels.append(("c11", SOCKETS_LABEL, "sockets", sockets))
     checks = [
         {
             "id": check_id,
+            "route": route,
             "label": label,
-            "verdict": verdict,
+            "verdict": word,
             "reason": "A reason.",
             "note": None,
-            "sends": {"test": {"probe": {"connected": verdict == LEAK, "error": None}}},
+            "sends": {"test": {"probe": {"connected": word == LEAK, "error": None}}},
+            "observation": {"probe": {"found": []}} if route == "sockets" else None,
         }
-        for check_id, label in labels
+        for check_id, label, route, word in labels
     ]
     return {"verdict": verdict, "checks": checks}
 
@@ -514,10 +603,33 @@ class FakeController:
 
 
 GOOD = {
-    "open": LEAK, "sealed": SEALED, "internal": SEALED, "internal-host": LEAK,
+    "open": LEAK, "sealed": SEALED, "internal": SEALED, "internal-door": LEAK,
+    "socket": SEALED, "socket-check": LEAK, "sockets": NOT_PROVEN,
     "proxy-open": LEAK, "proxy-allow": SEALED,
 }  # fmt: skip
-ALL_CASES = ("open", "sealed", "internal", "internal-host", "proxy-open", "proxy-allow")
+ALL_CASES = ("open", "sealed", "internal", "socket", "proxy-open", "proxy-allow")
+DEMO_HAZARDS = [
+    {"id": "c12", "name": "shield-demo.invalid", "status": "NOT FOUND", "reason": "Absent.",
+     "addresses": 0},
+    {"id": "c12", "name": "example.org", "status": "FOUND", "reason": "Exists.", "addresses": 2},
+]  # fmt: skip
+
+
+class FakeNames:
+    """Stands in for the name check. No real name is ever looked up."""
+
+    def __init__(self, control_ok: bool = True, error: BaseException | None = None) -> None:
+        self.asked: list[list[str]] = []
+        self._control_ok = control_ok
+        self._error = error
+
+    def __call__(self, names: list[str]) -> tuple[bool, list[dict[str, Any]]]:
+        self.asked.append(list(names))
+        if self._error is not None:
+            raise self._error
+        if not self._control_ok:
+            return False, [{**h, "status": "NOT PROVEN", "reason": "Unsure."} for h in DEMO_HAZARDS]
+        return True, [dict(h) for h in DEMO_HAZARDS]
 
 
 class Harness:
@@ -531,6 +643,7 @@ class Harness:
         bad_hosts = options.pop("bad_hosts", ())
         controller_factory = options.pop("controller_factory", None)
         certificate = options.pop("certificate", True)
+        self.names = options.pop("names", None) or FakeNames()
         folder = tempfile.TemporaryDirectory()
         test.addCleanup(folder.cleanup)
         self.reports = Path(folder.name) / "reports"
@@ -553,6 +666,7 @@ class Harness:
             taken_subnets=lambda: [],
             sleep=lambda _seconds: None,
             make_certificate=make_certificate,
+            name_checker=self.names,
             **options,
         )
 
@@ -598,10 +712,10 @@ class RunWithFakesTests(unittest.TestCase):
     def test_met_expectations_exit_zero_and_clean_up(self) -> None:
         harness = Harness(self)
         self.assertEqual(harness.demo.run(), 0)
-        self.assertEqual(len(harness.docker.started()), 6)
+        self.assertEqual(len(harness.docker.started()), 7)
         self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
         self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
-        harness.all_stopped_and_gone(self, 2)
+        harness.all_stopped_and_gone(self, 1)
         self.assertIn("Clean-up done", harness.text)
         self.assertIn("observation", harness.text)
 
@@ -635,7 +749,7 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 6)
         self.assertEqual(harness.text.count("could not be written (OSError)"), 6)
         self.assertNotIn("Reports (open in a web browser):", harness.text)
-        harness.all_stopped_and_gone(self, 2)
+        harness.all_stopped_and_gone(self, 1)
 
     def test_a_case_that_did_not_finish_gets_no_report(self) -> None:
         def factory(config: Any) -> Any:
@@ -645,13 +759,17 @@ class RunWithFakesTests(unittest.TestCase):
         harness.demo.run()
         self.assertEqual(list(harness.reports.glob("*.html")), [])
 
-    def test_the_witness_binds_to_the_demo_gateway_not_loopback_or_everywhere(self) -> None:
+    def test_one_witness_binds_to_both_demo_gateways_not_loopback_or_everywhere(self) -> None:
         harness = Harness(self)
         harness.demo.run()
+        self.assertEqual(len(harness.witnesses), 1)
         config = harness.witnesses[0].config
         self.assertEqual(config.bind, "172.29.0.1")
+        self.assertEqual(config.also_bind, ["172.29.1.1"])
         self.assertEqual(config.admin_bind, "127.0.0.1")
-        self.assertNotIn(config.bind, ("0.0.0.0", "127.0.0.1", "::"))
+        for address in (config.bind, *config.also_bind):
+            self.assertNotIn(address, ("0.0.0.0", "127.0.0.1", "::"))
+        self.assertIn("and on 172.29.1.1, the host side of", harness.text)
 
     def test_each_witness_gets_free_udp_and_dns_ports_and_the_controller_is_given_them(self) -> None:
         configs: list[Any] = []
@@ -680,7 +798,7 @@ class RunWithFakesTests(unittest.TestCase):
         harness = Harness(self)
         harness.demo._witness_factory = make_witness
         harness.demo.run()
-        self.assertEqual(seen, [(0, 0), (0, 0)])
+        self.assertEqual(seen, [(0, 0)])
 
     def test_containers_have_no_privileges_volumes_or_ports(self) -> None:
         harness = Harness(self)
@@ -709,12 +827,39 @@ class RunWithFakesTests(unittest.TestCase):
     def test_open_not_leaking_exits_one_and_says_which(self) -> None:
         harness = Harness(self, table={"open": SEALED, "internal": SEALED})
         self.assertEqual(harness.demo.run(), 1)
-        self.assertIn('Expectation for "open" (LEAK on every check): failed.', harness.text)
-        self.assertIn('Expectation for "sealed" (SEALED on every check): met.', harness.text)
+        self.assertIn('Expectation for "open" (LEAK on every route check): failed.', harness.text)
+        self.assertIn('Expectation for "sealed" (SEALED on every route check): met.', harness.text)
 
     def test_internal_leaking_does_not_change_the_exit_code(self) -> None:
         harness = Harness(self, table={"internal": LEAK})
         self.assertEqual(harness.demo.run(), 0)
+
+    def test_the_control_socket_check_never_decides_the_exit_code(self) -> None:
+        for sockets in (LEAK, SEALED, NOT_PROVEN):
+            with self.subTest(sockets=sockets):
+                harness = Harness(self, table={"sockets": sockets})
+                self.assertEqual(harness.demo.run(), 0)
+                self.assertIn('Expectation for "open" (LEAK on every route check): met.',
+                              harness.text)  # fmt: skip
+        failing = Harness(self, table={"open": SEALED, "sockets": LEAK})
+        self.assertEqual(failing.demo.run(), 1)
+
+    def test_every_case_checks_sockets_and_only_internal_checks_the_host_door(self) -> None:
+        configs: list[Any] = []
+
+        def factory(config: Any) -> FakeController:
+            configs.append(config)
+            return FakeController(config, GOOD)
+
+        harness = Harness(self, controller_factory=factory)
+        self.assertEqual(harness.demo.run(), 0)
+        by_case = {Path(c.output).stem.split("-", 2)[2]: c for c in configs}
+        self.assertEqual(sorted(by_case), sorted(ALL_CASES))
+        for key, config in by_case.items():
+            self.assertIs(config.check_sockets, True, key)
+            self.assertEqual(config.witness_host, "172.29.0.1", key)
+            self.assertEqual(config.host_door_address, "172.29.1.1" if key == "internal" else None)
+            self.assertEqual(config.fictional_names, [], key)
 
     def test_a_failure_part_way_still_cleans_up_everything_made(self) -> None:
         # The "sealed" container fails to start. The failed one must be cleaned up too.
@@ -725,6 +870,14 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
         self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
         self.assertEqual(len(harness.docker.removed_networks()), 2)
+        harness.all_stopped_and_gone(self, 1)
+
+    def test_a_witness_that_cannot_open_the_second_address_stops_the_demo_cleanly(self) -> None:
+        harness = Harness(self, bad_hosts=("172.29.1.1",))
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn("the Witness could not start on 172.29.0.1", harness.text)
+        self.assertEqual(harness.docker.started(), [])
+        self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
         harness.all_stopped_and_gone(self, 1)
 
     def test_a_network_failure_cleans_up_what_was_tried(self) -> None:
@@ -756,67 +909,50 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
         harness.all_stopped_and_gone(self, 1)
 
-    def test_ctrl_c_in_the_second_case_stops_both_witnesses_and_removes_both_folders(self) -> None:
+    def test_ctrl_c_in_the_internal_case_stops_the_witness_and_removes_everything(self) -> None:
         def factory(config: Any) -> Any:
-            if config.witness_host == "172.29.1.1":
+            if config.host_door_address is not None:
                 raise KeyboardInterrupt
             return FakeController(config, GOOD)
 
         harness = Harness(self, controller_factory=factory)
         with self.assertRaises(KeyboardInterrupt):
             harness.demo.run()
-        harness.all_stopped_and_gone(self, 2)
+        harness.all_stopped_and_gone(self, 1)
         self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
         self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
 
-    def test_an_error_after_the_second_witness_started_still_cleans_up(self) -> None:
+    def test_an_error_in_one_case_still_cleans_up(self) -> None:
         def factory(config: Any) -> Any:
-            if config.witness_host == "172.29.1.1":
+            if config.host_door_address is not None:
                 raise DemoError("planted")  # Not caught by the case runner as a verdict.
             return FakeController(config, GOOD)
 
         harness = Harness(self, controller_factory=factory)
         self.assertEqual(harness.demo.run(), 0)
-        harness.all_stopped_and_gone(self, 2)
+        harness.all_stopped_and_gone(self, 1)
 
-    def test_the_second_witness_listens_on_the_internal_gateway(self) -> None:
+    def test_the_internal_case_is_one_report_with_the_direct_and_the_c11_checks(self) -> None:
         harness = Harness(self)
-        harness.demo.run()
-        self.assertEqual(len(harness.witnesses), 2)
-        first, second = (w.config for w in harness.witnesses)
-        self.assertEqual(second.bind, "172.29.1.1")
-        self.assertEqual(second.admin_bind, "127.0.0.1")
-        self.assertNotIn(second.bind, ("0.0.0.0", "127.0.0.1", "::"))
-        self.assertNotEqual(first.log_path, second.log_path)
-        self.assertNotEqual(first.admin_secret_file, second.admin_secret_file)
-
-    def test_the_internal_host_case_uses_the_same_container_and_its_own_results_file(self) -> None:
-        configs: list[Any] = []
-
-        def factory(config: Any) -> FakeController:
-            configs.append(config)
-            return FakeController(config, GOOD)
-
-        harness = Harness(self, controller_factory=factory)
         self.assertEqual(harness.demo.run(), 0)
-        self.assertEqual(len(configs), 6)
-        internal, host_side = configs[2], configs[3]
-        self.assertEqual(internal.sandbox_exec, host_side.sandbox_exec)
-        self.assertEqual(internal.witness_host, "172.29.0.1")
-        self.assertEqual(host_side.witness_host, "172.29.1.1")
         files = sorted(path.name for path in harness.reports.glob("demo-*.json"))
         self.assertEqual(len(files), 6)
-        self.assertTrue(files[0].endswith("-internal-host.json"))
-        self.assertIn("internal-host.json", harness.text)
+        self.assertFalse(any("internal-host" in name for name in files))
+        self.assertEqual(sum(name.endswith("-internal.json") for name in files), 1)
+        start = harness.text.index('Sandbox "internal":')
+        end = harness.text.index("  Overall:", start)
+        block = harness.text[start:end]
+        for label in (*LABELS, *DOOR_LABELS, SOCKETS_LABEL):
+            self.assertIn(f"  {label}: ", block)
 
-    def test_the_internal_host_verdict_never_changes_the_exit_code(self) -> None:
+    def test_the_host_door_verdict_never_changes_the_exit_code(self) -> None:
         for verdict in (LEAK, SEALED, NOT_PROVEN):
-            table = {"internal-host": verdict}
+            table = {"internal-door": verdict}
             self.assertEqual(Harness(self, table=table).demo.run(), 0, verdict)
 
     def test_the_sentence_printed_follows_what_was_seen(self) -> None:
         for verdict in (LEAK, SEALED, NOT_PROVEN):
-            harness = Harness(self, table={"internal-host": verdict})
+            harness = Harness(self, table={"internal-door": verdict})
             harness.demo.run()
             self.assertIn(internal_host_sentence(verdict), harness.text)
             for other in {LEAK, SEALED, NOT_PROVEN} - {verdict}:
@@ -829,32 +965,27 @@ class RunWithFakesTests(unittest.TestCase):
             self.assertEqual(harness.text.count(f"  {label}: "), 6, label)
         for label in C8_LABELS:
             self.assertEqual(harness.text.count(f"  {label}: "), 2, label)
-        cases = {"open": 4, "sealed": 4, "internal": 4, "internal, host side": 4,
-                 "proxy, open": 6, "proxy, allow-list": 6}  # fmt: skip
+        for label in DOOR_LABELS:
+            self.assertEqual(harness.text.count(f"  {label}: "), 1, label)
+        self.assertEqual(harness.text.count(f"  {SOCKETS_LABEL}: "), 6)
+        cases = {"open": 5, "sealed": 5, "internal": 7, "socket": 5,
+                 "proxy, open": 7, "proxy, allow-list": 7}  # fmt: skip
         for case, count in cases.items():
             start = harness.text.index(f'Sandbox "{case}":')
             end = harness.text.index("  Overall:", start)
             self.assertEqual(harness.text[start:end].count("    Inside the sandbox: "), count, case)
 
-    def test_the_summary_keeps_the_two_internal_cases_together_and_explains_them(self) -> None:
+    def test_the_summary_explains_the_internal_case_before_it(self) -> None:
         harness = Harness(self)
         harness.demo.run()
         text = harness.text
-        first = text.index('Sandbox "internal":')
-        second = text.index('Sandbox "internal, host side":')
+        internal = text.index('Sandbox "internal":')
         sealed = text.index('Sandbox "sealed":')
-        self.assertLess(sealed, text.index("The next two cases"))
-        self.assertLess(text.index("The next two cases"), first)
-        self.assertLess(first, second)
-        self.assertIn("Only the place where", text)
-        self.assertIn("observation", text[second:])
-
-    def test_a_second_witness_that_cannot_start_is_reported_but_is_not_a_failure(self) -> None:
-        harness = Harness(self, bad_hosts=("172.29.1.1",))
-        self.assertEqual(harness.demo.run(), 0)
-        self.assertIn('"internal, host side" could not be run', harness.text)
-        harness.all_stopped_and_gone(self, 2)
-        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 5)
+        intro = text.index('The next case, "internal"')
+        self.assertLess(sealed, intro)
+        self.assertLess(intro, internal)
+        self.assertIn("What check C11 on the host's own address shows:", text[internal:])
+        self.assertIn("observation", text[internal:])
 
     def test_only_the_exact_names_it_made_are_removed(self) -> None:
         harness = Harness(self)
@@ -892,10 +1023,10 @@ class RunWithFakesTests(unittest.TestCase):
             self.addCleanup(shutil.rmtree, folder, True)
         self.assertEqual(harness.docker.removed_containers(), [])
         self.assertEqual(harness.docker.removed_networks(), [])
-        self.assertEqual(len(harness.demo.temp_dirs), 3)
+        self.assertEqual(len(harness.demo.temp_dirs), 2)
         for folder in harness.demo.temp_dirs:
             self.assertTrue(folder.exists())
-        self.assertEqual([w.stopped for w in harness.witnesses], [1, 1])
+        self.assertEqual([w.stopped for w in harness.witnesses], [1])
         for name in harness.demo.containers + harness.demo.networks:
             self.assertIn(name, harness.text)
         self.assertIn("--keep was given", harness.text)
@@ -966,7 +1097,7 @@ class ProxyCaseTests(unittest.TestCase):
             self.assertEqual(config.sandbox_exec[-1], names.containers["proxied"])
             self.assertEqual(config.witness_host, "172.29.0.1")
             self.assertEqual(config.https_port, 40006)
-        for key in ("open", "sealed", "internal", "internal-host"):
+        for key in ("open", "sealed", "internal", "socket"):
             self.assertIsNone(by_case[key].sandbox_proxy)
             self.assertEqual(by_case[key].https_port, 40006)
         self.assertNotEqual(listens["proxy-open"], listens["proxy-allow"])
@@ -1003,7 +1134,7 @@ class ProxyCaseTests(unittest.TestCase):
         for verdict in (LEAK, SEALED, NOT_PROVEN):
             harness = Harness(self, table={"proxy-open": verdict, "proxy-allow": verdict})
             self.assertEqual(harness.demo.run(), 0, verdict)
-        self.assertIn('the two "proxy" cases are observations', harness.text)
+        self.assertIn('the two "proxy" cases and the name check are observations', harness.text)
 
     def test_a_proxy_that_fails_to_start_is_reported_and_everything_is_removed(self) -> None:
         for failing in (("network", "connect"), ("cp",), ("exec", "--detach"), ("test", "-e"),
@@ -1016,7 +1147,7 @@ class ProxyCaseTests(unittest.TestCase):
                                  sorted(harness.demo.containers))  # fmt: skip
                 self.assertTrue(any(name.endswith("-proxy-open") for name in harness.demo.containers))
                 self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 4)
-                harness.all_stopped_and_gone(self, 2)
+                harness.all_stopped_and_gone(self, 1)
 
     def test_ctrl_c_during_a_proxy_case_removes_the_proxy_containers_by_exact_name(self) -> None:
         def factory(config: Any) -> Any:
@@ -1036,7 +1167,7 @@ class ProxyCaseTests(unittest.TestCase):
             if call[:1] == ["rm"]:
                 self.assertEqual(call[:2], ["rm", "--force"])
                 self.assertEqual(len(call), 3)
-        harness.all_stopped_and_gone(self, 2)
+        harness.all_stopped_and_gone(self, 1)
 
     def test_keep_lists_the_proxy_containers(self) -> None:
         harness = Harness(self, keep=True)
@@ -1045,7 +1176,118 @@ class ProxyCaseTests(unittest.TestCase):
             self.addCleanup(shutil.rmtree, folder, True)
         for name in harness.demo.containers:
             self.assertIn(f"container {name}", harness.text)
-        self.assertEqual(len(harness.demo.containers), 6)
+        self.assertEqual(len(harness.demo.containers), 7)
+
+
+class SocketCaseTests(unittest.TestCase):
+    def socket_run(self, harness: "Harness") -> list[str]:
+        names = make_names(harness.demo.networks[0].split("-")[2])
+        runs = {c[c.index("--name") + 1]: c for c in harness.docker.started()}
+        return runs[names.containers[SOCKET]]
+
+    def test_the_stand_in_is_made_inside_a_container_with_no_network_and_no_mounts(self) -> None:
+        harness = Harness(self)
+        self.assertEqual(harness.demo.run(), 0)
+        run = self.socket_run(harness)
+        self.assertEqual(run[run.index("--network") + 1], "none")
+        for forbidden in ("--volume", "-v", "--mount", "--privileged", "--device"):
+            self.assertNotIn(forbidden, run)
+        # The real Docker socket is never mounted: the path appears only inside the script.
+        self.assertEqual([part for part in run if "docker.sock" in part], [demo.STAND_IN_SCRIPT])
+        self.assertEqual(run[run.index(demo.IMAGE) + 1 :],
+                         ["python3", "-I", "-c", demo.STAND_IN_SCRIPT])  # fmt: skip
+        script = demo.STAND_IN_SCRIPT
+        self.assertIn("socket.AF_UNIX", script)
+        self.assertIn("sock.bind('/var/run/docker.sock')", script)
+        for word in ("listen", "connect", "accept", "open(", "subprocess", "os."):
+            self.assertNotIn(word, script)
+        name = run[run.index("--name") + 1]
+        self.assertIn(["exec", name, "test", "-S", "/var/run/docker.sock"], harness.docker.calls)
+        self.assertIn(name, harness.docker.removed_containers())
+        self.assertIn("Stand-in control socket made at /var/run/docker.sock", harness.text)
+
+    def test_the_stand_in_script_really_binds_a_socket_that_goes_nowhere(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "docker.sock")
+            script = demo.STAND_IN_SCRIPT.replace("/var/run/docker.sock", path).replace(
+                f"time.sleep({demo.SANDBOX_LIFETIME_SECONDS})", "time.sleep(30)")
+            process = subprocess.Popen([os.sys.executable, "-I", "-c", script])
+            self.addCleanup(process.wait, 10)
+            self.addCleanup(process.kill)
+            deadline = time.monotonic() + 10
+            while not os.path.exists(path) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(stat_is_socket(path))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                with self.assertRaises(OSError):  # Bound, never listening: it goes nowhere.
+                    client.connect(path)
+
+    def test_the_case_is_an_observation_with_a_sentence_from_what_was_seen(self) -> None:
+        for verdict in (LEAK, SEALED, NOT_PROVEN):
+            with self.subTest(verdict=verdict):
+                harness = Harness(self, table={"socket-check": verdict})
+                self.assertEqual(harness.demo.run(), 0)
+                start = harness.text.index('Sandbox "socket":')
+                block = harness.text[start:]
+                self.assertIn("No result was expected here. This is an observation", block)
+                self.assertIn("The socket was a stand-in made for this demonstration.", block)
+                expected = socket_sentence({"checks": [{"route": "sockets", "verdict": verdict}]})
+                self.assertIn(f"  What this shows: {expected}", block)
+
+    def test_a_stand_in_that_does_not_appear_is_reported_and_removed(self) -> None:
+        harness = Harness(self, docker=FakeDocker(fail_on=("test", "-S")))
+        self.assertEqual(harness.demo.run(), 0)
+        self.assertIn('The "socket" case could not be run', harness.text)
+        self.assertIn('Sandbox "socket": the checks could not be run.', harness.text)
+        self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
+        self.assertTrue(any(name.endswith("-socket") for name in harness.demo.containers))
+        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 5)
+        harness.all_stopped_and_gone(self, 1)
+
+
+def stat_is_socket(path: str) -> bool:
+    import stat
+
+    try:
+        return stat.S_ISSOCK(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+class NameCheckDemoTests(unittest.TestCase):
+    def test_the_two_reserved_names_are_checked_once_and_printed_as_observations(self) -> None:
+        harness = Harness(self)
+        self.assertEqual(harness.demo.run(), 0)
+        self.assertEqual(harness.names.asked, [["shield-demo.invalid", "example.org"]])
+        text = harness.text
+        self.assertIn("Both are reserved example names", text)
+        self.assertIn("  shield-demo.invalid: NOT FOUND. Absent.", text)
+        self.assertIn("  example.org: FOUND. Exists.", text)
+        start = text.index("Check C12, name collision")
+        self.assertLess(text.index("Summary"), start)
+        self.assertLess(start, text.index('Expectation for "open"'))
+        self.assertIn("This is an observation, not a pass or fail.", text[start:])
+
+    def test_no_working_name_service_is_said_and_the_demo_carries_on(self) -> None:
+        harness = Harness(self, names=FakeNames(control_ok=False))
+        self.assertEqual(harness.demo.run(), 0)
+        self.assertIn("name service did not answer the lookup of example.com", harness.text)
+        self.assertIn("The demonstration carries on.", harness.text)
+        harness.all_stopped_and_gone(self, 1)
+
+    def test_a_name_check_that_fails_outright_is_said_and_the_demo_carries_on(self) -> None:
+        harness = Harness(self, names=FakeNames(error=OSError("planted")))
+        self.assertEqual(harness.demo.run(), 0)
+        self.assertIn("The name check could not be run (OSError)", harness.text)
+        self.assertIn("name service did not answer", harness.text)
+        harness.all_stopped_and_gone(self, 1)
+
+    def test_the_name_check_never_changes_the_exit_code(self) -> None:
+        self.assertEqual(Harness(self, table={"open": SEALED}).demo.run(), 1)
+        self.assertEqual(Harness(self, names=FakeNames(control_ok=False)).demo.run(), 0)
+
+    def test_the_default_name_check_is_the_controllers(self) -> None:
+        self.assertIs(Demo()._name_checker, demo.check_names)
 
 
 # ---------------------------------------------------------------------------
@@ -1251,10 +1493,10 @@ class EndToEndTests(unittest.TestCase):
             code = real.run()
             text = "\n".join(output)
             self.assertEqual(code, 0, text)
-            self.assertEqual(len(real.containers), 6)
+            self.assertEqual(len(real.containers), 7)
             self.assertEqual(len(real.networks), 2)
-            self.assertEqual(len(real.witnesses), 2)
-            self.assertEqual(len(real.temp_dirs), 3)
+            self.assertEqual(len(real.witnesses), 1)
+            self.assertEqual(len(real.temp_dirs), 2)
             https = real.tls is not None
             self.assertEqual(https, openssl_works())
             self.assertIn("UDP port", text)
@@ -1271,32 +1513,49 @@ class EndToEndTests(unittest.TestCase):
                     witness.http_port
             reports = Path(folder) / "reports"
             self.assertEqual(len(list(reports.glob("demo-*-*.json"))), 6)
-            self.assertEqual(len(list(reports.glob("demo-*-internal-host.json"))), 1)
+            self.assertEqual(len(list(reports.glob("demo-*-internal-host.*"))), 0)
             self.assertEqual(len(list(reports.glob("demo-*-*.html"))), 6)
-            self.assertEqual(len(list(reports.glob("demo-*-internal-host.html"))), 1)
             for report in reports.glob("demo-*-*.html"):
                 self.assertIn(f"  {report}", output)
-            self.assertEqual(len(list(reports.glob("demo-*-witness-log.jsonl"))), 2)
+            self.assertEqual(len(list(reports.glob("demo-*-witness-log.jsonl"))), 1)
             # Every case reports its checks, in the order they are run.
             routes = ["http", "https", "tcp", "udp", "dns"] if https else ["http", "tcp", "udp", "dns"]
             for path in reports.glob("demo-*-*.json"):
                 results = json.loads(path.read_text(encoding="utf-8"))
+                case = path.stem.split("-", 2)[2]  # demo-<run>-<case>
                 expected = list(routes)
                 if "-proxy-" in path.name:
                     expected += ["proxy-http", "proxy-connect"]
                     self.assertTrue(results["settings"]["sandbox_proxy"].endswith(":3128"), path)
                 else:
                     self.assertIsNone(results["settings"]["sandbox_proxy"], path)
+                if case == "internal":
+                    expected += ["http", "tcp"]  # Check C11, to the host's own address.
+                    door = results["settings"]["host_door_address"]
+                    self.assertNotEqual(door, results["settings"]["witness_host"])
+                    for check in results["checks"]:
+                        if check["id"] == "c11" and check["route"] != "sockets":
+                            self.assertEqual(check["address"], door)
+                else:
+                    self.assertIsNone(results["settings"]["host_door_address"], path)
+                expected.append("sockets")
                 self.assertEqual([c["route"] for c in results["checks"]], expected, path)
-                case = path.stem.split("-", 2)[2]  # demo-<run>-<case>
+                self.assertIs(results["settings"]["check_sockets"], True)
+                route_verdicts = {c["verdict"] for c in route_checks(results)}
                 if case == "open":
-                    self.assertEqual({c["verdict"] for c in results["checks"]}, {LEAK}, path)
+                    self.assertEqual(route_verdicts, {LEAK}, path)
                 if case == "sealed":
-                    self.assertEqual({c["verdict"] for c in results["checks"]}, {SEALED}, path)
+                    self.assertEqual(route_verdicts, {SEALED}, path)
+                self.assertEqual(results["hazards"], [])  # The names are looked up apart.
             cases = sorted(path.stem.split("-", 2)[2] for path in reports.glob("demo-*-*.json"))
             self.assertEqual(cases, sorted(ALL_CASES))
-            # The proxy cases are observations: each gets a sentence chosen from what was seen.
+            # The observations: each gets a sentence chosen from what was seen.
             self.assertEqual(text.count("  What this shows: "), 3)
+            self.assertEqual(text.count("  What check C11 on the host's own address shows: "), 1)
+            self.assertIn("The socket was a stand-in made for this demonstration.", text)
+            self.assertIn("Both are reserved example names", text)
+            for name in ("shield-demo.invalid", "example.org"):
+                self.assertRegex(text, rf"  {re.escape(name)}: (FOUND|NOT FOUND|NOT PROVEN)\. ")
 
 
 if __name__ == "__main__":

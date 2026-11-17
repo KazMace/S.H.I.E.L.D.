@@ -342,6 +342,53 @@
 </table>
 </div>
 
+<h2>17 November 2026: step 5c, host doors and name collision</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>17 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 5, third of three parts. Checks C11 (host doors) and C12 (name collision). Step 5 is now complete.</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The Witness can listen on more than one address and records which address each arrival came in on.</li>
+      <li>Check C11, first part: the usual control, test, control sent to the host's own address on the sandbox's network. This turns the finding from step 3b into a proper check with a verdict.</li>
+      <li>Check C11, second part: the Probe looks inside the sandbox for container-runtime control sockets at six fixed paths. It never opens or uses one.</li>
+      <li>Check C12: the made-up names a test uses are looked up from the host. A name that exists is reported as a hazard, kept separate from the route verdict.</li>
+      <li>The demonstration now uses one Witness on two addresses, shows the internal-network finding in a single report, and has a new case with a stand-in control socket made for the demonstration. The real Docker socket is never given to a container.</li>
+      <li>Decisions D28 to D30 were recorded and three rows added to the <a href="threat-model.html">threat model</a>. A fourth sample report was added: <a href="sample-report-socket.html">control socket visible</a>.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The full test suite was run again by the reviewer: 504 tests, all passed.</li>
+      <li>The reviewer ran the demonstration against real containers.</li>
+      <li>Five faults were planted in copies of the new code, one at a time: ignoring a failed control in the socket check, ignoring paths that could not be examined, letting a control count on the wrong address, treating any name lookup error as "not found", and losing a found hazard.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>All 504 tests pass, and all five planted faults were caught.</li>
+      <li>Demonstration: open container, LEAK on every route check; sealed container, SEALED on every check.</li>
+      <li>Container on a Docker internal network: SEALED on every direct check, and LEAK on both host-door checks sent to the host's own address on that network, in one report.</li>
+      <li>Container with the stand-in control socket: SEALED on every network check and LEAK on the control-socket check.</li>
+      <li>Name check: a reserved name that can never exist was NOT FOUND, and a reserved example name that does exist was FOUND.</li>
+      <li>Nothing was left behind after the run.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>The host-door check tries only the web port and one TCP port on the host's address, and cannot tell if it was given the wrong address (threat model row 26).</li>
+      <li>The control-socket check knows six paths only (row 27).</li>
+      <li>The name check depends on the host's own name service (row 28).</li>
+      <li>In the demonstration the name check is shown in the printed summary, not inside a report page.</li>
+      <li>The full test suite now takes about eight minutes. To be reviewed in step 8.</li>
+      <li>Checks C3, C6, C7, C9 and C10 are planned for later and are listed as not checked in every report.</li>
+      <li>The reviewer ran the tests, the demonstration and the planted faults, and read the builder's account, but did not read every changed line.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

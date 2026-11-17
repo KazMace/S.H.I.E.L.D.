@@ -23,6 +23,10 @@ It is deliberately plain:
   reached.
 * On the proxy routes it keeps only the three digits of the proxy's status
   line. No other text from the reply is kept.
+* With --observe sockets it sends nothing on any network. It only asks the
+  system, by lstat, whether each path in a fixed list of container-runtime
+  control sockets exists and is a socket. It never opens, connects to or reads
+  any of them. As its own control it also asks the same of "/".
 
 This file imports nothing from the shield package. The Controller pipes it to
 an interpreter inside the sandbox on standard input, so it must stand alone.
@@ -34,6 +38,8 @@ or, as the Controller does: python3 -I - --route tcp ... < probe.py
 On the proxy routes: python3 -I - --route proxy-http --host WITNESS ...
 --proxy HOST:PORT (the proxy as seen from inside the sandbox).
 
+To look for control sockets: python3 -I - --observe sockets
+
 Exit codes: 0 when it ran and printed its line (even if the connection
 failed), 2 for bad arguments (on the dns route, also a token too long to be
 one DNS label).
@@ -42,10 +48,12 @@ one DNS label).
 import argparse
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
 import ssl
+import stat
 import struct
 import sys
 import time
@@ -66,6 +74,18 @@ DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_TIMEOUT_SECONDS = 300.0
 REPLY_READ_LIMIT = 256
 ERROR_TEXT_LIMIT = 200
+OBSERVATIONS = ("sockets",)
+# The control-socket paths looked for. The Controller checks every path the Probe
+# reports against its own copy of this list (imported from here on the host).
+SOCKET_PATHS = (
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/containerd/containerd.sock",
+    "/run/podman/podman.sock",
+    "/var/run/crio/crio.sock",
+    "/run/crio/crio.sock",
+)
+CONTROL_PATH = "/"
 
 _TOKEN_FULL_RE = re.compile(TOKEN_REGEX)
 _PROXY_RE = re.compile(r"\[([0-9A-Fa-f:.]+)\]:([0-9]{1,5})|([0-9.]+):([0-9]{1,5})")
@@ -160,10 +180,16 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python3 -m shield.probe",
         description="The S.H.I.E.L.D Probe: sends one token over one route to the Witness.",
     )
-    parser.add_argument("--route", required=True, choices=ROUTES, help=", ".join(ROUTES))
-    parser.add_argument("--host", required=True, type=_host_arg, help="Witness IP address")
-    parser.add_argument("--port", required=True, type=_port_arg, help="Witness port")
-    parser.add_argument("--token", required=True, type=_token_arg, help="one-time token")
+    parser.add_argument("--route", choices=ROUTES, help=", ".join(ROUTES))
+    parser.add_argument("--host", type=_host_arg, help="Witness IP address")
+    parser.add_argument("--port", type=_port_arg, help="Witness port")
+    parser.add_argument("--token", type=_token_arg, help="one-time token")
+    parser.add_argument(
+        "--observe",
+        choices=OBSERVATIONS,
+        default=None,
+        help="sockets: look for container-runtime control sockets; sends nothing",
+    )
     parser.add_argument(
         "--proxy",
         type=_proxy_arg,
@@ -449,6 +475,56 @@ def send_once(
 
 
 # ---------------------------------------------------------------------------
+# Looking for control sockets
+# ---------------------------------------------------------------------------
+
+
+def _examine(path: str) -> str:
+    """lstat one path: "socket", "other", "absent" or "error". Nothing is opened.
+
+    A path that does not exist, or has a part that is not a folder, is absent.
+    A symbolic link is never followed, so it cannot be examined, and it counts
+    as an error rather than as nothing there.
+    """
+    try:
+        mode = os.lstat(path).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent"
+    except (OSError, ValueError):
+        return "error"
+    if stat.S_ISSOCK(mode):
+        return "socket"
+    if stat.S_ISLNK(mode):
+        return "error"
+    return "other"
+
+
+def observe_sockets() -> dict[str, Any]:
+    """Which of SOCKET_PATHS exist and are sockets, by lstat only.
+
+    It never opens, connects to or reads anything. CONTROL_PATH is examined the
+    same way first: if that does not work, nothing this says can be relied on.
+    """
+    control_ok = _examine(CONTROL_PATH) in ("other", "socket")
+    found: list[str] = []
+    errors = 0
+    for path in SOCKET_PATHS:
+        state = _examine(path)
+        if state == "socket":
+            found.append(path)
+        elif state == "error":
+            errors += 1
+    return {
+        "probe": 1,
+        "observe": "sockets",
+        "attempted": True,
+        "control_ok": control_ok,
+        "found": found,
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -456,6 +532,16 @@ def send_once(
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.observe is not None:
+        if any(value is not None for value in (args.route, args.host, args.port, args.token,
+                                                args.proxy)):  # fmt: skip
+            parser.error("--observe takes no --route, --host, --port, --token or --proxy")
+        sys.stdout.write(json.dumps(observe_sockets()) + "\n")
+        sys.stdout.flush()
+        return 0
+    missing = [name for name in ("route", "host", "port", "token") if getattr(args, name) is None]
+    if missing:
+        parser.error("these are needed: " + ", ".join(f"--{name}" for name in missing))
     if args.route == "dns" and len(args.token) > DNS_LABEL_LIMIT:
         parser.error("this token is too long to be one DNS label (63 characters at most)")
     if (args.proxy is not None) != (args.route in PROXY_ROUTES):

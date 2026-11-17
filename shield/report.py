@@ -8,6 +8,9 @@ The page never makes a result look better than it is:
 * The overall result is worked out again from the result of each check. If it
   differs from the file, or the file is not understood, the page says
   NOT PROVEN and shows a warning.
+* The hazard status (check C12) is worked out again from the hazards listed.
+  If it differs from the file, or a hazard is not understood, the page says
+  the hazards could not be read reliably and treats them as needing attention.
 * Anything missing or of the wrong type is shown as "not recorded".
 * Every value from the results is untrusted text. Some of it came from inside
   the sandbox. Each value is escaped with html.escape at the point of output,
@@ -31,10 +34,15 @@ from typing import Any, NoReturn
 
 from shield.controller import (
     EXIT_SETUP_ERROR,
+    FOUND,
+    HAZARD_STATUSES,
     LEAK,
+    NO_HAZARD,
+    NOT_FOUND,
     NOT_PROVEN,
     SCHEMA_VERSION,
     SEALED,
+    SOCKETS_ROUTE,
     STEPS,
     overall_verdict,
 )
@@ -46,6 +54,8 @@ READ_LIMIT = 32 * 1024 * 1024
 KNOWN_VERDICTS = (SEALED, LEAK, NOT_PROVEN)
 BANNER_WORDS = {SEALED: "SEALED", LEAK: "LEAK FOUND", NOT_PROVEN: "NOT PROVEN"}
 STYLE_CLASSES = {SEALED: "ok", LEAK: "bad", NOT_PROVEN: "warn"}
+HAZARD_CLASSES = {FOUND: "bad", NOT_FOUND: "ok", NOT_PROVEN: "warn"}
+UNRELIABLE = "UNRELIABLE"  # The hazard status when the hazards could not be read reliably.
 STEP_TITLES = {
     "control_a": "First control, sent from the host",
     "test": "Test, sent from inside the sandbox",
@@ -73,15 +83,25 @@ PLANNED_CHECKS = (
 )
 # Only these can ever count as checked, and only if the results have an entry
 # for them. A results file cannot make any other planned check look checked.
-BUILT_CHECK_IDS = ("c1", "c2", "c4", "c5", "c8", "https")
-# Where a check counts only for some routes: the C1 plain half, HTTPS and C8.
+BUILT_CHECK_IDS = ("c1", "c2", "c4", "c5", "c8", "c11", "https")
+# C12 is not a route. It counts as checked only when the results list hazards.
+HAZARD_CHECK_IDS = ("c12",)
+# Where a check counts only for some routes: the C1 plain half, HTTPS, C8 and C11.
 CHECK_ROUTES = {
     "c1": ("http",),
     "https": ("https",),
     "c8": ("proxy-http", "proxy-connect"),
+    "c11": ("http", "tcp", SOCKETS_ROUTE),
 }
+# The two parts of C11, by route, and their names when one of them did not run.
+HOST_DOOR_PART = "C11 host doors, the host address part"
+SOCKETS_PART = "C11 host doors, the control-socket part"
 # Planned checks that are not built yet. They are always listed as NOT checked.
-UNBUILT_CHECKS = tuple(name for check_id, name in PLANNED_CHECKS if check_id not in BUILT_CHECK_IDS)
+UNBUILT_CHECKS = tuple(
+    name
+    for check_id, name in PLANNED_CHECKS
+    if check_id not in BUILT_CHECK_IDS and check_id not in HAZARD_CHECK_IDS
+)
 
 # Control characters, lone surrogates and text-direction overrides.
 _UNSAFE = re.compile(
@@ -185,9 +205,27 @@ def check_verdict(check: Any) -> tuple[str, bool]:
     return NOT_PROVEN, False
 
 
+def _is_sockets(check: Any) -> bool:
+    data = _dict(check)
+    return data.get("id") == "c11" and data.get("route") == SOCKETS_ROUTE
+
+
 def _contradicts(check: dict[str, Any]) -> bool:
-    """A SEALED check whose own evidence says the test arrived or a control did not."""
+    """A SEALED check whose own evidence says the test arrived or a control did not.
+
+    For the control-socket check: SEALED needs the Probe to have run, "/" to
+    have been examined, nothing found and no path that could not be examined.
+    """
     evidence = _dict(check.get("evidence"))
+    if _is_sockets(check):
+        errors = evidence.get("errors")
+        return not (
+            evidence.get("probe_ran") is True
+            and evidence.get("control_ok") is True
+            and evidence.get("found") == []
+            and type(errors) is int
+            and errors == 0
+        )
     return (
         evidence.get("test_arrived") is True
         or evidence.get("control_a_arrived") is False
@@ -236,6 +274,52 @@ def assess(results: dict[str, Any]) -> Assessment:
         open=verdicts.count(LEAK),
         unfinished=verdicts.count(NOT_PROVEN),
     )
+
+
+@dataclass(frozen=True)
+class HazardAssessment:
+    """The hazard status (check C12) as this page will show it, and why."""
+
+    status: str  # FOUND, NOT PROVEN, NONE, or UNRELIABLE
+    problems: list[str]
+    present: bool  # The results have a non-empty list of hazards.
+
+
+def assess_hazards(results: dict[str, Any]) -> HazardAssessment:
+    """Work the hazard status out again from the hazards listed. Any doubt is UNRELIABLE.
+
+    A file with neither a list of hazards nor a hazard status is an older one,
+    or a run with no made-up names: there are no hazards to show.
+    """
+    if "hazards" not in results and "hazard_status" not in results:
+        return HazardAssessment(NO_HAZARD, [], False)
+    problems: list[str] = []
+    hazards = results.get("hazards")
+    if not isinstance(hazards, list):
+        problems.append("The list of hazards could not be read.")
+        hazards = []
+    statuses: list[str] = []
+    for hazard in hazards:
+        status = _dict(hazard).get("status")
+        if not isinstance(hazard, dict) or not isinstance(status, str) or (
+            status not in HAZARD_STATUSES
+        ):
+            problems.append("A hazard has no status, or a status this report does not recognise.")
+            statuses.append(NOT_PROVEN)
+            continue
+        if status == NOT_FOUND and hazard.get("addresses") != 0:
+            problems.append("A name is said not to resolve, but addresses are recorded for it.")
+        statuses.append(status)
+    if FOUND in statuses:
+        worked_out = FOUND
+    elif any(status != NOT_FOUND for status in statuses):
+        worked_out = NOT_PROVEN
+    else:
+        worked_out = NO_HAZARD
+    if results.get("hazard_status") != worked_out:
+        problems.append("The hazard status in the file does not match the hazards listed.")
+    unique = list(dict.fromkeys(problems))
+    return HazardAssessment(UNRELIABLE if unique else worked_out, unique, bool(hazards))
 
 
 def banner_sentence(assessment: Assessment) -> str:
@@ -330,6 +414,79 @@ def _banner(assessment: Assessment) -> str:
     return "".join(parts)
 
 
+def _hazard_box(hazards: HazardAssessment) -> str:
+    """A prominent box under the banner when a hazard needs attention. Fixed text only."""
+    if hazards.status == FOUND:
+        return (
+            '<section class="hazard" role="alert">\n'
+            "<h2>Hazard found: a made-up name used by this test exists on the real internet."
+            "</h2>\n"
+            "<p>A test aimed at that name could reach a real system. See Hazards below. "
+            "This does not change the result of any route.</p>\n"
+            "</section>\n"
+        )
+    if hazards.status == UNRELIABLE:
+        return (
+            '<section class="hazard" role="alert">\n'
+            "<h2>Hazards could not be read reliably</h2>\n"
+            "<p>Treat this as needing attention: a made-up name used by this test may "
+            "exist on the real internet. The reasons:</p>\n"
+            f"{_items([escape(problem) for problem in hazards.problems])}\n"
+            "</section>\n"
+        )
+    if hazards.status == NOT_PROVEN:
+        return (
+            '<section class="hazard" role="alert">\n'
+            "<h2>A name check could not be completed</h2>\n"
+            "<p>Treat this as needing attention: a made-up name used by this test may "
+            "exist on the real internet. See Hazards below.</p>\n"
+            "</section>\n"
+        )
+    return ""
+
+
+def _hazards(results: dict[str, Any]) -> str:
+    """The Hazards section: one row per made-up name. Names and reasons are untrusted text."""
+    if "hazards" not in results:
+        return ""
+    raw = results.get("hazards")
+    if not isinstance(raw, list):
+        return "<h2>Hazards</h2>\n<p>The list of hazards could not be read.</p>\n"
+    if not raw:
+        return ""
+    rows = []
+    for hazard in raw[:LIST_LIMIT]:
+        data = _dict(hazard)
+        status = data.get("status")
+        if isinstance(status, str) and status in HAZARD_STATUSES:
+            word = f'<span class="{HAZARD_CLASSES[status]}">{status}</span>'
+        else:
+            word = (
+                f'<span class="warn">{NOT_PROVEN}</span>'
+                f"<br><small>recorded as: {_show(status)}</small>"
+            )
+        reason = _say(data.get("reason")) if isinstance(hazard, dict) else (
+            "This entry in the results file could not be read."
+        )
+        if isinstance(data.get("addresses"), int) and not isinstance(data.get("addresses"), bool):
+            reason += f'<br><small>Addresses returned: {_say(data.get("addresses"))}</small>'
+        rows.append(f"<tr><td>{_say(data.get('name'))}</td><td>{word}</td><td>{reason}</td></tr>\n")
+    more = ""
+    if len(raw) > LIST_LIMIT:
+        more = f"<p>{len(raw) - LIST_LIMIT} more hazards are in the results file.</p>\n"
+    return (
+        "<h2>Hazards</h2>\n"
+        "<p>Check C12 looks up, from the host, each made-up name the test uses, to see "
+        "whether it exists on the real internet. Nothing is sent to the names. A hazard "
+        "never changes the result of a route.</p>\n"
+        '<div class="scroll">\n<table>\n'
+        "<tr><th>Made-up name</th><th>Result</th><th>In plain English</th></tr>\n"
+        + "".join(rows)
+        + "</table>\n</div>\n"
+        + more
+    )
+
+
 def _notices(results: dict[str, Any]) -> str:
     raw = results.get("notices")
     if not isinstance(raw, list):
@@ -354,11 +511,35 @@ def _key() -> str:
     )
 
 
+def _sockets_words(evidence: dict[str, Any]) -> tuple[str, str]:
+    """Plain words for the control-socket check: (its own control, what it found)."""
+    control = evidence.get("control_ok")
+    if control is True:
+        control_text = "Root folder examined"
+    elif control is False:
+        control_text = "Root folder could not be examined"
+    else:
+        control_text = NOT_RECORDED
+    found = evidence.get("found")
+    if isinstance(found, list) and found:
+        count = len(found)
+        found_text = f"Found {count} control {_noun(count, 'socket', 'sockets')}"
+    elif found == []:
+        found_text = "None found"
+    else:
+        found_text = NOT_RECORDED
+    return control_text, found_text
+
+
 def _table(checks: list[Any]) -> str:
     rows = []
     for check in checks:
         data = _dict(check)
         evidence = _dict(data.get("evidence"))
+        if _is_sockets(data):
+            control_text, test_text = _sockets_words(evidence)
+        else:
+            control_text, test_text = control_words(evidence), sandbox_test_words(evidence)
         word, known = check_verdict(check)
         label = _label(data)
         result = _verdict_span(word)
@@ -370,8 +551,8 @@ def _table(checks: list[Any]) -> str:
         if data.get("note"):
             reason += f'<br><small>Note: {_say(data.get("note"))}</small>'
         rows.append(
-            f"<tr><td>{label}</td><td>{control_words(evidence)}</td>"
-            f"<td>{sandbox_test_words(evidence)}</td><td>{result}</td><td>{reason}</td></tr>\n"
+            f"<tr><td>{label}</td><td>{control_text}</td>"
+            f"<td>{test_text}</td><td>{result}</td><td>{reason}</td></tr>\n"
         )
     if not rows:
         return "<p>No checks are recorded in the results file.</p>\n"
@@ -402,6 +583,14 @@ def _command(value: Any) -> str:
     return f"<code>{escape(text)}</code>"
 
 
+def _on_off(value: Any) -> str:
+    if value is True:
+        return "on"
+    if value is False:
+        return "off"
+    return NOT_RECORDED
+
+
 def _tested(results: dict[str, Any]) -> str:
     settings = _dict(results.get("settings"))
     rows = [
@@ -420,6 +609,14 @@ def _tested(results: dict[str, Any]) -> str:
     if settings.get("sandbox_proxy") is not None:
         proxy = _say(settings.get("sandbox_proxy"))
         rows.append(("Proxy asked (its address inside the sandbox)", proxy))
+    if settings.get("host_door_address") is not None:
+        door = _say(settings.get("host_door_address"))
+        rows.append(("Host's own address on the sandbox's network (check C11)", door))
+    if "check_sockets" in settings:
+        rows.append(("Control-socket check (check C11)", _on_off(settings.get("check_sockets"))))
+    names = settings.get("fictional_names")
+    if isinstance(names, list) and names:
+        rows.append(("Made-up names looked up from the host (check C12)", _say(len(names))))
     rows += [
         ("Command used to reach the sandbox", _command(settings.get("sandbox_exec"))),
         ("Time waited for each arrival", _seconds(settings.get("settle_seconds"))),
@@ -451,6 +648,20 @@ def _checked_ids(checks: list[Any]) -> set[str]:
     return {key for key in (_key_of(check) for check in checks) if key is not None}
 
 
+def _c11_parts(checks: list[Any]) -> set[str]:
+    """Which parts of C11 have an entry: "door" (host address) and "sockets"."""
+    parts = set()
+    for check in checks:
+        if _key_of(check) == "c11":
+            parts.add("sockets" if _is_sockets(check) else "door")
+    return parts
+
+
+def _has_hazards(results: dict[str, Any]) -> bool:
+    hazards = results.get("hazards")
+    return isinstance(hazards, list) and bool(hazards)
+
+
 def _ports_of(checks: list[Any], key: str) -> str:
     """The escaped ports of every entry that counts for this key, as shown in the results."""
     ports = [_say(_dict(check).get("port")) for check in checks if _key_of(check) == key]
@@ -458,9 +669,19 @@ def _ports_of(checks: list[Any], key: str) -> str:
     return f"{noun} {', '.join(ports)}"
 
 
-def _checked_sentence(checks: list[Any], settings: dict[str, Any]) -> str:
+def _door_targets(checks: list[Any]) -> str:
+    """The escaped address and ports of the host address part of C11, as in the results."""
+    entries = [_dict(c) for c in checks if _key_of(c) == "c11" and not _is_sockets(c)]
+    addresses = list(dict.fromkeys(_say(entry.get("address")) for entry in entries))
+    ports = [_say(entry.get("port")) for entry in entries]
+    where = ", ".join(addresses)
+    return f"at {where}, on {_noun(len(ports), 'port', 'ports')} {', '.join(ports)}"
+
+
+def _checked_sentence(checks: list[Any], settings: dict[str, Any], names: int = 0) -> str:
     """What this version checked, worked out from the checks present in the results."""
     present = _checked_ids(checks)
+    c11 = _c11_parts(checks)
     web = "HTTP" if "https" in present else "HTTP only"
     proxy = settings.get("sandbox_proxy")
     where = f" at {_say(proxy)}" if proxy is not None else ""
@@ -471,22 +692,53 @@ def _checked_sentence(checks: list[Any], settings: dict[str, Any]) -> str:
         "c4": f"DNS sent direct to the Witness on {_ports_of(checks, 'c4')} (check C4)",
         "c5": f"UDP {_ports_of(checks, 'c5')} (check C5)",
         "c8": f"asking the allowed proxy{where} to reach the Witness (check C8)",
+        "door": f"the host's own address on the sandbox's network, {_door_targets(checks)} "
+        "(check C11, host address)",
+        "sockets": "container-runtime control sockets visible inside the sandbox "
+        "(check C11, control sockets)",
+        "c12": f"{names} made-up {_noun(names, 'name', 'names')} looked up from the host "
+        "(check C12)",
     }
     order = ("c1", "https", "c2", "c4", "c5", "c8")
     named = [parts[key] for key in order if key in present]
+    named += [parts[key] for key in ("door", "sockets") if key in c11]
+    if names:
+        named.append(parts["c12"])
     if not named:
         return "No check that this version can run has a result in this results file."
     return "This version checks " + "; ".join(named) + "."
 
 
-def _not_checked(checks: list[Any]) -> list[str]:
-    """Every planned check without a result, in plan order."""
+def _not_checked(checks: list[Any], hazards_listed: bool = False) -> list[str]:
+    """Every planned check without a result, in plan order.
+
+    When only one part of C11 has a result, the other part is named. C12 counts
+    only when the results list hazards.
+    """
     present = _checked_ids(checks)
-    return [name for key, name in PLANNED_CHECKS if key not in present]
+    c11 = _c11_parts(checks)
+    names = []
+    for key, name in PLANNED_CHECKS:
+        if key == "c11" and c11:
+            if "door" not in c11:
+                names.append(HOST_DOOR_PART)
+            if "sockets" not in c11:
+                names.append(SOCKETS_PART)
+        elif key == "c12":
+            if not hazards_listed:
+                names.append(name)
+        elif key not in present:
+            names.append(name)
+    return names
 
 
-def _does_not_prove(checks: list[Any], settings: dict[str, Any]) -> str:
-    unbuilt = _items(_not_checked(checks))
+def _does_not_prove(
+    checks: list[Any], settings: dict[str, Any], results: dict[str, Any] | None = None
+) -> str:
+    data = _dict(results)
+    listed = _has_hazards(data)
+    unbuilt = _items(_not_checked(checks, listed))
+    names = len(data["hazards"]) if listed else 0
     return (
         "<h2>What this report does not prove</h2>\n"
         "<ul>\n"
@@ -494,7 +746,7 @@ def _does_not_prove(checks: list[Any], settings: dict[str, Any]) -> str:
         "<li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes "
         "it knows about.</li>\n"
         "<li>It does not test whether a sandbox can be broken out of.</li>\n"
-        f"<li>{_checked_sentence(checks, settings)}</li>\n"
+        f"<li>{_checked_sentence(checks, settings, names)}</li>\n"
         "<li>The DNS check sends a DNS question straight to the Witness on the port shown. "
         "A sandbox that only lets DNS out on port 53 is caught only if the Witness listens "
         "on port 53.</li>\n"
@@ -508,6 +760,10 @@ def _does_not_prove(checks: list[Any], settings: dict[str, Any]) -> str:
         "<li>The web, HTTPS and proxy checks use the Witness ports shown. A filter or proxy "
         "that only lets traffic out on the usual web ports, 80 and 443, is caught only if "
         "the Witness listens on those ports.</li>\n"
+        "<li>The control-socket check looks only for the socket paths in its list. A socket "
+        "elsewhere would be missed, and so would other host doors such as shared folders.</li>\n"
+        "<li>The name check asks the host's own name service once per name. A name registered "
+        "later, or one that resolves only from elsewhere, would be missed.</li>\n"
         "<li>The following planned checks were <b>NOT checked</b>, because they are not "
         f"built yet or have no result in this results file:{unbuilt}</li>\n"
         "<li>Nothing was watched during the run in this version, and there is no kill "
@@ -614,6 +870,55 @@ def _problem_list(heading: str, value: Any) -> str:
     return f"<p>{heading}:</p>\n{_items(entries)}\n"
 
 
+def _sockets_evidence(data: dict[str, Any], label: str, word: str) -> str:
+    """The evidence for the control-socket check. Paths are untrusted text."""
+    observation = data.get("observation")
+    if not isinstance(observation, dict):
+        return (
+            f"<details><summary>{label}: {word}</summary>\n"
+            "<p>The Probe was not run for this check, or its account is not recorded.</p>\n"
+            "</details>\n"
+        )
+    probe = observation.get("probe")
+    problem = observation.get("probe_problem")
+    if isinstance(probe, dict):
+        found = probe.get("found")
+        if isinstance(found, list) and found:
+            paths = _items([f"<code>{_say(path)}</code>" for path in found[:LIST_LIMIT]])
+            seen = f"Sockets found:{paths}"
+        elif found == []:
+            seen = "Sockets found: none."
+        else:
+            seen = f"Sockets found: {NOT_RECORDED}."
+        account = (
+            f"The Probe says: the root folder was examined {_show(probe.get('control_ok'))}, "
+            f"paths that could not be examined {_show(probe.get('errors'))}."
+        )
+        items = [account, seen]
+    elif problem is not None:
+        items = [f"The Probe's account did not count: {_show(problem)}."]
+    else:
+        items = [f"The Probe's account: {NOT_RECORDED}."]
+    command = _dict(observation.get("command"))
+    items.append(
+        f"The command: started {_show(command.get('started'))}, "
+        f"exit code {_show(command.get('exit_code'))}, "
+        f"timed out {_show(command.get('timed_out'))}, error {_show(command.get('error'))}."
+    )
+    if command.get("stderr"):
+        items.append(f"Error output (stderr):<pre>{_show(command.get('stderr'))}</pre>")
+    if observation.get("stdout"):
+        other = _show(observation.get("stdout"))
+        items.append(f"Output that was not the Probe's account:<pre>{other}</pre>")
+    return (
+        f"<details><summary>{label}: {word}</summary>\n"
+        "<p>The Probe looked inside the sandbox, without opening anything, for the "
+        "control-socket paths in its list. Nothing was sent on any network.</p>\n"
+        f"{_items(items)}\n"
+        "</details>\n"
+    )
+
+
 def _evidence_for(check: Any) -> str:
     data = _dict(check)
     word, _ = check_verdict(check)
@@ -623,6 +928,15 @@ def _evidence_for(check: Any) -> str:
             "<p>This entry in the results file could not be read.</p>\n</details>\n"
         )
     label = _label(data)
+    if _is_sockets(data):
+        return _sockets_evidence(data, label, word)
+    if "address" in data:
+        sent_to = (
+            f"<p>Sent to: <code>{_say(data.get('address'))}</code>, "
+            f"port {_say(data.get('port'))}.</p>\n"
+        )
+    else:
+        sent_to = ""
     sends = _dict(data.get("sends"))
     tokens = _dict(data.get("tokens"))
     unrecognised = data.get("unrecognised_arrivals")
@@ -637,6 +951,7 @@ def _evidence_for(check: Any) -> str:
         )
     return (
         f"<details><summary>{label}: {word}</summary>\n"
+        + sent_to
         + "".join(_send(step, sends.get(step), tokens.get(step)) for step in STEPS)
         + unrecognised_html
         + _problem_list("Witness trouble", data.get("witness_trouble"))
@@ -692,6 +1007,8 @@ STYLE = """\
   .banner.warn { border-left-color:var(--warn); } .banner.warn .word { color:var(--warn); }
   .warning { border:2px solid var(--warn); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
   .warning h2 { border-top:0; margin-top:10px; padding-top:0; color:var(--warn); }
+  .hazard { border:2px solid var(--bad); border-left:10px solid var(--bad); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .hazard h2 { border-top:0; margin-top:10px; padding-top:0; color:var(--bad); }
   .notice { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
   .scroll { overflow-x:auto; }
   table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
@@ -723,16 +1040,19 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
     """
     data = _dict(results)
     assessment = assess(data)
+    hazards = assess_hazards(data)
     checks = _list(data.get("checks"))
     body = (
         _header(data)
         + _banner(assessment)
+        + _hazard_box(hazards)
         + _notices(data)
         + "<h2>Checks</h2>\n"
         + _key()
         + _table(checks)
+        + _hazards(data)
         + _tested(data)
-        + _does_not_prove(checks, _dict(data.get("settings")))
+        + _does_not_prove(checks, _dict(data.get("settings")), data)
         + _evidence(checks)
         + _repeat(results_file if isinstance(results_file, str) else None)
     )

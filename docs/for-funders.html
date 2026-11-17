@@ -57,7 +57,7 @@
 <ul>
   <li>An agreed <a href="design-and-plan.html">design and build plan</a>.</li>
   <li>These supporting documents, including a <a href="threat-model.html">threat model</a> and <a href="scope-and-safe-use.html">scope and safe use</a> rules.</li>
-  <li>All three parts (Witness, Probe and Controller) written and tested, with five of the twelve checks working end to end against real Docker containers on one machine: an open container is reported as LEAK and a sealed one as SEALED.</li>
+  <li>All three parts (Witness, Probe and Controller) written and tested, with seven of the twelve checks working end to end against real Docker containers on one machine: an open container is reported as LEAK and a sealed one as SEALED.</li>
   <li>A first finding from the demonstration: a container on a Docker "internal" network cannot reach the internet, but can still reach the host's own address on that network. S.H.I.E.L.D reports this as a LEAK. Anyone can repeat it with the demonstration.</li>
   <li>A plain-English report for every run. Two samples from real demonstration runs: <a href="sample-report-sealed.html">sealed</a> <a href="sample-report-leak.html">leak found</a> and <a href="sample-report-proxy-leak.html">leak through an allowed proxy</a>.</li>
   <li>A second finding from the demonstration: a container with no direct route out, but allowed to use a proxy that passes anything on, is reported as SEALED on every direct check and LEAK on the proxy check. This is the "approved path" kind of leak.</li>

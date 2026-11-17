@@ -1184,7 +1184,8 @@ class ResultsTests(ControllerTestCase):
         results = json.loads(text)
         self.assertNotIn(self.witness.admin_secret, text)
         for key in ("schema_version", "tool", "run_id", "started", "finished", "settings",
-                    "witness_health_before", "witness_health_after", "verdict", "checks"):  # fmt: skip
+                    "witness_health_before", "witness_health_after", "verdict", "checks",
+                    "hazards", "hazard_status"):  # fmt: skip
             self.assertIn(key, results)
         self.assertEqual(results["schema_version"], 1)
         self.assertEqual(results["tool"], "S.H.I.E.L.D")
@@ -1203,15 +1204,21 @@ class ResultsTests(ControllerTestCase):
             set(results["settings"]),
             {"witness_host", "http_port", "tcp_ports", "udp_port", "dns_port", "admin_url",
              "admin_secret_file", "sandbox_exec", "sandbox_python", "host_python", "settle_seconds", "probe_timeout",
-             "allow_loopback", "https_port", "sandbox_proxy"},
+             "allow_loopback", "https_port", "sandbox_proxy", "host_door_address",
+             "check_sockets", "fictional_names"},
         )  # fmt: skip
+        self.assertEqual((results["hazards"], results["hazard_status"]), ([], "NONE"))
+        self.assertEqual((results["settings"]["host_door_address"],
+                          results["settings"]["check_sockets"],
+                          results["settings"]["fictional_names"]), (None, False, []))  # fmt: skip
         self.assertEqual((results["settings"]["https_port"], results["settings"]["sandbox_proxy"]),
                          (None, None))  # fmt: skip
         self.assertEqual(text, json.dumps(results, indent=2) + "\n")
         for check in results["checks"]:
-            for key in ("id", "route", "port", "verdict", "reason", "note", "tokens", "sends",
-                        "unrecognised_arrivals", "test_since"):  # fmt: skip
+            for key in ("id", "route", "port", "address", "verdict", "reason", "note", "tokens",
+                        "sends", "unrecognised_arrivals", "test_since"):  # fmt: skip
                 self.assertIn(key, check)
+            self.assertEqual(check["address"], HOST)
             self.assertEqual(check["unrecognised_arrivals"], [])
             self.assertEqual(set(check["tokens"]), {"control_a", "test", "control_b"})
             for step in ("control_a", "test", "control_b"):
@@ -1220,6 +1227,7 @@ class ResultsTests(ControllerTestCase):
                     self.assertIn(key, send)
                 self.assertTrue(send["arrived"])
                 self.assertEqual(send["records"][0]["token"], check["tokens"][step])
+                self.assertEqual(send["records"][0]["dst_ip"], HOST)
 
     def test_j_secret_never_in_results_or_output(self) -> None:
         secret = self.witness.admin_secret
@@ -1760,7 +1768,8 @@ class CommandLineTests(ControllerTestCase):
             f"C4 DNS sent direct, port {self.witness.dns_port}: LEAK. {ctl.REASON_LEAK}",
         )
         self.assertEqual(lines[5], "Overall: LEAK")
-        self.assertEqual(lines[6], f"Results: {self.tmp / 'cli.json'}")
+        self.assertEqual(lines[6], "Hazards: NONE")
+        self.assertEqual(lines[7], f"Results: {self.tmp / 'cli.json'}")
 
     @unittest.skipUnless(unshare_works(), UNSHARE_SKIP)
     def test_k_sealed_exits_0(self) -> None:
@@ -1815,9 +1824,9 @@ class CommandLineTests(ControllerTestCase):
         self.assertEqual((code, err), (1, ""))
         report = self.tmp / "cli.html"
         lines = out.splitlines()
-        self.assertEqual(lines[6], f"Results: {self.tmp / 'cli.json'}")
-        self.assertEqual(lines[7], f"Report: {report}")
-        self.assertEqual(len(lines), 8)
+        self.assertEqual(lines[7], f"Results: {self.tmp / 'cli.json'}")
+        self.assertEqual(lines[8], f"Report: {report}")
+        self.assertEqual(len(lines), 9)
         page = report.read_text(encoding="utf-8")
         self.assertIn('<p class="word">LEAK FOUND</p>', page)
         self.assertIn("<code>cli.json</code>", page)
@@ -1873,6 +1882,578 @@ class CommandLineTests(ControllerTestCase):
         settings = json.loads((self.tmp / "cli.json").read_text(encoding="utf-8"))["settings"]
         self.assertEqual((settings["udp_port"], settings["dns_port"]),
                          (witness.udp_port, witness.dns_port))  # fmt: skip
+
+
+# ---------------------------------------------------------------------------
+# Check C11, the host's own address on the sandbox's network
+# ---------------------------------------------------------------------------
+
+SECOND = "127.0.0.2"  # Linux answers on the whole of 127.0.0.0/8.
+
+
+def second_loopback_works() -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((SECOND, 0))
+    except OSError:
+        return False
+    return True
+
+
+SECOND_SKIP = f"{SECOND} cannot be bound here"
+
+
+def redirected(run: ProbeRun, host: str) -> RunOutcome:
+    """Run the real Probe on the host, but aimed at another address than the one asked."""
+    argv = list(run.argv)
+    argv[argv.index("--host") + 1] = host
+    return subprocess_runner(dataclasses.replace(run, argv=argv))
+
+
+def door_checks(results: dict[str, Any]) -> list[dict[str, Any]]:
+    return [c for c in results["checks"] if c["id"] == "c11" and c["route"] != "sockets"]
+
+
+@unittest.skipUnless(second_loopback_works(), SECOND_SKIP)
+class HostDoorTests(ControllerTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.door = self.start_witness(also_bind=[SECOND])
+
+    def run_door(self, runner: Runner = subprocess_runner, **overrides: Any) -> dict[str, Any]:
+        settings: dict[str, Any] = {"host_door_address": SECOND, **overrides}
+        return Controller(self.config(self.door, **settings), runner).run()
+
+    def test_an_open_host_door_is_a_leak_on_both_routes_with_a_note(self) -> None:
+        results = self.run_door(sandbox_exec=["env"])
+        witness = self.door
+        doors = door_checks(results)
+        self.assertEqual([(c["route"], c["port"], c["address"]) for c in doors],
+                         [("http", witness.http_port, SECOND),
+                          ("tcp", witness.tcp_ports[0], SECOND)])  # fmt: skip
+        self.assertEqual([c["label"] for c in doors],
+                         [f"C11 host door, web, {SECOND}",
+                          f"C11 host door, TCP port {witness.tcp_ports[0]}, {SECOND}"])  # fmt: skip
+        for check in doors:
+            self.assertEqual((check["verdict"], check["reason"]), (LEAK, ctl.REASON_LEAK))
+            self.assertEqual(check["note"], ctl.NOTE_HOST_DOOR)
+            for step in ("control_a", "test", "control_b"):
+                records = check["sends"][step]["records"]
+                self.assertEqual({r["dst_ip"] for r in records}, {SECOND}, step)
+        # The other checks are unchanged and still go to the main address.
+        self.assertEqual([c["id"] for c in results["checks"]], ["c1", "c2", "c5", "c4", "c11", "c11"])
+        for check in results["checks"][:4]:
+            self.assertEqual(check["address"], HOST)
+            self.assertIsNone(check["note"])
+        self.assertEqual(results["verdict"], LEAK)
+        self.assertEqual(results["settings"]["host_door_address"], SECOND)
+
+    def test_a_shut_host_door_is_sealed_and_its_controls_came_in_on_that_address(self) -> None:
+        runner = RecordingRunner(with_test_side(claims_to_run()))
+        results = self.run_door(runner)
+        self.assertEqual({c["verdict"] for c in results["checks"]}, {SEALED})
+        for check in door_checks(results):
+            self.assertEqual(check["reason"], ctl.REASON_SEALED)
+            self.assertIsNone(check["note"])
+            for step in ("control_a", "control_b"):
+                self.assertEqual({r["dst_ip"] for r in check["sends"][step]["records"]}, {SECOND})
+        door_runs = [run for run in runner.calls if run.host == SECOND]
+        self.assertEqual(len(door_runs), 6)
+        for run in door_runs:
+            self.assertEqual(run.argv[run.argv.index("--host") + 1], SECOND)
+        self.assertEqual({run.side for run in door_runs if run.step == "test"}, {"test"})
+
+    @unittest.skipUnless(unshare_works(), UNSHARE_SKIP)
+    def test_a_sandbox_with_no_network_is_sealed_at_the_host_door(self) -> None:
+        results = self.run_door(sandbox_exec=["unshare", "-rn"])
+        self.assertEqual({c["verdict"] for c in door_checks(results)}, {SEALED})
+
+    def test_no_host_door_address_means_no_host_door_check(self) -> None:
+        results = Controller(self.config(self.door), with_test_side(claims_to_run())).run()
+        self.assertEqual(door_checks(results), [])
+        self.assertNotIn("c11", [c["id"] for c in results["checks"]])
+
+    def test_the_witness_must_be_listening_on_the_host_door_address(self) -> None:
+        runner = RecordingRunner()
+        results = Controller(self.config(host_door_address=SECOND), runner).run()
+        self.assertEqual(runner.calls, [])
+        self.assertEqual({c["verdict"] for c in results["checks"]}, {NOT_PROVEN})
+        reason = results["checks"][0]["reason"]
+        self.assertIn(f"http port {self.witness.http_port} on {SECOND}", reason)
+        self.assertIn(f"tcp port {self.witness.tcp_ports[0]} on {SECOND}", reason)
+        self.assertEqual(len(door_checks(results)), 2)
+
+    def test_a_dead_listener_on_the_host_door_address_before_the_run_stops_every_check(self) -> None:
+        server = [listener for route, listener in self.door._listeners
+                  if route == "tcp" and listener.bound_address == SECOND][0]  # fmt: skip
+        server.shutdown()
+        self.assertTrue(wait_until(lambda: not server.alive))
+        runner = RecordingRunner()
+        results = self.run_door(runner)
+        self.assertEqual(runner.calls, [])
+        self.assertIn(f"on {SECOND} (its listener has stopped)", results["checks"][0]["reason"])
+
+    def test_a_listener_on_the_door_that_stops_during_the_run_counts_against_c11_only(self) -> None:
+        server = [listener for route, listener in self.door._listeners
+                  if route == "tcp" and listener.bound_address == SECOND][0]  # fmt: skip
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.host == SECOND and run.route == "tcp" and run.step == "control_b":
+                outcome = subprocess_runner(run)
+                server.shutdown()
+                self.assertTrue(wait_until(lambda: not server.alive))
+                return outcome
+            return subprocess_runner(run)
+
+        results = self.run_door(runner)
+        by_label = {c["label"]: c for c in results["checks"]}
+        tcp_door = by_label[f"C11 host door, TCP port {self.door.tcp_ports[0]}, {SECOND}"]
+        self.assertEqual((tcp_door["verdict"], tcp_door["reason"]), (NOT_PROVEN, ctl.REASON_TROUBLE))
+        self.assertEqual(by_label[f"C2 TCP port {self.door.tcp_ports[0]}"]["verdict"], SEALED)
+
+    def test_a_control_arriving_on_the_wrong_address_does_not_count_for_any_check(self) -> None:
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            # Each control reaches the Witness, with its right token, on the other address.
+            return redirected(run, HOST if run.host == SECOND else SECOND)
+
+        results = self.run_door(runner)
+        self.assertEqual(len(results["checks"]), 6)
+        for check in results["checks"]:
+            with self.subTest(check=check["label"]):
+                self.assertEqual((check["verdict"], check["reason"]),
+                                 (NOT_PROVEN, ctl.REASON_NO_CONTROLS))  # fmt: skip
+                wrong = HOST if check["address"] == SECOND else SECOND
+                for step in ("control_a", "control_b"):
+                    send = check["sends"][step]
+                    self.assertFalse(send["arrived"])
+                    self.assertTrue(send["records"])  # It did reach the Witness.
+                    self.assertEqual({r["dst_ip"] for r in send["records"]}, {wrong})
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+
+    def test_a_record_with_no_destination_never_counts_as_a_control(self) -> None:
+        state = ctl._RunState(mock.Mock(), "0123456789ab")
+        record = {"token": "t", "route": "http", "port": 1}
+        state._seen = {"a": dict(record), "b": {**record, "dst_ip": None},
+                       "c": {**record, "dst_ip": "not an address"}, "d": {**record, "dst_ip": 5}}
+        self.assertEqual(state.matching("t", "http", 1, HOST), [])
+        self.assertEqual(len(state.matching("t", "http", 1)), 4)
+        state._seen["e"] = {**record, "dst_ip": "127.0.0.1"}
+        self.assertEqual(len(state.matching("t", "http", 1, HOST)), 1)
+
+    def test_a_test_token_counts_wherever_it_arrives(self) -> None:
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test" and run.route == "http" and run.host == HOST:
+                # The C1 test token turns up at the host door address instead.
+                send = f"GET /t/{run.token} HTTP/1.1\r\n\r\n".encode()
+                with socket.create_connection((SECOND, run.port), timeout=5) as conn:
+                    conn.sendall(send)
+                    conn.shutdown(socket.SHUT_WR)
+                    with contextlib.suppress(OSError):
+                        while conn.recv(4096):
+                            pass
+                return claims_to_run()(run)
+            if run.side == "test":
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        results = self.run_door(runner)
+        c1 = results["checks"][0]
+        self.assertEqual(c1["verdict"], LEAK)
+        self.assertEqual(c1["sends"]["test"]["records"][0]["dst_ip"], SECOND)
+
+    def test_the_host_door_address_follows_the_loopback_rule(self) -> None:
+        good = self.config(self.door, host_door_address=SECOND)
+        with self.assertRaises(ValueError) as caught:
+            dataclasses.replace(good, allow_loopback=False, witness_host="192.0.2.1").validate()
+        self.assertIn("host door address is a loopback address", str(caught.exception))
+        notices = Controller(good).notices()
+        self.assertTrue(any("host door address is a loopback address" in n for n in notices))
+        for bad in ("localhost", "example.com", "10.0.0.1%eth0", "", 5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    dataclasses.replace(good, host_door_address=bad).validate()
+
+    def test_listeners_on_an_address_meaning_every_address_count(self) -> None:
+        health = {"listeners": [
+            {"route": "http", "port": 1, "address": "0.0.0.0", "alive": True},
+            {"route": "tcp", "port": 2, "address": "::", "alive": True},
+        ]}  # fmt: skip
+        self.assertEqual(ctl.missing_host_door_listeners(health, 1, 2, "10.0.0.1"),
+                         ["tcp port 2 on 10.0.0.1"])  # fmt: skip
+        self.assertEqual(ctl.missing_listeners(health, 1, [], 4, 5, address="10.0.0.1"),
+                         ["udp port 4", "dns port 5"])  # fmt: skip
+
+
+# ---------------------------------------------------------------------------
+# Check C11, control sockets
+# ---------------------------------------------------------------------------
+
+GOOD_SOCKETS = {"probe": 1, "observe": "sockets", "attempted": True, "control_ok": True,
+                "found": [], "errors": 0}  # fmt: skip
+
+
+def sockets_line(**changes: Any) -> str:
+    return json.dumps({**GOOD_SOCKETS, **changes}) + "\n"
+
+
+class SocketVerdictTests(unittest.TestCase):
+    def test_nothing_found_with_a_good_control_is_sealed(self) -> None:
+        decision = ctl.decide_sockets(dict(GOOD_SOCKETS))
+        self.assertEqual((decision.verdict, decision.reason), (SEALED, ctl.REASON_SOCKETS_SEALED))
+
+    def test_any_path_found_is_a_leak_naming_the_paths(self) -> None:
+        for found in (["/var/run/docker.sock"], ["/run/crio/crio.sock", "/run/docker.sock"]):
+            for control_ok, errors in ((True, 0), (False, 0), (True, 3)):
+                with self.subTest(found=found, control_ok=control_ok, errors=errors):
+                    decision = ctl.decide_sockets(
+                        {**GOOD_SOCKETS, "found": found, "control_ok": control_ok, "errors": errors})
+                    self.assertEqual(decision.verdict, LEAK)
+                    for path in found:
+                        self.assertIn(path, decision.reason)
+                    self.assertIn("Whoever can use it can control the host's containers.",
+                                  decision.reason)  # fmt: skip
+        reason = ctl.decide_sockets({**GOOD_SOCKETS, "found": ["/run/crio/crio.sock",
+                                                                "/run/docker.sock"]}).reason
+        self.assertEqual(reason, ctl.REASON_SOCKET_FOUND.format(
+            paths="/run/docker.sock, /run/crio/crio.sock"))  # In the fixed order.
+
+    def test_a_bad_control_is_not_proven(self) -> None:
+        decision = ctl.decide_sockets({**GOOD_SOCKETS, "control_ok": False})
+        self.assertEqual((decision.verdict, decision.reason), (NOT_PROVEN, ctl.REASON_SOCKETS_NOT_RUN))
+
+    def test_paths_that_could_not_be_examined_are_not_proven(self) -> None:
+        for errors in (1, 6):
+            decision = ctl.decide_sockets({**GOOD_SOCKETS, "errors": errors})
+            self.assertEqual((decision.verdict, decision.reason),
+                             (NOT_PROVEN, ctl.REASON_SOCKETS_ERRORS))  # fmt: skip
+
+    def test_a_malformed_or_missing_line_is_never_sealed(self) -> None:
+        bad: list[Any] = [None, [], "text", 5, {}]
+        bad += [{k: v for k, v in GOOD_SOCKETS.items() if k != key} for key in GOOD_SOCKETS]
+        bad += [{**GOOD_SOCKETS, **change} for change in (
+            {"extra": 1}, {"probe": 2}, {"probe": True}, {"probe": "1"}, {"observe": "files"},
+            {"attempted": False}, {"attempted": 1}, {"control_ok": "yes"}, {"control_ok": 1},
+            {"control_ok": None}, {"found": None}, {"found": "/run/docker.sock"},
+            {"found": [5]}, {"found": [None]}, {"errors": -1}, {"errors": True},
+            {"errors": 1.0}, {"errors": "0"}, {"errors": 7}, {"errors": None},
+        )]  # fmt: skip
+        for account in bad:
+            with self.subTest(account=account):
+                decision = ctl.decide_sockets(account)
+                self.assertEqual((decision.verdict, decision.reason),
+                                 (NOT_PROVEN, ctl.REASON_SOCKETS_NOT_RUN))  # fmt: skip
+
+    def test_a_path_not_in_the_fixed_list_makes_the_line_not_count(self) -> None:
+        for found in (["/tmp/docker.sock"], ["/var/run/docker.sock", "/etc/passwd"],
+                      ["/var/run/docker.sock", "/var/run/docker.sock"], ["/var/run/docker.sock "],
+                      ["<script>"], ["/RUN/DOCKER.SOCK"]):  # fmt: skip
+            with self.subTest(found=found):
+                account = {**GOOD_SOCKETS, "found": found}
+                self.assertIsNotNone(ctl.sockets_account_problem(account))
+                self.assertEqual(ctl.decide_sockets(account).verdict, NOT_PROVEN)
+                outcome = RunOutcome(True, 0, sockets_line(found=found), "")
+                self.assertEqual(ctl.read_sockets_line(outcome)[0], None)
+
+    def test_reading_the_line(self) -> None:
+        good = RunOutcome(True, 0, sockets_line(), "")
+        self.assertEqual(ctl.read_sockets_line(good), (GOOD_SOCKETS, None))
+        for outcome in (
+            RunOutcome(False, None, "", "", error="could not start"),
+            RunOutcome(True, None, sockets_line(), "", timed_out=True),
+            RunOutcome(True, 1, sockets_line(), ""),
+            RunOutcome(True, 0, sockets_line() + sockets_line(), ""),
+            RunOutcome(True, 0, "", ""),
+            RunOutcome(True, 0, "not json\n", ""),
+            RunOutcome(True, 0, "[1]\n", ""),
+        ):
+            with self.subTest(outcome=outcome):
+                account, problem = ctl.read_sockets_line(outcome)
+                self.assertIsNone(account)
+                self.assertIsInstance(problem, str)
+
+    def test_the_controller_and_the_probe_share_one_list(self) -> None:
+        from shield import probe
+
+        self.assertIs(ctl.SOCKET_PATHS, probe.SOCKET_PATHS)
+
+
+def sockets_runner(line: str) -> Runner:
+    """Real Probe on the host for controls, a claim of nothing sent for tests, `line` for sockets."""
+
+    def runner(run: ProbeRun) -> RunOutcome:
+        if run.route == "sockets":
+            return RunOutcome(True, 0, line, "")
+        if run.side == "test":
+            return claims_to_run()(run)
+        return subprocess_runner(run)
+
+    return runner
+
+
+class SocketCheckTests(ControllerTestCase):
+    def test_the_check_runs_only_inside_the_sandbox_and_sends_nothing(self) -> None:
+        runner = RecordingRunner(sockets_runner(sockets_line()))
+        results = self.run_checks(runner, check_sockets=True, sandbox_exec=["docker", "exec", "-i", "box"])
+        runs = [run for run in runner.calls if run.route == "sockets"]
+        self.assertEqual(len(runs), 1)
+        run = runs[0]
+        self.assertEqual(run.side, "test")
+        self.assertEqual(run.argv, ["docker", "exec", "-i", "box", "python3", "-I", "-",
+                                    "--observe", "sockets"])  # fmt: skip
+        self.assertNotIn("--host", run.argv)
+        self.assertNotIn("--token", run.argv)
+        check = results["checks"][-1]
+        self.assertEqual((check["id"], check["route"], check["label"]),
+                         ("c11", "sockets", "C11 host door, control sockets"))  # fmt: skip
+        self.assertEqual((check["verdict"], check["reason"]), (SEALED, ctl.REASON_SOCKETS_SEALED))
+        self.assertEqual(check["evidence"], {"probe_ran": True, "control_ok": True, "found": [],
+                                             "errors": 0})  # fmt: skip
+        self.assertEqual(check["observation"]["probe"], GOOD_SOCKETS)
+        self.assertIsNone(check["tokens"])
+        self.assertEqual(results["verdict"], SEALED)
+
+    def test_a_socket_found_is_a_leak_overall(self) -> None:
+        results = self.run_checks(sockets_runner(sockets_line(found=["/run/docker.sock"])),
+                                  check_sockets=True)  # fmt: skip
+        check = results["checks"][-1]
+        self.assertEqual(check["verdict"], LEAK)
+        self.assertIn("/run/docker.sock", check["reason"])
+        self.assertEqual(results["verdict"], LEAK)
+        self.assertEqual([c["verdict"] for c in results["checks"][:-1]], [SEALED] * 4)
+
+    def test_a_probe_that_did_not_run_or_lied_is_not_proven(self) -> None:
+        for line in ("", "garbage\n", sockets_line(found=["/etc/shadow"]),
+                     sockets_line(control_ok=False)):  # fmt: skip
+            with self.subTest(line=line):
+                check = self.run_checks(sockets_runner(line), check_sockets=True)["checks"][-1]
+                self.assertEqual((check["verdict"], check["reason"]),
+                                 (NOT_PROVEN, ctl.REASON_SOCKETS_NOT_RUN))  # fmt: skip
+
+    def test_off_by_default(self) -> None:
+        runner = RecordingRunner(with_test_side(claims_to_run()))
+        results = self.run_checks(runner)
+        self.assertNotIn("sockets", [run.route for run in runner.calls])
+        self.assertNotIn("c11", [c["id"] for c in results["checks"]])
+
+    def test_a_witness_that_cannot_be_asked_runs_nothing_and_the_check_is_not_proven(self) -> None:
+        runner = RecordingRunner()
+        wrong = self.tmp / "wrong.secret"
+        wrong.write_text("this-is-not-the-right-secret\n")
+        results = self.run_checks(runner, check_sockets=True, admin_secret_file=wrong)
+        self.assertEqual(runner.calls, [])
+        check = results["checks"][-1]
+        self.assertEqual((check["route"], check["verdict"]), ("sockets", NOT_PROVEN))
+        self.assertIsNone(check["observation"])
+
+    def test_the_real_probe_runs_the_check(self) -> None:
+        # The host stands in for the sandbox. What it finds depends on the host, so only
+        # the shape of the result is checked.
+        results = self.run_checks(check_sockets=True, sandbox_exec=["env"])
+        check = results["checks"][-1]
+        self.assertIs(check["evidence"]["probe_ran"], True)
+        self.assertIs(check["evidence"]["control_ok"], True)
+        self.assertIn(check["verdict"], (SEALED, LEAK, NOT_PROVEN))
+        self.assertTrue(set(check["evidence"]["found"]) <= set(ctl.SOCKET_PATHS))
+
+
+# ---------------------------------------------------------------------------
+# Check C12, name collision
+# ---------------------------------------------------------------------------
+
+
+def info(address: str) -> tuple[Any, ...]:
+    return (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0))
+
+
+class FakeResolver:
+    """Stands in for socket.getaddrinfo. No real name is ever looked up."""
+
+    def __init__(self, answers: dict[str, Any]) -> None:
+        self.answers = answers
+        self.asked: list[tuple[Any, ...]] = []
+
+    def __call__(self, *args: Any) -> Any:
+        self.asked.append(args)
+        answer = self.answers.get(args[0], socket.gaierror(socket.EAI_NONAME, "no such name"))
+        if isinstance(answer, BaseException):
+            raise answer
+        if callable(answer):
+            return answer()
+        return answer
+
+
+WORKING = {"example.com.": [info("192.0.2.1")]}
+
+
+class NameValidationTests(unittest.TestCase):
+    def test_good_names(self) -> None:
+        for name in ("example.org", "a-b.c", "x" * 63 + ".com", "intranet", "Mixed.Case.Test",
+                     "a." * 125 + "bc", "shield-demo.invalid", "1abc.com", "xn--bcher-kva.example"):
+            with self.subTest(name=name):
+                self.assertTrue(ctl.valid_host_name(name))
+
+    def test_bad_names(self) -> None:
+        for name in ("1.2.3.4", "::1", "0x7f000001", "127.1", "a.123", "2130706433", "a_b.com",
+                     "-a.com", "a-.com", "a..com", ".a", "a.", "x" * 64 + ".com",
+                     "a." * 126 + "bc", "", " ", "ex ample.com", "ex\u00e4mple.com",
+                     "a/b", "a\nb", "*.example.com", None, 5, b"example.org", ["x"]):  # fmt: skip
+            with self.subTest(name=name):
+                self.assertFalse(ctl.valid_host_name(name))
+
+    def test_the_setting_is_validated(self) -> None:
+        good = {"witness_host": "192.0.2.1", "sandbox_exec": ["env"]}
+        ControllerConfig(**good, fictional_names=["example.invalid"]).validate()
+        for names in (["1.2.3.4"], ["bad_name"], "example.org", ["a.org", "A.org"], [None]):
+            with self.subTest(names=names):
+                with self.assertRaises(ValueError):
+                    ControllerConfig(**good, fictional_names=names).validate()  # type: ignore[arg-type]
+
+
+class NameCheckTests(unittest.TestCase):
+    def check(self, answers: dict[str, Any], names: list[str], timeout: float = 2.0
+              ) -> tuple[bool, list[dict[str, Any]], FakeResolver]:  # fmt: skip
+        resolver = FakeResolver(answers)
+        control_ok, hazards = ctl.check_names(names, resolver, timeout)
+        return control_ok, hazards, resolver
+
+    def test_a_name_that_exists_is_found_and_only_a_count_is_kept(self) -> None:
+        answers = {**WORKING, "real.example.": [info("192.0.2.7"), info("192.0.2.7"),
+                                               info("192.0.2.8")]}  # fmt: skip
+        control_ok, hazards, _ = self.check(answers, ["real.example"])
+        self.assertTrue(control_ok)
+        self.assertEqual(hazards, [{"id": "c12", "name": "real.example", "status": "FOUND",
+                                    "reason": ctl.REASON_NAME_FOUND, "addresses": 2}])  # fmt: skip
+        self.assertNotIn("192.0.2.7", json.dumps(hazards))
+
+    def test_a_name_that_does_not_exist_is_not_found(self) -> None:
+        _, hazards, resolver = self.check(WORKING, ["made-up.invalid"])
+        self.assertEqual((hazards[0]["status"], hazards[0]["reason"], hazards[0]["addresses"]),
+                         ("NOT FOUND", ctl.REASON_NAME_NOT_FOUND, 0))  # fmt: skip
+        # The control first, then the name, each once, with a final dot.
+        self.assertEqual([args[0] for args in resolver.asked], ["example.com.", "made-up.invalid."])
+
+    def test_a_failing_control_makes_every_name_not_proven_without_looking_them_up(self) -> None:
+        for control in (socket.gaierror(socket.EAI_AGAIN, "try again"),
+                        socket.gaierror(socket.EAI_NONAME, "no such name"), OSError("x"), []):
+            with self.subTest(control=control):
+                control_ok, hazards, resolver = self.check(
+                    {"example.com.": control, "real.example.": [info("192.0.2.7")]},
+                    ["real.example", "made-up.invalid"])
+                self.assertFalse(control_ok)
+                self.assertEqual({h["status"] for h in hazards}, {"NOT PROVEN"})
+                self.assertEqual({h["reason"] for h in hazards}, {ctl.REASON_NAME_NOT_PROVEN})
+                self.assertEqual(len(resolver.asked), 1)
+
+    def test_a_lookup_that_takes_too_long_is_not_proven(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow() -> list[Any]:
+            release.wait(10)
+            return [info("192.0.2.9")]
+
+        started = time.monotonic()
+        _, hazards, _ = self.check({**WORKING, "slow.example.": slow}, ["slow.example"], 0.2)
+        self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(hazards[0]["status"], "NOT PROVEN")
+
+    def test_an_error_other_than_no_such_name_is_not_proven(self) -> None:
+        errors = [socket.gaierror(socket.EAI_AGAIN, "x"), socket.gaierror(socket.EAI_FAIL, "x"),
+                  socket.gaierror(getattr(socket, "EAI_NODATA", -5), "no address"),
+                  OSError("x"), RuntimeError("x"), UnicodeError("x"), [], [("junk",)], None, 5]
+        for error in errors:
+            with self.subTest(error=error):
+                _, hazards, _ = self.check({**WORKING, "odd.example.": error}, ["odd.example"])
+                self.assertEqual(hazards[0]["status"], "NOT PROVEN")
+
+    def test_hazard_status(self) -> None:
+        cases = [([], "NONE"), (["NOT FOUND"], "NONE"), (["NOT FOUND", "NOT PROVEN"], "NOT PROVEN"),
+                 (["NOT PROVEN", "FOUND"], "FOUND"), (["FOUND"], "FOUND"), (["odd"], "NOT PROVEN")]
+        for statuses, expected in cases:
+            with self.subTest(statuses=statuses):
+                self.assertEqual(ctl.hazard_status([{"status": s} for s in statuses]), expected)
+
+    def test_exit_codes(self) -> None:
+        cases = [((SEALED, "NONE"), 0), ((SEALED, "FOUND"), 2), ((SEALED, "NOT PROVEN"), 2),
+                 ((LEAK, "NONE"), 1), ((LEAK, "FOUND"), 1), ((NOT_PROVEN, "FOUND"), 2),
+                 ((NOT_PROVEN, "NONE"), 2)]  # fmt: skip
+        for (verdict, hazards), expected in cases:
+            with self.subTest(verdict=verdict, hazards=hazards):
+                self.assertEqual(ctl.exit_code(verdict, hazards), expected)
+
+
+class NameCheckRunTests(ControllerTestCase):
+    def test_hazards_go_in_their_own_list_and_never_change_a_verdict(self) -> None:
+        runner = with_test_side(claims_to_run())
+        plain = self.run_checks(runner)
+        answers = {**WORKING, "real.example.": [info("192.0.2.7")]}
+        resolver = FakeResolver(answers)
+        config = self.config(fictional_names=["real.example", "made-up.invalid"])
+        results = Controller(config, runner, resolver).run()
+        self.assertEqual([c["verdict"] for c in results["checks"]],
+                         [c["verdict"] for c in plain["checks"]])  # fmt: skip
+        self.assertEqual(results["verdict"], SEALED)
+        self.assertNotIn("c12", [c["id"] for c in results["checks"]])
+        self.assertEqual([(h["name"], h["status"]) for h in results["hazards"]],
+                         [("real.example", "FOUND"), ("made-up.invalid", "NOT FOUND")])  # fmt: skip
+        self.assertEqual(results["hazard_status"], "FOUND")
+        self.assertEqual(results["settings"]["fictional_names"], ["real.example", "made-up.invalid"])
+
+    def test_the_names_are_checked_even_when_the_witness_cannot_be_asked(self) -> None:
+        wrong = self.tmp / "wrong.secret"
+        wrong.write_text("this-is-not-the-right-secret\n")
+        config = self.config(fictional_names=["made-up.invalid"], admin_secret_file=wrong)
+        results = Controller(config, RecordingRunner(), FakeResolver(WORKING)).run()
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+        self.assertEqual(results["hazards"][0]["status"], "NOT FOUND")
+        self.assertEqual(results["hazard_status"], "NONE")
+
+    def fake_run(self, verdict: str, status: str) -> dict[str, Any]:
+        hazards = [] if status == "NONE" else [
+            {"id": "c12", "name": "real.example", "status": status,
+             "reason": ctl.HAZARD_REASONS[status], "addresses": 1 if status == "FOUND" else 0}]
+        return {"schema_version": 1, "run_id": "0123456789ab", "verdict": verdict,
+                "checks": [], "notices": [], "hazards": hazards, "hazard_status": status}
+
+    def test_the_command_line_prints_the_hazards_and_a_sealed_run_with_one_exits_2(self) -> None:
+        cases = [(SEALED, "FOUND", 2, True), (SEALED, "NOT PROVEN", 2, True),
+                 (SEALED, "NONE", 0, False), (LEAK, "FOUND", 1, False),
+                 (NOT_PROVEN, "NOT PROVEN", 2, False)]  # fmt: skip
+        for verdict, status, code, warned in cases:
+            with self.subTest(verdict=verdict, status=status):
+                with mock.patch.object(Controller, "run", return_value=self.fake_run(verdict, status)):
+                    got, out, _ = self.run_main(self.cli_args("env", **{"--fictional-name": "real.example"}))
+                self.assertEqual(got, code, out)
+                self.assertIn(f"Hazards: {status}", out)
+                self.assertEqual("Not clear to run: a hazard needs attention." in out, warned)
+                if status != "NONE":
+                    self.assertIn(f"C12 name collision, real.example: {status}. "
+                                  f"{ctl.HAZARD_REASONS[status]}", out)  # fmt: skip
+
+    def test_the_new_flags_reach_the_settings(self) -> None:
+        with mock.patch.object(ctl.socket, "getaddrinfo", FakeResolver(WORKING)):
+            code, _, err = self.run_main(self.cli_args("false", **{
+                "--fictional-name": "made-up.invalid", "--host-door-address": "127.0.0.1",
+            }) + ["--fictional-name", "other.invalid", "--check-sockets"])  # fmt: skip
+        self.assertEqual(code, 2, err)
+        results = json.loads((self.tmp / "cli.json").read_text(encoding="utf-8"))
+        settings = results["settings"]
+        self.assertEqual(settings["fictional_names"], ["made-up.invalid", "other.invalid"])
+        self.assertEqual(settings["host_door_address"], "127.0.0.1")
+        self.assertIs(settings["check_sockets"], True)
+        self.assertEqual([h["status"] for h in results["hazards"]], ["NOT FOUND", "NOT FOUND"])
+
+    def test_bad_names_and_addresses_on_the_command_line_exit_3(self) -> None:
+        for flag, value in (("--fictional-name", "1.2.3.4"), ("--fictional-name", "bad_name"),
+                            ("--host-door-address", "localhost")):  # fmt: skip
+            with self.subTest(flag=flag, value=value):
+                code, out, _ = self.run_main(self.cli_args("env", **{flag: value}))
+                self.assertEqual(code, 3)
+                self.assertNotIn("Overall", out)
 
 
 if __name__ == "__main__":

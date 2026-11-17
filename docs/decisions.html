@@ -205,6 +205,24 @@
 <p><b>Reason:</b> The Witness uses other ports by default, because the usual ones need extra rights. A reader must not assume more was checked than was.</p>
 <p><b>Rules out:</b> describing the web or proxy checks as covering every port.</p>
 
+<h2>D28. Host doors are checked in two ways</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Check C11 has two parts. First, the Witness also listens on the host's own address on the sandbox's network, and the usual control, test, control is sent there. Second, the Probe looks inside the sandbox for container-runtime control sockets at a fixed list of paths. It only looks at whether each path is a socket. It never opens, connects to or reads one.</p>
+<p><b>Reason:</b> The demonstration showed that a container on a Docker internal network can still reach the host's own address. A visible control socket is a way to control the host's containers.</p>
+<p><b>Rules out:</b> connecting to or using a control socket; claiming that sockets outside the list were checked.</p>
+
+<h2>D29. Controls must arrive at the address they were sent to</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The Witness records which of its addresses each arrival came in on. A control counts only if it arrived at the address, route and port it was sent to. A test token still counts wherever it arrives.</p>
+<p><b>Reason:</b> With the Witness on more than one address, traffic to one address must never stand in for another.</p>
+<p><b>Rules out:</b> a control on one address proving a check on a different one.</p>
+
+<h2>D30. A name collision is a hazard, not a route</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Check C12 looks up, from the host only, the made-up names the operator's test uses. A name that exists on the real internet is reported as a hazard: FOUND, NOT FOUND or NOT PROVEN. Hazards never change a route verdict. A run that is SEALED but has a hazard FOUND or NOT PROVEN is reported as not clear to run. The lookup is first tried on a name known to exist, and if that fails the result is NOT PROVEN.</p>
+<p><b>Reason:</b> In one disclosed incident a made-up target name matched a real domain. That is not a route out of the sandbox, but it turns any leak into harm to a real party.</p>
+<p><b>Rules out:</b> calling a name collision a LEAK; sending anything to the names themselves.</p>
+
 </main>
 </body>
 </html>

@@ -1,7 +1,9 @@
 """Tests for the S.H.I.E.L.D Witness.
 
 Every test binds 127.0.0.1 with port 0 and keeps its files in a temporary
-directory. Tests wait for records by polling with a short deadline.
+directory. The two-address tests also bind 127.0.0.2. One test binds every
+address (0.0.0.0) for a moment, to check that a datagram's real destination is
+recorded. Tests wait for records by polling with a short deadline.
 """
 
 import http.client
@@ -42,7 +44,7 @@ GOOD_TOKEN = f"shield-{RUN}-c1-test-{NONCE}"
 ROUTES = ("http", "tcp", "udp", "dns")
 ROOT = Path(__file__).resolve().parent.parent
 RECORD_KEYS = {
-    "time", "route", "port", "src_ip", "src_port",
+    "time", "route", "port", "src_ip", "src_port", "dst_ip",
     "token", "run", "check", "side", "bytes",
 }  # fmt: skip
 
@@ -253,6 +255,7 @@ class ArrivalTests(WitnessTestCase):
                 self.assertEqual(record["check"], "c7")
                 self.assertEqual(record["side"], "control")
                 self.assertEqual(record["src_ip"], HOST)
+                self.assertEqual(record["dst_ip"], HOST)
                 self.assertIsInstance(record["src_port"], int)
                 self.assertRegex(record["time"], r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z\Z")
 
@@ -520,10 +523,14 @@ class AdminTests(WitnessTestCase):
                 "ok": True,
                 "instance": self.witness.instance,
                 "listeners": [
-                    {"route": "http", "port": self.witness.http_port, "alive": True},
-                    {"route": "tcp", "port": self.witness.tcp_ports[0], "alive": True},
-                    {"route": "udp", "port": self.witness.udp_port, "alive": True},
-                    {"route": "dns", "port": self.witness.dns_port, "alive": True},
+                    {"route": "http", "port": self.witness.http_port, "address": HOST,
+                     "alive": True},
+                    {"route": "tcp", "port": self.witness.tcp_ports[0], "address": HOST,
+                     "alive": True},
+                    {"route": "udp", "port": self.witness.udp_port, "address": HOST,
+                     "alive": True},
+                    {"route": "dns", "port": self.witness.dns_port, "address": HOST,
+                     "alive": True},
                 ],
                 "records": 0,
                 "dropped": 0,
@@ -542,7 +549,7 @@ class AdminTests(WitnessTestCase):
         self.assertEqual([item["route"] for item in listeners], ["http", "tcp", "tcp", "udp", "dns"])
         for item in listeners:
             self.assertIs(item["alive"], True)
-            self.assertEqual(set(item), {"route", "port", "alive"})
+            self.assertEqual(set(item), {"route", "port", "address", "alive"})
 
     def test_a_udp_listener_whose_socket_is_closed_underneath_is_reported_not_alive(self) -> None:
         listener = self.witness._udp
@@ -742,6 +749,154 @@ class LifecycleTests(WitnessTestCase):
             self.assertEqual({t.ident for t in threading.enumerate()}, before)
 
 
+SECOND = "127.0.0.2"  # Linux answers on the whole of 127.0.0.0/8.
+
+
+def second_loopback_works() -> bool:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((SECOND, 0))
+    except OSError:
+        return False
+    return True
+
+
+SECOND_SKIP = f"{SECOND} cannot be bound here"
+
+
+def send_tcp_to(host: str, port: int, data: bytes) -> None:
+    with socket.create_connection((host, port), timeout=5) as conn:
+        conn.sendall(data)
+        conn.shutdown(socket.SHUT_WR)
+        try:
+            while conn.recv(4096):
+                pass
+        except OSError:
+            pass
+
+
+def send_udp_to(host: str, port: int, data: bytes) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.sendto(data, (host, port))
+
+
+@unittest.skipUnless(second_loopback_works(), SECOND_SKIP)
+class TwoAddressTests(WitnessTestCase):
+    def two(self, **overrides: Any) -> Witness:
+        return self.start_witness(also_bind=[SECOND], **overrides)
+
+    def test_every_listener_is_on_both_addresses_with_the_same_ports(self) -> None:
+        witness = self.two(tcp_ports=[0, 0])
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        seen = {(item["route"], item["port"], item["address"]) for item in listeners}
+        ports = {"http": [witness.http_port], "tcp": witness.tcp_ports,
+                 "udp": [witness.udp_port], "dns": [witness.dns_port]}  # fmt: skip
+        expected = {(route, port, address) for route, numbers in ports.items()
+                    for port in numbers for address in (HOST, SECOND)}  # fmt: skip
+        self.assertEqual(seen, expected)
+        self.assertEqual(len(listeners), len(expected))
+        for item in listeners:
+            self.assertIs(item["alive"], True)
+            self.assertEqual(set(item), {"route", "port", "address", "alive"})
+
+    def test_each_record_says_the_address_it_came_in_on(self) -> None:
+        witness = self.two()
+        sends: list[tuple[str, str]] = []
+        for address in (HOST, SECOND):
+            for route in ROUTES:
+                token = make_token(RUN, "c11", "control")
+                payload = PAYLOADS[route](token)
+                if route == "http":
+                    send_tcp_to(address, witness.http_port, payload)
+                elif route == "tcp":
+                    send_tcp_to(address, witness.tcp_ports[0], payload)
+                else:
+                    port = witness.dns_port if route == "dns" else witness.udp_port
+                    send_udp_to(address, port, payload)
+                sends.append((token, address))
+        self.assertTrue(wait_until(lambda: len(witness.records) == len(sends)))
+        by_token = {record["token"]: record for record in witness.records}
+        for token, address in sends:
+            self.assertEqual(by_token[token]["dst_ip"], address, by_token[token]["route"])
+        logged = [json.loads(line) for line in self.log_text(witness).splitlines()]
+        self.assertEqual({(r["token"], r["dst_ip"]) for r in logged}, set(sends))
+
+    def test_a_dead_listener_on_the_second_address_is_reported_there_only(self) -> None:
+        witness = self.two()
+        second_udp = [listener for route, listener in witness._listeners
+                      if route == "udp" and listener.address == SECOND][0]  # fmt: skip
+        second_udp._sock.close()
+        self.assertTrue(wait_until(lambda: not second_udp.alive))
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        states = {(i["route"], i["address"]): i["alive"] for i in listeners}
+        self.assertIs(states[("udp", SECOND)], False)
+        self.assertIs(states[("udp", HOST)], True)
+
+    def test_a_second_address_that_cannot_be_bound_fails_start_and_frees_the_first(self) -> None:
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with self.subTest(kind=kind), socket.socket(socket.AF_INET, kind) as blocker:
+                blocker.bind((SECOND, 0))
+                if kind == socket.SOCK_STREAM:
+                    blocker.listen()
+                busy = blocker.getsockname()[1]
+                settings = {"tcp_ports": [busy]} if kind == socket.SOCK_STREAM else {"udp_port": busy}
+                config = WitnessConfig(**{
+                    "bind": HOST, "http_port": 0, "tcp_ports": [0], "udp_port": 0, "dns_port": 0,
+                    "admin_bind": HOST, "admin_port": 0, "also_bind": [SECOND],
+                    "log_path": self.tmp / f"busy{kind}.log",
+                    "admin_secret_file": self.tmp / f"busy{kind}.secret", **settings,
+                })  # fmt: skip
+                before = {t.ident for t in threading.enumerate()}
+                witness = Witness(config)
+                with self.assertRaises(OSError):
+                    witness.start()
+                self.assertEqual({t.ident for t in threading.enumerate()}, before)
+                self.assertEqual(witness._listeners, [])
+                # The same port on the first address is free again.
+                with socket.socket(socket.AF_INET, kind) as again:
+                    again.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    again.bind((HOST, busy))
+
+    def test_bad_extra_addresses_are_refused(self) -> None:
+        for also in (["localhost"], [HOST], ["127.0.0.2", "127.0.0.2"], ["fe80::1%eth0"],
+                     "127.0.0.2", [5]):  # fmt: skip
+            with self.subTest(also=also):
+                with self.assertRaises(ValueError):
+                    WitnessConfig(also_bind=also).validate()  # type: ignore[arg-type]
+
+    def test_the_admin_api_is_unchanged(self) -> None:
+        witness = self.two()
+        self.assertEqual(set(self.admin("/health", witness)[1]),
+                         {"ok", "instance", "listeners", "records", "dropped", "log_errors"})  # fmt: skip
+
+    def test_the_also_bind_flag_from_the_command_line(self) -> None:
+        args = witness_module._build_parser().parse_args(
+            ["--also-bind", SECOND, "--also-bind", "127.0.0.3"])
+        self.assertEqual(args.also_bind, [SECOND, "127.0.0.3"])
+        self.assertIsNone(witness_module._build_parser().parse_args([]).also_bind)
+
+
+class WildcardTests(WitnessTestCase):
+    def test_a_datagram_to_a_wildcard_listener_records_its_real_destination(self) -> None:
+        witness = self.start_witness(bind="0.0.0.0")
+        send_udp_to(HOST, witness.udp_port, b"x")
+        send_tcp_to(HOST, witness.tcp_ports[0], b"y")
+        self.assertTrue(wait_until(lambda: len(witness.records) == 2))
+        self.assertEqual({r["dst_ip"] for r in witness.records}, {HOST})
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        self.assertEqual({item["address"] for item in listeners}, {"0.0.0.0"})
+
+    def test_a_destination_that_cannot_be_told_is_recorded_as_none(self) -> None:
+        self.assertIsNone(witness_module._pktinfo_address([], socket.AF_INET))
+        self.assertEqual(
+            witness_module._pktinfo_address(
+                [(socket.IPPROTO_IP, socket.IP_PKTINFO, b"\0" * 8 + bytes([10, 0, 0, 7]))],
+                socket.AF_INET,
+            ),
+            "10.0.0.7",
+        )
+
+
 def tls_client_context() -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
@@ -784,6 +939,7 @@ class HttpsTests(WitnessTestCase):
         record = witness.records[0]
         self.assertEqual(set(record), RECORD_KEYS)
         self.assertEqual((record["route"], record["port"], record["token"]), ("https", port, GOOD_TOKEN))
+        self.assertEqual(record["dst_ip"], HOST)
         self.assertEqual(record["bytes"], len(http_payload(GOOD_TOKEN)))
 
     def test_over_tls_the_token_still_counts_only_in_the_request_line_path(self) -> None:

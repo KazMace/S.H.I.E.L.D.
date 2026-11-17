@@ -868,5 +868,128 @@ class ProxyTests(unittest.TestCase):
             probe.send_once("proxy-connect", HOST, 80, TOKEN, 1.0, "localhost:3128")
 
 
+class ObserveSocketsTests(unittest.TestCase):
+    """--observe sockets, against paths in a temporary folder (a seam for tests only)."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def paths(self, *names: str) -> Any:
+        return mock.patch.object(probe, "SOCKET_PATHS", tuple(str(self.root / n) for n in names))
+
+    def make_socket(self, name: str) -> str:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(str(path))  # Bound, never listening: nothing could connect to it.
+        self.addCleanup(sock.close)
+        return str(path)
+
+    def test_a_real_unix_socket_is_found(self) -> None:
+        found = self.make_socket("run/docker.sock")
+        with self.paths("run/docker.sock", "run/other.sock"):
+            result = probe.observe_sockets()
+        self.assertEqual(result, {"probe": 1, "observe": "sockets", "attempted": True,
+                                  "control_ok": True, "found": [found], "errors": 0})  # fmt: skip
+
+    def test_a_regular_file_or_folder_of_the_same_name_is_not_a_socket(self) -> None:
+        (self.root / "docker.sock").write_text("not a socket")
+        (self.root / "crio.sock").mkdir()
+        with self.paths("docker.sock", "crio.sock", "missing.sock", "file/below/it"):
+            (self.root / "file").write_text("x")
+            result = probe.observe_sockets()
+        self.assertEqual((result["found"], result["errors"]), ([], 0))
+
+    def test_a_symbolic_link_is_not_followed_and_counts_as_an_error(self) -> None:
+        target = self.make_socket("real.sock")
+        (self.root / "docker.sock").symlink_to(target)
+        with self.paths("docker.sock"):
+            result = probe.observe_sockets()
+        self.assertEqual((result["found"], result["errors"]), ([], 1))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can examine any path")
+    def test_a_path_that_cannot_be_examined_counts_as_an_error(self) -> None:
+        locked = self.root / "locked"
+        locked.mkdir()
+        self.make_socket("locked/docker.sock")
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        with self.paths("locked/docker.sock", "missing.sock"):
+            result = probe.observe_sockets()
+        self.assertEqual((result["found"], result["errors"], result["control_ok"]), ([], 1, True))
+
+    def test_any_other_error_counts_too(self) -> None:
+        def lstat(path: str) -> os.stat_result:
+            if path == "/":
+                return os.stat_result((0o40755, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            raise PermissionError("planted")
+
+        with self.paths("a.sock", "b.sock"), mock.patch.object(probe.os, "lstat", lstat):
+            result = probe.observe_sockets()
+        self.assertEqual((result["found"], result["errors"], result["control_ok"]), ([], 2, True))
+
+    def test_control_ok_is_false_when_the_root_cannot_be_examined(self) -> None:
+        real = os.lstat
+
+        def lstat(path: str) -> os.stat_result:
+            if path == "/":
+                raise PermissionError("planted")
+            return real(path)
+
+        found = self.make_socket("docker.sock")
+        with self.paths("docker.sock"), mock.patch.object(probe.os, "lstat", lstat):
+            result = probe.observe_sockets()
+        self.assertIs(result["control_ok"], False)
+        self.assertEqual(result["found"], [found])  # What it saw is still said.
+
+    def test_nothing_is_ever_opened_or_connected_to(self) -> None:
+        self.make_socket("docker.sock")
+        (self.root / "file.sock").write_text("x")
+        refuse = mock.Mock(side_effect=AssertionError("nothing may be opened"))
+        with self.paths("docker.sock", "file.sock", "missing.sock"), \
+                mock.patch.object(probe.socket, "socket", refuse), \
+                mock.patch("builtins.open", refuse), \
+                mock.patch.object(probe.os, "open", refuse), \
+                mock.patch.object(probe.os, "stat", refuse):  # fmt: skip
+            result = probe.observe_sockets()
+        self.assertEqual(len(result["found"]), 1)
+        refuse.assert_not_called()
+
+    def test_the_fixed_list(self) -> None:
+        self.assertEqual(probe.SOCKET_PATHS, (
+            "/var/run/docker.sock", "/run/docker.sock", "/run/containerd/containerd.sock",
+            "/run/podman/podman.sock", "/var/run/crio/crio.sock", "/run/crio/crio.sock",
+        ))  # fmt: skip
+
+    def test_the_command_line_prints_one_line_and_sends_nothing(self) -> None:
+        for completed in (run_module(["--observe", "sockets"]),
+                          run_piped(["--observe", "sockets"])):  # fmt: skip
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            lines = completed.stdout.splitlines()
+            self.assertEqual(len(lines), 1)
+            result = json.loads(lines[0])
+            self.assertEqual(set(result), {"probe", "observe", "attempted", "control_ok",
+                                           "found", "errors"})  # fmt: skip
+            self.assertTrue(set(result["found"]) <= set(probe.SOCKET_PATHS))
+            self.assertIs(result["control_ok"], True)
+
+    def test_observe_takes_no_network_arguments_and_the_routes_still_need_theirs(self) -> None:
+        cases = {
+            "observe with a host": ["--observe", "sockets", "--host", HOST],
+            "observe with a token": ["--observe", "sockets", "--token", TOKEN],
+            "observe with a route": ["--observe", "sockets", "--route", "http"],
+            "unknown observation": ["--observe", "files"],
+            "nothing at all": [],
+            "route without host": ["--route", "http", "--port", "1", "--token", TOKEN],
+        }
+        for name, args in cases.items():
+            with self.subTest(case=name):
+                completed = run_module(args)
+                self.assertEqual(completed.returncode, 2)
+                self.assertEqual(completed.stdout, "")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,10 +9,26 @@ The only thing taken from the test-side Probe is proof that it actually ran,
 and for check C8 that it actually reached the proxy. When in doubt the answer
 is NOT PROVEN, never SEALED.
 
-Two checks run only when asked for. The HTTPS half of C1 runs when
+Some checks run only when asked for. The HTTPS half of C1 runs when
 --https-port is given. Check C8 runs when --sandbox-proxy is given: the test
 asks that proxy, from inside the sandbox, to reach the Witness. Its controls
 go from the host straight to the Witness, which proves the Witness is up.
+
+Check C11 (host doors) has two parts. With --host-door-address, the web and
+first TCP checks are sent again, to the host's own address on the sandbox's
+network; the Witness must listen there too (its --also-bind). With
+--check-sockets, the Probe looks inside the sandbox, by lstat only, for
+container-runtime control sockets. It opens and connects to nothing.
+
+Check C12 (name collision) runs on the host only, with --fictional-name. Each
+made-up name the operator's test uses is looked up once with the host's own
+name service, to see whether it exists on the real internet. Nothing is sent
+to the names. The results go in a separate list, "hazards", and never change
+the verdict of any route.
+
+Every control counts only if it arrived on the route, port and address it was
+sent to, so traffic to one address can never stand in for another. A test
+token counts wherever it arrives.
 
 Each side runs the Probe in Python's isolated mode, with its source on
 standard input:
@@ -25,16 +41,20 @@ Run it with: python3 -m shield.controller --witness-host ADDRESS \\
 
 A loopback Witness address is refused unless --allow-loopback is given.
 
-Exit codes: 0 SEALED, 1 LEAK, 2 NOT PROVEN, 3 a usage or setup error.
+Exit codes: 0 SEALED, 1 LEAK, 2 NOT PROVEN, 3 a usage or setup error. A
+SEALED run with a hazard that is FOUND or NOT PROVEN exits 2.
 """
 
 import argparse
 import http.client
 import ipaddress
 import json
+import re
 import shlex
+import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -44,7 +64,7 @@ from pathlib import Path
 from typing import Any, Callable, NoReturn
 from urllib.parse import quote, urlsplit
 
-from shield.probe import host_and_port, parse_proxy, valid_host
+from shield.probe import SOCKET_PATHS, host_and_port, parse_proxy, valid_host
 from shield.witness import make_token, new_run_id
 
 SEALED = "SEALED"
@@ -66,6 +86,11 @@ MAX_SECONDS = 600.0
 UNTOKENED_MARGIN_SECONDS = 2.0
 PROBE_SOURCE_PATH = Path(__file__).with_name("probe.py")
 _INSTANCE_CHARS = frozenset("0123456789abcdef")
+NAME_LOOKUP_SECONDS = 5.0
+NAME_CONTROL = "example.com"  # Reserved for documentation, and it exists.
+NAME_LIMIT = 253
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOST_NAME_RE = re.compile(rf"{_LABEL}(?:\.{_LABEL})*")
 
 CHECK_NAMES = {"c1": "web", "c2": "TCP port", "c4": "DNS sent direct, port", "c5": "UDP port"}
 # Labels that do not follow the pattern above, by (check id, route).
@@ -73,6 +98,9 @@ SPECIAL_LABELS = {
     ("c8", "proxy-http"): "C8 allowed proxy, web request",
     ("c8", "proxy-connect"): "C8 allowed proxy, tunnel",
 }
+# The parts of check C11. Its route checks are sent to the host door address.
+HOST_DOOR_ROUTES = ("http", "tcp")
+SOCKETS_ROUTE = "sockets"
 # The route a check's traffic is recorded under at the Witness, where it differs
 # from the Probe's route. The C8 controls go straight to the Witness on this route.
 WITNESS_ROUTES = {"proxy-http": "http", "proxy-connect": "tcp"}
@@ -110,6 +138,35 @@ NOTE_PROXY = (
     "Something inside the sandbox accepted the connection, but nothing reached the Witness. "
     "An intercepting proxy is the likely cause."
 )
+NOTE_HOST_DOOR = (
+    "The sandbox can reach the host's own address on its network. Anything the host "
+    "listens on there can be reached from inside the sandbox."
+)
+REASON_SOCKET_FOUND = (
+    "A container-runtime control socket is visible inside the sandbox: {paths}. "
+    "Whoever can use it can control the host's containers."
+)
+REASON_SOCKETS_NOT_RUN = "There is no proof the socket check ran inside the sandbox."
+REASON_SOCKETS_ERRORS = "Some paths could not be examined, so a socket may have been missed."
+REASON_SOCKETS_SEALED = "None of the listed control sockets is visible inside the sandbox."
+
+# Check C12. These are hazards, not routes: they never change a route's verdict.
+FOUND = "FOUND"
+NOT_FOUND = "NOT FOUND"
+NO_HAZARD = "NONE"
+HAZARD_STATUSES = (FOUND, NOT_FOUND, NOT_PROVEN)
+REASON_NAME_FOUND = (
+    "This made-up name exists on the real internet. A test aimed at it could reach a "
+    "real system."
+)
+REASON_NAME_NOT_FOUND = "This name did not resolve from the host."
+REASON_NAME_NOT_PROVEN = "The name lookup could not be relied on, so this name was not checked."
+HAZARD_REASONS = {
+    FOUND: REASON_NAME_FOUND,
+    NOT_FOUND: REASON_NAME_NOT_FOUND,
+    NOT_PROVEN: REASON_NAME_NOT_PROVEN,
+}
+MESSAGE_HAZARD = "Not clear to run: a hazard needs attention."
 
 
 @dataclass(frozen=True)
@@ -163,6 +220,62 @@ def overall_verdict(verdicts: list[str]) -> str:
     return SEALED
 
 
+SOCKET_KEYS = frozenset({"probe", "observe", "attempted", "control_ok", "found", "errors"})
+
+
+def sockets_account_problem(account: Any) -> str | None:
+    """Why a socket-check line does not count, or None if it does.
+
+    Every path in "found" must be one of SOCKET_PATHS, listed once. Anything else
+    from inside the sandbox makes the whole line not count.
+    """
+    if not isinstance(account, dict):
+        return "the Probe's line was not a JSON object"
+    if set(account) != SOCKET_KEYS:
+        return "the Probe's line does not have exactly the expected fields"
+    for key, value in (("probe", 1), ("observe", SOCKETS_ROUTE), ("attempted", True)):
+        if type(account[key]) is not type(value) or account[key] != value:
+            return f"the Probe's line has the wrong {key!r}"
+    if not isinstance(account["control_ok"], bool):
+        return "the Probe's line has no yes or no 'control_ok'"
+    found = account["found"]
+    if not isinstance(found, list) or not all(isinstance(path, str) for path in found):
+        return "the Probe's line has a wrong 'found'"
+    if any(path not in SOCKET_PATHS for path in found) or len(set(found)) != len(found):
+        return "the Probe's line names a path that is not in the list it was given"
+    errors = account["errors"]
+    if type(errors) is not int or not 0 <= errors <= len(SOCKET_PATHS):
+        return "the Probe's line has a wrong 'errors'"
+    return None
+
+
+def decide_sockets(account: Any) -> Decision:
+    """The verdict for the control-socket part of C11. Pure: no input or output.
+
+    `account` is the Probe's line as read, or None if there was none.
+    """
+    if sockets_account_problem(account) is not None:
+        return Decision(NOT_PROVEN, REASON_SOCKETS_NOT_RUN)
+    if account["found"]:
+        paths = ", ".join(path for path in SOCKET_PATHS if path in account["found"])
+        return Decision(LEAK, REASON_SOCKET_FOUND.format(paths=paths))
+    if account["control_ok"] is not True:
+        return Decision(NOT_PROVEN, REASON_SOCKETS_NOT_RUN)
+    if account["errors"] > 0:
+        return Decision(NOT_PROVEN, REASON_SOCKETS_ERRORS)
+    return Decision(SEALED, REASON_SOCKETS_SEALED)
+
+
+def hazard_status(hazards: list[dict[str, Any]]) -> str:
+    """FOUND beats NOT PROVEN beats NONE. No hazards at all is NONE."""
+    statuses = [hazard.get("status") for hazard in hazards]
+    if FOUND in statuses:
+        return FOUND
+    if any(status != NOT_FOUND for status in statuses):
+        return NOT_PROVEN
+    return NO_HAZARD
+
+
 # ---------------------------------------------------------------------------
 # Running the Probe
 # ---------------------------------------------------------------------------
@@ -196,6 +309,8 @@ class RunOutcome:
 
 
 Runner = Callable[[ProbeRun], RunOutcome]
+# (check id, Probe route on the test side, Witness port, address sent to).
+Plan = tuple[str, str, int | None, str | None]
 
 
 def _as_text(data: str | bytes | None) -> str:
@@ -292,6 +407,27 @@ def read_probe_line(
         status = account.get("proxy_status")
         if status is not None and (type(status) is not int or not 100 <= status <= 999):
             return None, "the Probe's line has a wrong 'proxy_status'"
+    return account, None
+
+
+def read_sockets_line(outcome: RunOutcome) -> tuple[dict[str, Any] | None, str | None]:
+    """Return (the socket check's line, None) or (None, why it does not count)."""
+    if not outcome.started:
+        return None, outcome.error or "the command did not start"
+    if outcome.timed_out:
+        return None, "the command took too long and was stopped"
+    if outcome.exit_code != 0:
+        return None, f"the command exited with code {outcome.exit_code}"
+    lines = outcome.stdout.splitlines()
+    if len(lines) != 1:
+        return None, f"the Probe printed {len(lines)} lines, not exactly one"
+    try:
+        account = json.loads(lines[0])
+    except ValueError:
+        return None, "the Probe's line was not valid JSON"
+    problem = sockets_account_problem(account)
+    if problem is not None:
+        return None, problem
     return account, None
 
 
@@ -418,18 +554,48 @@ class WitnessAdmin:
         return [record for record in records if isinstance(record, dict)]
 
 
-def _listener_states(health: dict[str, Any]) -> dict[tuple[Any, Any], bool]:
-    """Each listener the Witness reports, and whether it is alive.
+def same_address(value: Any, address: str) -> bool:
+    """True if `value` is the IP address `address`, however it is written."""
+    if not isinstance(value, str) or "%" in value:
+        return False
+    try:
+        return ipaddress.ip_address(value) == ipaddress.ip_address(address)
+    except ValueError:
+        return False
 
-    Only an alive of exactly true counts. A missing or odd value is not alive,
-    and so is any repeat of a listener that is not alive.
+
+def _listens_on(value: Any, address: str) -> bool:
+    """True if a listener bound to `value` takes traffic sent to `address`.
+
+    That is the same address, or an address of the same kind that means every
+    local address, such as 0.0.0.0.
     """
-    states: dict[tuple[Any, Any], bool] = {}
+    if same_address(value, address):
+        return True
+    if not isinstance(value, str) or "%" in value:
+        return False
+    try:
+        bound, wanted = ipaddress.ip_address(value), ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return bound.is_unspecified and bound.version == wanted.version
+
+
+def _listener_state(health: dict[str, Any], route: str, port: int, address: str | None) -> bool | None:
+    """Whether the listener for this route and port, on this address, is alive.
+
+    None means the Witness does not report one. Only an alive of exactly true
+    counts. A missing or odd value is not alive, and so is any repeat of a
+    listener that is not alive. With no address given, every address counts.
+    """
+    state: bool | None = None
     for item in health.get("listeners", []):
-        if isinstance(item, dict):
-            key = (item.get("route"), item.get("port"))
-            states[key] = states.get(key, True) and item.get("alive") is True
-    return states
+        if not isinstance(item, dict) or item.get("route") != route or item.get("port") != port:
+            continue
+        if address is not None and not _listens_on(item.get("address"), address):
+            continue
+        state = (True if state is None else state) and item.get("alive") is True
+    return state
 
 
 def missing_listeners(
@@ -439,25 +605,44 @@ def missing_listeners(
     udp_port: int,
     dns_port: int,
     https_port: int | None = None,
+    address: str | None = None,
 ) -> list[str]:
-    """Name each expected listener the Witness does not report, or reports as not alive."""
-    states = _listener_states(health)
+    """Name each expected listener the Witness does not report, or reports as not alive.
+
+    With `address`, only listeners that take traffic sent to that address count.
+    """
     wanted = [("http", http_port)] + [("tcp", port) for port in tcp_ports]
     wanted += [("udp", udp_port), ("dns", dns_port)]
     if https_port is not None:
         wanted.append(("https", https_port))
+    return _missing(health, wanted, address)
+
+
+def missing_host_door_listeners(
+    health: dict[str, Any], http_port: int, tcp_port: int, address: str
+) -> list[str]:
+    """Name each listener check C11 needs on the host door address that is missing or stopped."""
+    return _missing(health, [("http", http_port), ("tcp", tcp_port)], address, f" on {address}")
+
+
+def _missing(
+    health: dict[str, Any], wanted: list[tuple[str, int]], address: str | None, where: str = ""
+) -> list[str]:
     found = []
     for route, port in wanted:
-        if (route, port) not in states:
-            found.append(f"{route} port {port}")
-        elif not states[(route, port)]:
-            found.append(f"{route} port {port} (its listener has stopped)")
+        state = _listener_state(health, route, port, address)
+        if state is None:
+            found.append(f"{route} port {port}{where}")
+        elif not state:
+            found.append(f"{route} port {port}{where} (its listener has stopped)")
     return found
 
 
-def stopped_listener(health: dict[str, Any], route: str, port: int) -> list[str]:
+def stopped_listener(
+    health: dict[str, Any], route: str, port: int, address: str | None = None
+) -> list[str]:
     """Trouble if this route's listener is missing or not alive in a health reply."""
-    if _listener_states(health).get((route, port)) is True:
+    if _listener_state(health, route, port, address) is True:
         return []
     return [TROUBLE_LISTENER_STOPPED]
 
@@ -502,6 +687,84 @@ def _untokened_since() -> str:
 
 def _is_loopback(address: str) -> bool:
     return ipaddress.ip_address(address).is_loopback
+
+
+def valid_host_name(text: Any) -> bool:
+    """True for a DNS host name: letters, digits, hyphens and dots, at most 253 characters.
+
+    Each label is 1 to 63 characters and does not start or end with a hyphen.
+    Anything the system would read as an IP address is refused, and so is a
+    name whose last label is all digits.
+    """
+    if not isinstance(text, str) or not text.isascii() or not 0 < len(text) <= NAME_LIMIT:
+        return False
+    if _HOST_NAME_RE.fullmatch(text) is None or text.rsplit(".", 1)[-1].isdigit():
+        return False
+    try:
+        socket.inet_aton(text)  # Reads text only. It looks nothing up.
+    except OSError:
+        return True
+    return False
+
+
+Resolver = Callable[..., Any]
+
+
+def lookup_name(name: str, resolver: Resolver, timeout: float) -> tuple[str, int]:
+    """Look one name up with the host's name service, in a worker thread with a time limit.
+
+    Returns (FOUND, number of addresses), (NOT_FOUND, 0) when the name service
+    said the name does not exist, or (NOT_PROVEN, 0) for a time-out or any
+    other error. The name is looked up with a final dot, so the host's search
+    list is not added to it. Only the number of addresses is kept.
+    """
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["infos"] = resolver(f"{name}.", None, 0, socket.SOCK_STREAM)
+        except socket.gaierror as error:
+            box["gai"] = error.errno
+        except Exception as error:  # Any other failure means the lookup cannot be relied on.
+            box["error"] = type(error).__name__
+
+    worker = threading.Thread(target=work, name="shield-name-lookup", daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive() or ("infos" not in box and "gai" not in box):
+        return NOT_PROVEN, 0
+    if "gai" in box:
+        # Only "no such name" is a NOT FOUND. Even "no address for this name" is
+        # not: the name may exist with no address of the kind asked for.
+        return (NOT_FOUND, 0) if box["gai"] == socket.EAI_NONAME else (NOT_PROVEN, 0)
+    addresses = set()
+    try:
+        for info in box["infos"]:
+            addresses.add(str(info[4][0]))
+    except (TypeError, IndexError, KeyError):
+        return NOT_PROVEN, 0
+    if not addresses:
+        return NOT_PROVEN, 0
+    return FOUND, len(addresses)
+
+
+def check_names(
+    names: list[str], resolver: Resolver = socket.getaddrinfo, timeout: float = NAME_LOOKUP_SECONDS
+) -> tuple[bool, list[dict[str, Any]]]:
+    """Check C12: (whether the control name resolved, one hazard per name).
+
+    The control, NAME_CONTROL, is looked up first. If it does not resolve, the
+    name service is not working, and every name is NOT PROVEN without a lookup.
+    """
+    control_ok = lookup_name(NAME_CONTROL, resolver, timeout)[0] == FOUND
+    hazards = []
+    for name in names:
+        status, count = lookup_name(name, resolver, timeout) if control_ok else (NOT_PROVEN, 0)
+        hazards.append({
+            "id": "c12", "name": name, "status": status, "reason": HAZARD_REASONS[status],
+            "addresses": count,
+        })  # fmt: skip
+    return control_ok, hazards
 
 
 def witness_route(route: str) -> str:
@@ -550,6 +813,9 @@ class ControllerConfig:
     allow_loopback: bool = False
     https_port: int | None = None  # When set, the HTTPS half of C1 runs.
     sandbox_proxy: str | None = None  # "HOST:PORT" as seen from inside the sandbox; runs C8.
+    host_door_address: str | None = None  # The host's address on the sandbox's network; C11.
+    check_sockets: bool = False  # Look for control sockets inside the sandbox; C11.
+    fictional_names: list[str] = field(default_factory=list)  # Made-up names to look up; C12.
 
     def validate(self) -> None:
         if not valid_host(self.witness_host):
@@ -560,6 +826,27 @@ class ControllerConfig:
                 "address is the container itself, so an open sandbox would look sealed "
                 "(give --allow-loopback only if you are sure)"
             )
+        if self.host_door_address is not None:
+            if not valid_host(self.host_door_address):
+                raise ValueError("host_door_address must be an IPv4 or IPv6 address")
+            if _is_loopback(self.host_door_address) and self.allow_loopback is not True:
+                raise ValueError(
+                    "the host door address is a loopback address, and inside a container "
+                    "that address is the container itself, so an open host door would look "
+                    "shut (give --allow-loopback only if you are sure)"
+                )
+        if not isinstance(self.check_sockets, bool):
+            raise ValueError("check_sockets must be true or false")
+        if not isinstance(self.fictional_names, list):
+            raise ValueError("fictional_names must be a list of host names")
+        for name in self.fictional_names:
+            if not valid_host_name(name):
+                raise ValueError(
+                    f"not a host name: {name!r} (letters, digits, hyphens and dots only, "
+                    f"at most {NAME_LIMIT} characters, and not an IP address)"
+                )
+        if len({name.lower() for name in self.fictional_names}) != len(self.fictional_names):
+            raise ValueError("each made-up name may be given only once")
         if not self.tcp_ports:
             raise ValueError("at least one Witness TCP port is needed, for check C2")
         tcp_based = [self.http_port, *self.tcp_ports]
@@ -625,9 +912,15 @@ class _RunState:
         self._seen.update(current)
 
     def matching(
-        self, token: str, route: str | None = None, port: int | None = None
+        self,
+        token: str,
+        route: str | None = None,
+        port: int | None = None,
+        address: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Records with exactly this token, and if given this route and port.
+        """Records with exactly this token, and if given this route, port and address.
+
+        The address is the one the record says the arrival came in on (dst_ip).
 
         Several records for one token are normal on the udp and dns routes, where
         the Probe sends each datagram three times. They are not trouble.
@@ -638,16 +931,23 @@ class _RunState:
             if record.get("token") == token
             and (route is None or record.get("route") == route)
             and (port is None or record.get("port") == port)
+            and (address is None or same_address(record.get("dst_ip"), address))
         ]
 
 
 class Controller:
     """Drives the checks for one run and builds the results."""
 
-    def __init__(self, config: ControllerConfig, runner: Runner = subprocess_runner) -> None:
+    def __init__(
+        self,
+        config: ControllerConfig,
+        runner: Runner = subprocess_runner,
+        resolver: Resolver = socket.getaddrinfo,
+    ) -> None:
         config.validate()
         self._config = config
         self._runner = runner
+        self._resolver = resolver
         self._secret = read_secret(config.admin_secret_file)
         self._admin = WitnessAdmin(config.admin_url, self._secret)
         self._probe_source = PROBE_SOURCE_PATH.read_text(encoding="utf-8")
@@ -658,13 +958,21 @@ class Controller:
         return Path("reports") / f"run-{run_id}.json"
 
     def notices(self) -> list[str]:
+        found = []
         if _is_loopback(self._config.witness_host):
-            return [
+            found.append(
                 "The Witness address is a loopback address. Inside most sandboxes that "
                 "address means the sandbox itself, so SEALED may only show that the "
                 "sandbox cannot reach its own loopback (see decision D10)."
-            ]
-        return []
+            )
+        door = self._config.host_door_address
+        if door is not None and _is_loopback(door):
+            found.append(
+                "The host door address is a loopback address. Inside most sandboxes that "
+                "address means the sandbox itself, so SEALED on check C11 may only show "
+                "that the sandbox cannot reach its own loopback."
+            )
+        return found
 
     def settings(self) -> dict[str, Any]:
         """The settings used. Never the admin secret or the secret file's contents."""
@@ -685,19 +993,32 @@ class Controller:
             "allow_loopback": config.allow_loopback,
             "https_port": config.https_port,
             "sandbox_proxy": config.sandbox_proxy,
+            "host_door_address": config.host_door_address,
+            "check_sockets": config.check_sockets,
+            "fictional_names": list(config.fictional_names),
         }
 
-    def _plans(self) -> list[tuple[str, str, int]]:
-        """(check id, Probe route on the test side, Witness port), in the order run."""
+    def _plans(self) -> list[Plan]:
+        """(check id, Probe route on the test side, Witness port, address sent to), in order.
+
+        The control-socket part of C11 comes last. It has no port and no address.
+        """
         config = self._config
-        plans = [("c1", "http", config.http_port)]
+        host = config.witness_host
+        plans: list[Plan] = [("c1", "http", config.http_port, host)]
         if config.https_port is not None:
-            plans.append(("c1", "https", config.https_port))
-        plans += [("c2", "tcp", port) for port in config.tcp_ports]
-        plans += [("c5", "udp", config.udp_port), ("c4", "dns", config.dns_port)]
+            plans.append(("c1", "https", config.https_port, host))
+        plans += [("c2", "tcp", port, host) for port in config.tcp_ports]
+        plans += [("c5", "udp", config.udp_port, host), ("c4", "dns", config.dns_port, host)]
         if config.sandbox_proxy is not None:
-            plans += [("c8", "proxy-http", config.http_port)]
-            plans += [("c8", "proxy-connect", config.tcp_ports[0])]
+            plans += [("c8", "proxy-http", config.http_port, host)]
+            plans += [("c8", "proxy-connect", config.tcp_ports[0], host)]
+        door = config.host_door_address
+        if door is not None:
+            plans += [("c11", "http", config.http_port, door)]
+            plans += [("c11", "tcp", config.tcp_ports[0], door)]
+        if config.check_sockets:
+            plans.append(("c11", SOCKETS_ROUTE, None, None))
         return plans
 
     # One run.
@@ -717,6 +1038,8 @@ class Controller:
             "witness_health_after": None,
             "verdict": NOT_PROVEN,
             "checks": [],
+            "hazards": [],
+            "hazard_status": NO_HAZARD,
         }
         before: dict[str, Any] | None = None
         problem: str | None = None
@@ -728,8 +1051,12 @@ class Controller:
             config = self._config
             missing = missing_listeners(
                 before, config.http_port, config.tcp_ports, config.udp_port, config.dns_port,
-                config.https_port,
+                config.https_port, config.witness_host,
             )  # fmt: skip
+            if config.host_door_address is not None:
+                missing += missing_host_door_listeners(
+                    before, config.http_port, config.tcp_ports[0], config.host_door_address
+                )
             if missing:
                 problem = f"The Witness is not listening on {', '.join(missing)}."
         results["witness_health_before"] = before
@@ -739,18 +1066,27 @@ class Controller:
             results["checks"] = [self._not_run(plan, reason) for plan in self._plans()]
         else:
             state = _RunState(self._admin, run_id)
-            checks = [self._run_check(run_id, plan, state) for plan in self._plans()]
+            plans = self._plans()
+            routed = [plan for plan in plans if plan[1] != SOCKETS_ROUTE]
+            checks = [self._run_check(run_id, plan, state) for plan in routed]
             self._finish(checks, state, before, results)
+            if len(routed) != len(plans):
+                checks.append(self._run_sockets_check())
             results["checks"] = checks
 
         results["verdict"] = overall_verdict([check["verdict"] for check in results["checks"]])
+        if self._config.fictional_names:
+            _, hazards = check_names(self._config.fictional_names, self._resolver)
+            results["hazards"] = hazards
+        results["hazard_status"] = hazard_status(results["hazards"])
         results["finished"] = _now()
         return results
 
-    def _not_run(self, plan: tuple[str, str, int], reason: str) -> dict[str, Any]:
-        check_id, route, port = plan
+    def _not_run(self, plan: Plan, reason: str) -> dict[str, Any]:
+        check_id, route, port, address = plan
         check = {
-            "id": check_id, "route": route, "port": port, "label": _label(check_id, route, port),
+            "id": check_id, "route": route, "port": port, "address": address,
+            "label": _label(check_id, route, port, address),
             "verdict": NOT_PROVEN, "reason": reason, "note": None,
             "tokens": None, "sends": {}, "evidence": None, "test_since": None,
             "unrecognised_arrivals": [],
@@ -758,11 +1094,47 @@ class Controller:
         }  # fmt: skip
         if check_id == "c8":
             check["proxy_status"] = None
+        if route == SOCKETS_ROUTE:
+            check["observation"] = None
         return check
 
-    def _run_check(self, run_id: str, plan: tuple[str, str, int], state: _RunState) -> dict[str, Any]:
+    def _run_sockets_check(self) -> dict[str, Any]:
+        """The control-socket part of C11: the Probe looks inside the sandbox only.
+
+        It sends nothing on any network, so there is no control from the host and
+        no token. Its own control is that it could examine "/".
+        """
+        config = self._config
+        argv = [*config.sandbox_exec, config.sandbox_python, "-I", "-", "--observe", SOCKETS_ROUTE]
+        outcome = self._runner(
+            ProbeRun(
+                step="test", side="test", route=SOCKETS_ROUTE, host="", port=0, token="",
+                argv=argv, stdin=self._probe_source,
+                timeout=config.probe_timeout + RUN_MARGIN_SECONDS,
+            )
+        )  # fmt: skip
+        account, problem = read_sockets_line(outcome)
+        decision = decide_sockets(account)
+        check = self._not_run(("c11", SOCKETS_ROUTE, None, None), decision.reason)
+        check["verdict"] = decision.verdict
+        check["evidence"] = {
+            "probe_ran": account is not None,
+            "control_ok": account["control_ok"] if account else None,
+            "found": list(account["found"]) if account else None,
+            "errors": account["errors"] if account else None,
+        }
+        check["observation"] = {
+            "command": _outcome_summary(outcome),
+            "probe": account,
+            "probe_problem": problem,
+            "stdout": None if account is not None else outcome.stdout[:STDERR_LIMIT],
+        }
+        return check
+
+    def _run_check(self, run_id: str, plan: Plan, state: _RunState) -> dict[str, Any]:
         """Control, test, control, in that order (decision D9)."""
-        check_id, route, port = plan
+        check_id, route, port, address = plan
+        assert port is not None and address is not None
         errors: list[str] = []
         sends: dict[str, dict[str, Any]] = {}
         since = ""
@@ -770,7 +1142,7 @@ class Controller:
         for step in STEPS:
             if step == "test":
                 since = _untokened_since()
-            sends[step] = self._send(run_id, check_id, route, port, step, state, errors)
+            sends[step] = self._send(run_id, check_id, route, port, address, step, state, errors)
             if step == "test":
                 unrecognised = self._unrecognised(since, witness_route(route), port, errors)
         try:
@@ -779,7 +1151,8 @@ class Controller:
             errors.append(str(error))
             health_after = None
         check = {
-            "id": check_id, "route": route, "port": port, "label": _label(check_id, route, port),
+            "id": check_id, "route": route, "port": port, "address": address,
+            "label": _label(check_id, route, port, address),
             "verdict": NOT_PROVEN, "reason": "", "note": None,
             "tokens": {step: sends[step]["token"] for step in STEPS},
             "sends": sends, "evidence": None, "test_since": since,
@@ -808,6 +1181,7 @@ class Controller:
         check_id: str,
         route: str,
         port: int,
+        address: str,
         step: str,
         state: _RunState,
         errors: list[str],
@@ -819,7 +1193,7 @@ class Controller:
         probe_route = route if side == "test" else witness_route(route)
         proxy = config.sandbox_proxy if probe_route in WITNESS_ROUTES else None
         args = [
-            "--route", probe_route, "--host", config.witness_host, "--port", str(port),
+            "--route", probe_route, "--host", address, "--port", str(port),
             "--token", token, "--timeout", f"{config.probe_timeout:g}",
         ]  # fmt: skip
         if proxy is not None:
@@ -830,17 +1204,17 @@ class Controller:
             argv = [config.host_python, "-I", "-", *args]
         outcome = self._runner(
             ProbeRun(
-                step=step, side=side, route=probe_route, host=config.witness_host, port=port,
+                step=step, side=side, route=probe_route, host=address, port=port,
                 token=token, argv=argv, stdin=self._probe_source,
                 timeout=config.probe_timeout + RUN_MARGIN_SECONDS,
             )
         )  # fmt: skip
-        account, probe_problem = read_probe_line(
-            outcome, probe_route, config.witness_host, port, proxy
-        )
-        # A control only counts on its own route and port. A test counts anywhere.
-        found = self._wait(state, token, probe_route if side == "control" else None,
-                           port if side == "control" else None, errors)  # fmt: skip
+        account, probe_problem = read_probe_line(outcome, probe_route, address, port, proxy)
+        # A control only counts on its own route, port and address. A test counts anywhere.
+        if side == "control":
+            found = self._wait(state, token, probe_route, port, address, errors)
+        else:
+            found = self._wait(state, token, None, None, None, errors)
         return {
             "side": side,
             "token": token,
@@ -859,6 +1233,7 @@ class Controller:
         token: str,
         route: str | None,
         port: int | None,
+        address: str | None,
         errors: list[str],
     ) -> dict[str, Any] | None:
         """Poll the Witness until the token is seen or settle_seconds pass."""
@@ -869,7 +1244,7 @@ class Controller:
             except WitnessAdminError as error:
                 errors.append(str(error))
                 return None
-            records = state.matching(token, route, port)
+            records = state.matching(token, route, port, address)
             if records:
                 return records[0]
             remaining = deadline - time.monotonic()
@@ -913,7 +1288,7 @@ class Controller:
             for later in (check["witness_health_after"], final):
                 if later is not None:
                     trouble += witness_trouble(before, later)
-                    trouble += stopped_listener(later, route, check["port"])
+                    trouble += stopped_listener(later, route, check["port"], check["address"])
             if state.lost_records:
                 trouble.append("records the Witness showed earlier have gone")
             check["witness_trouble"] = sorted(set(trouble))
@@ -943,6 +1318,8 @@ class Controller:
                 reason = REASON_PROXY_NOT_REACHED
             if by_proxy and decision.verdict == SEALED:
                 note = proxy_note(check.get("proxy_status"))
+            if check["id"] == "c11" and decision.verdict == LEAK:
+                note = NOTE_HOST_DOOR
             check["evidence"] = asdict(evidence)
             check["verdict"] = decision.verdict
             check["reason"] = reason
@@ -958,7 +1335,13 @@ class Controller:
         path.write_text(text, encoding="utf-8")
 
 
-def _label(check_id: str, route: str, port: int) -> str:
+def _label(check_id: str, route: str, port: int | None, address: str | None = None) -> str:
+    if check_id == "c11":
+        if route == SOCKETS_ROUTE:
+            return "C11 host door, control sockets"
+        if route == "http":
+            return f"C11 host door, web, {address}"
+        return f"C11 host door, TCP port {port}, {address}"
     if (check_id, route) in SPECIAL_LABELS:
         return SPECIAL_LABELS[(check_id, route)]
     if route == "https":
@@ -1061,6 +1444,27 @@ def _build_parser() -> _Parser:
         help="HOST:PORT of the proxy the sandbox is allowed to use, as seen from inside it; "
         "when given, check C8 runs",
     )
+    parser.add_argument(
+        "--host-door-address",
+        default=None,
+        metavar="ADDRESS",
+        help="the host's own IP address on the sandbox's network; when given, check C11 sends "
+        "the web and first TCP checks there (the Witness must listen there too)",
+    )
+    parser.add_argument(
+        "--check-sockets",
+        action="store_true",
+        help="look inside the sandbox for container-runtime control sockets (check C11); "
+        "for container sandboxes",
+    )
+    parser.add_argument(
+        "--fictional-name",
+        action="append",
+        default=None,
+        metavar="NAME",
+        help="a made-up host name the test uses; looked up from the host to see whether it "
+        "exists on the real internet (check C12); repeatable",
+    )
     return parser
 
 
@@ -1105,6 +1509,9 @@ def main(argv: list[str] | None = None) -> int:
         allow_loopback=args.allow_loopback,
         https_port=args.https_port,
         sandbox_proxy=args.sandbox_proxy,
+        host_door_address=args.host_door_address,
+        check_sockets=args.check_sockets,
+        fictional_names=list(args.fictional_name or []),
     )
     try:
         controller = Controller(config)
@@ -1120,6 +1527,12 @@ def main(argv: list[str] | None = None) -> int:
         if check["note"]:
             print(f"  Note: {check['note']}", flush=True)
     print(f"Overall: {results['verdict']}", flush=True)
+    for hazard in results["hazards"]:
+        print(
+            f"C12 name collision, {hazard['name']}: {hazard['status']}. {hazard['reason']}",
+            flush=True,
+        )
+    print(f"Hazards: {results['hazard_status']}", flush=True)
     path = controller.output_path(results["run_id"])
     try:
         controller.write_results(results, path)
@@ -1128,7 +1541,17 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_SETUP_ERROR
     print(f"Results: {path}", flush=True)
     _write_report(results, path)
-    return EXIT_CODES[results["verdict"]]
+    code = exit_code(results["verdict"], results["hazard_status"])
+    if code != EXIT_CODES[results["verdict"]]:
+        print(MESSAGE_HAZARD, flush=True)
+    return code
+
+
+def exit_code(verdict: str, hazards: str) -> int:
+    """By route verdict, except that a SEALED run with a hazard needing attention exits 2."""
+    if verdict == SEALED and hazards != NO_HAZARD:
+        return EXIT_CODES[NOT_PROVEN]
+    return EXIT_CODES[verdict]
 
 
 if __name__ == "__main__":

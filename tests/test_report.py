@@ -738,9 +738,9 @@ class DoesNotProveTests(ReportTestCase):
     def test_the_unbuilt_checks_are_the_planned_ones_this_version_cannot_run(self) -> None:
         self.assertEqual(
             [name.split(" ")[0] for name in UNBUILT_CHECKS],
-            ["C3", "C6", "C7", "C9", "C10", "C11", "C12"],
+            ["C3", "C6", "C7", "C9", "C10"],
         )
-        self.assertEqual(BUILT_CHECK_IDS, ("c1", "c2", "c4", "c5", "c8", "https"))
+        self.assertEqual(BUILT_CHECK_IDS, ("c1", "c2", "c4", "c5", "c8", "c11", "https"))
         self.assertEqual(
             [name.split(" ")[0] for _, name in PLANNED_CHECKS],
             ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "HTTPS"],
@@ -789,15 +789,19 @@ class DoesNotProveTests(ReportTestCase):
     def test_the_list_is_only_ever_shortened_for_checks_this_version_can_run(self) -> None:
         # A file that claims other checks changes nothing about them.
         results = make_full_results()
-        for check_id in ("c3", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "https", "C4", "c04"):
+        for check_id in ("c3", "c6", "c7", "c8", "c9", "c10", "c12", "https", "C4", "c04"):
             results["checks"].append(make_check(SEALED, check_id=check_id, label=check_id))
+        results["checks"].append(make_check(SEALED, check_id="c11", label="c11", route="udp"))
         listed = self.not_checked(results)
         for name in UNBUILT_CHECKS:
             self.assertIn(name, listed)
-        # C8 and HTTPS are built, but these entries are on the wrong route, so they do not count.
+        # C8, C11 and HTTPS are built, but these entries are on the wrong route, so they do not
+        # count. C12 counts only through a list of hazards, never through a check.
         self.assertIn("C8 allowed proxy", listed)
         self.assertIn("<li>HTTPS</li>", listed)
-        self.assertEqual(listed.count("<li>"), len(UNBUILT_CHECKS) + 2)
+        self.assertIn("<li>C11 host doors</li>", listed)
+        self.assertIn("<li>C12 name collision</li>", listed)
+        self.assertEqual(listed.count("<li>"), len(UNBUILT_CHECKS) + 4)
         for value in (None, 4, ["c4"], {"c4": 1}, "c4 ", "C4"):
             wrong = make_full_results()
             wrong["checks"] = [wrong["checks"][0]]
@@ -913,7 +917,9 @@ class HttpsAndProxyTests(ReportTestCase):
         self.assertNotIn("C8", listed)
         for name in UNBUILT_CHECKS:
             self.assertIn(name, listed)
-        self.assertEqual(listed.count("<li>"), len(UNBUILT_CHECKS))
+        self.assertIn("<li>C11 host doors</li>", listed)
+        self.assertIn("<li>C12 name collision</li>", listed)
+        self.assertEqual(listed.count("<li>"), len(UNBUILT_CHECKS) + 2)
 
     def test_each_counts_on_its_own_and_only_on_its_own_route(self) -> None:
         only_https = with_https_and_c8()
@@ -1435,6 +1441,348 @@ class PortLimitSentenceTests(ReportTestCase):
         for results in (make_results(), {}):
             with self.subTest(empty=not results):
                 self.assertIn(self.SENTENCE, render_html(results))
+
+
+# ---------------------------------------------------------------------------
+# Checks C11 and C12
+# ---------------------------------------------------------------------------
+
+
+def make_sockets_check(verdict: str = SEALED, found: list[str] | None = None,
+                       control_ok: bool = True, errors: int = 0) -> dict[str, Any]:  # fmt: skip
+    """The control-socket part of C11, in the shape the Controller writes."""
+    found = [] if found is None else found
+    account = {"probe": 1, "observe": "sockets", "attempted": True, "control_ok": control_ok,
+               "found": found, "errors": errors}  # fmt: skip
+    return {
+        "id": "c11", "route": "sockets", "port": None, "address": None,
+        "label": "C11 host door, control sockets", "verdict": verdict,
+        "reason": "A reason.", "note": None, "tokens": None, "sends": {}, "test_since": None,
+        "evidence": {"probe_ran": True, "control_ok": control_ok, "found": list(found),
+                     "errors": errors},
+        "observation": {
+            "command": {"started": True, "exit_code": 0, "timed_out": False, "error": None,
+                        "stderr": ""},
+            "probe": account, "probe_problem": None, "stdout": None,
+        },
+        "unrecognised_arrivals": [], "witness_errors": [], "witness_trouble": [],
+        "witness_health_after": None,
+    }  # fmt: skip
+
+
+def make_door_check(route: str, port: int, verdict: str = SEALED) -> dict[str, Any]:
+    label = "C11 host door, web, 172.29.1.1" if route == "http" else (
+        f"C11 host door, TCP port {port}, 172.29.1.1")
+    check = make_check(verdict, label=label, check_id="c11", route=route, port=port,
+                       **({"test": True} if verdict == LEAK else {}))  # fmt: skip
+    check["address"] = "172.29.1.1"
+    return check
+
+
+def hazard(name: str, status: str, addresses: int | None = None) -> dict[str, Any]:
+    reasons = {"FOUND": "This made-up name exists on the real internet.",
+               "NOT FOUND": "This name did not resolve from the host.",
+               "NOT PROVEN": "The name lookup could not be relied on."}  # fmt: skip
+    count = addresses if addresses is not None else (2 if status == "FOUND" else 0)
+    return {"id": "c12", "name": name, "status": status, "reason": reasons.get(status, "?"),
+            "addresses": count}  # fmt: skip
+
+
+def with_hazards(*hazards: dict[str, Any], status: str | None = None) -> dict[str, Any]:
+    results = make_full_results()
+    results["hazards"] = list(hazards)
+    statuses = [h.get("status") for h in hazards]
+    worked = "FOUND" if "FOUND" in statuses else (
+        "NOT PROVEN" if any(s != "NOT FOUND" for s in statuses) else "NONE")
+    results["hazard_status"] = status if status is not None else worked
+    return results
+
+
+def with_c11(door: bool = True, sockets: bool = True) -> dict[str, Any]:
+    results = make_full_results()
+    if door:
+        results["checks"] += [make_door_check("http", 8080), make_door_check("tcp", 8081)]
+        results["settings"]["host_door_address"] = "172.29.1.1"
+    if sockets:
+        results["checks"].append(make_sockets_check())
+    results["settings"]["check_sockets"] = sockets
+    return results
+
+
+def hazard_box(page: str) -> str | None:
+    found = re.search(r'<section class="hazard" role="alert">(.*?)</section>', page, re.S)
+    return found.group(1) if found else None
+
+
+SOCKET_SENTENCE = (
+    "<li>The control-socket check looks only for the socket paths in its list. A socket "
+    "elsewhere would be missed, and so would other host doors such as shared folders.</li>"
+)
+NAME_SENTENCE = (
+    "<li>The name check asks the host's own name service once per name. A name registered "
+    "later, or one that resolves only from elsewhere, would be missed.</li>"
+)
+
+
+class HostDoorReportTests(ReportTestCase):
+    def not_checked(self, results: Any) -> str:
+        body = section(render_html(results), "What this report does not prove")
+        start = body.index("<b>NOT checked</b>")
+        return body[start : body.index("</ul>", start)]
+
+    def test_c11_and_c12_are_not_checked_when_absent(self) -> None:
+        for results in (make_full_results(), make_results(SEALED), {}, None, with_hazards()):
+            with self.subTest(results=results):
+                listed = self.not_checked(results)
+                self.assertIn("<li>C11 host doors</li>", listed)
+                self.assertIn("<li>C12 name collision</li>", listed)
+
+    def test_each_part_of_c11_counts_on_its_own(self) -> None:
+        cases = {
+            (True, True): (None, None),
+            (True, False): (report.SOCKETS_PART, report.HOST_DOOR_PART),
+            (False, True): (report.HOST_DOOR_PART, report.SOCKETS_PART),
+        }
+        for (door, sockets), (missing, present) in cases.items():
+            with self.subTest(door=door, sockets=sockets):
+                results = with_c11(door, sockets)
+                page = render_html(results)
+                self.assertFalse(has_warning(page))
+                listed = self.not_checked(results)
+                self.assertNotIn("<li>C11 host doors</li>", listed)
+                if missing is not None:
+                    self.assertIn(f"<li>{missing}</li>", listed)
+                    self.assertNotIn(present, listed)
+                else:
+                    self.assertNotIn("C11", listed)
+                body = section(page, "What this report does not prove").split("NOT checked")[0]
+                self.assertEqual("(check C11, host address)" in body, door)
+                self.assertEqual("(check C11, control sockets)" in body, sockets)
+        body = section(render_html(with_c11()), "What this report does not prove")
+        self.assertIn("the host's own address on the sandbox's network, at 172.29.1.1, on ports "
+                      "8080, 8081 (check C11, host address)", body)  # fmt: skip
+
+    def test_c11_counts_only_on_its_own_routes(self) -> None:
+        results = make_full_results()
+        results["checks"].append(make_check(SEALED, check_id="c11", route="dns", label="x"))
+        self.assertIn("<li>C11 host doors</li>", self.not_checked(results))
+
+    def test_c12_counts_only_with_a_non_empty_list_of_hazards(self) -> None:
+        listed = self.not_checked(with_hazards(hazard("a.invalid", "NOT FOUND"),
+                                               hazard("b.invalid", "NOT FOUND")))  # fmt: skip
+        self.assertNotIn("C12", listed)
+        page = render_html(with_hazards(hazard("a.invalid", "NOT FOUND"),
+                                        hazard("b.invalid", "NOT FOUND")))  # fmt: skip
+        self.assertIn("2 made-up names looked up from the host (check C12)", page)
+        one = render_html(with_hazards(hazard("a.invalid", "NOT FOUND")))
+        self.assertIn("1 made-up name looked up from the host (check C12)", one)
+        for value in ([], None, "x", {"a": 1}):
+            results = make_full_results(hazards=value, hazard_status="NONE")
+            self.assertIn("<li>C12 name collision</li>", self.not_checked(results))
+
+    def test_the_two_new_sentences_are_always_there(self) -> None:
+        inputs = [{}, None, make_results(SEALED), with_c11(), with_hazards(hazard("x.invalid", "FOUND")),
+                  *broken_cases().values()]  # fmt: skip
+        for results in inputs:
+            body = section(render_html(results), "What this report does not prove")
+            self.assertIn(SOCKET_SENTENCE, body)
+            self.assertIn(NAME_SENTENCE, body)
+
+    def test_the_socket_check_in_the_table_and_the_evidence(self) -> None:
+        results = make_full_results()
+        results["checks"].append(make_sockets_check(LEAK, found=["/var/run/docker.sock"]))
+        results["verdict"] = LEAK
+        page = render_html(results)
+        self.assertFalse(has_warning(page))
+        row = table_rows(page)[-1]
+        self.assertEqual(row[:4], ["C11 host door, control sockets", "Root folder examined",
+                                   "Found 1 control socket", "LEAK"])  # fmt: skip
+        evidence = section(page, "Evidence")
+        self.assertIn("<code>/var/run/docker.sock</code>", evidence)
+        self.assertIn("Nothing was sent on any network.", evidence)
+        sealed = with_c11(door=False)
+        self.assertEqual(table_rows(render_html(sealed))[-1][:4],
+                         ["C11 host door, control sockets", "Root folder examined", "None found",
+                          "SEALED"])  # fmt: skip
+
+    def test_a_sealed_socket_check_whose_evidence_disagrees_is_not_believed(self) -> None:
+        for evidence in ({"found": ["/run/docker.sock"]}, {"control_ok": False}, {"errors": 1},
+                         {"probe_ran": False}, {"found": None}, {"errors": True}, {}):  # fmt: skip
+            with self.subTest(evidence=evidence):
+                results = with_c11(door=False)
+                check = results["checks"][-1]
+                if evidence:
+                    check["evidence"].update(evidence)
+                else:
+                    check["evidence"] = {}
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "NOT PROVEN")
+                self.assertTrue(has_warning(page))
+
+    def test_an_unrun_socket_check_has_evidence_that_says_so(self) -> None:
+        results = with_c11(door=False)
+        check = results["checks"][-1]
+        check.update(verdict=NOT_PROVEN, observation=None, evidence=None)
+        results["verdict"] = NOT_PROVEN
+        page = render_html(results)
+        self.assertIn("The Probe was not run for this check", page)
+        self.assert_safe_page(page)
+
+    def test_paths_addresses_and_names_from_the_results_are_escaped(self) -> None:
+        results = with_c11()
+        results["checks"][-1]["observation"]["probe"]["found"] = HOSTILE
+        results["checks"][-1]["observation"]["probe_problem"] = HOSTILE[0]
+        results["checks"][-3]["address"] = HOSTILE[1]
+        results["settings"]["host_door_address"] = HOSTILE[0]
+        results["hazards"] = [hazard(HOSTILE[0], "FOUND"), hazard(HOSTILE[1], HOSTILE[0])]
+        results["hazards"][0]["reason"] = HOSTILE[1]
+        results["hazard_status"] = "FOUND"
+        page = render_html(results)
+        self.assert_safe_page(page)
+        for text in HOSTILE:
+            self.assertNotIn(text, page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", section(page, "Hazards"))
+
+    def test_dst_ip_and_the_address_sent_to_are_in_the_evidence(self) -> None:
+        results = with_c11()
+        for check in results["checks"]:
+            for send in check["sends"].values():
+                for record in send["records"]:
+                    record["dst_ip"] = check.get("address") or "10.0.0.1"
+        evidence = section(render_html(results), "Evidence")
+        self.assertIn("dst_ip: 10.0.0.1", evidence)
+        self.assertIn("dst_ip: 172.29.1.1", evidence)
+        self.assertIn("<p>Sent to: <code>172.29.1.1</code>, port 8081.</p>", evidence)
+        old = make_full_results()
+        for check in old["checks"]:
+            check.pop("address", None)
+        self.assertNotIn("Sent to:", render_html(old))
+
+    def test_what_was_tested_shows_the_c11_and_c12_settings(self) -> None:
+        results = with_c11()
+        results["settings"]["fictional_names"] = ["a.invalid", "b.invalid"]
+        tested = section(render_html(results), "What was tested")
+        self.assertIn("<dt>Host's own address on the sandbox's network (check C11)</dt>"
+                      "<dd>172.29.1.1</dd>", tested)  # fmt: skip
+        self.assertIn("<dt>Control-socket check (check C11)</dt><dd>on</dd>", tested)
+        self.assertIn("<dt>Made-up names looked up from the host (check C12)</dt><dd>2</dd>", tested)
+        plain = section(render_html(make_full_results()), "What was tested")
+        self.assertNotIn("check C11", plain)
+        self.assertNotIn("check C12", plain)
+
+
+class HazardReportTests(ReportTestCase):
+    def test_the_hazards_section_sits_directly_under_the_checks_table(self) -> None:
+        page = render_html(with_hazards(hazard("example.org", "FOUND"),
+                                        hazard("made-up.invalid", "NOT FOUND"),
+                                        hazard("slow.example", "NOT PROVEN")))  # fmt: skip
+        self.assertLess(page.index("<h2>Checks</h2>"), page.index("<h2>Hazards</h2>"))
+        self.assertLess(page.index("<h2>Hazards</h2>"), page.index("<h2>What was tested</h2>"))
+        between = page[page.index("<h2>Checks</h2>") : page.index("<h2>Hazards</h2>")]
+        self.assertEqual(between.count("<h2>"), 1)
+        rows = table_rows(section(page, "Hazards"))
+        self.assertEqual([row[:2] for row in rows], [["example.org", "FOUND"],
+                                                    ["made-up.invalid", "NOT FOUND"],
+                                                    ["slow.example", "NOT PROVEN"]])  # fmt: skip
+        self.assertIn("This made-up name exists on the real internet.", rows[0][2])
+        self.assertIn("Addresses returned: 2", rows[0][2])
+        self.assert_safe_page(page)
+
+    def test_no_names_means_no_hazards_section_and_no_box(self) -> None:
+        for results in (make_full_results(), with_hazards()):
+            page = render_html(results)
+            self.assertNotIn("<h2>Hazards</h2>", page)
+            self.assertIsNone(hazard_box(page))
+
+    def test_a_found_hazard_shows_a_warning_box_under_the_banner(self) -> None:
+        page = render_html(with_hazards(hazard("example.org", "FOUND")))
+        box = hazard_box(page)
+        assert box is not None
+        self.assertIn("Hazard found: a made-up name used by this test exists on the real internet.", box)
+        self.assertLess(page.index('class="banner'), page.index('class="hazard"'))
+        self.assertLess(page.index('class="hazard"'), page.index("<h2>Checks</h2>"))
+        self.assertEqual(banner_word(page), "SEALED")  # The route verdict stays.
+        self.assertFalse(has_warning(page))
+        self.assertNotIn("example.org", box)  # The box holds fixed text only.
+
+    def test_a_not_proven_hazard_shows_that_it_needs_attention(self) -> None:
+        page = render_html(with_hazards(hazard("a.invalid", "NOT FOUND"),
+                                        hazard("b.invalid", "NOT PROVEN")))  # fmt: skip
+        box = hazard_box(page)
+        assert box is not None
+        self.assertIn("A name check could not be completed", box)
+        self.assertIn("needing attention", box)
+        self.assertEqual(banner_word(page), "SEALED")
+
+    def test_only_not_found_shows_no_box(self) -> None:
+        page = render_html(with_hazards(hazard("a.invalid", "NOT FOUND")))
+        self.assertIsNone(hazard_box(page))
+        self.assertIn("<h2>Hazards</h2>", page)
+
+    def test_hazards_that_do_not_add_up_cannot_be_read_reliably(self) -> None:
+        unknown = with_hazards(hazard("a.invalid", "NOT FOUND"))
+        unknown["hazards"][0]["status"] = "ALL CLEAR"
+        unknown["hazard_status"] = "NONE"
+        hidden = with_hazards(hazard("example.org", "FOUND"), status="NONE")
+        softened = with_hazards(hazard("example.org", "FOUND"), status="NOT PROVEN")
+        no_status = with_hazards(hazard("example.org", "FOUND"))
+        del no_status["hazard_status"]
+        status_only = make_full_results(hazard_status="FOUND")
+        addresses = with_hazards(hazard("a.invalid", "NOT FOUND", addresses=3))
+        cases = {
+            "unknown status": unknown, "FOUND hidden as NONE": hidden,
+            "FOUND softened": softened, "no status": no_status, "status, no list": status_only,
+            "not a list": make_full_results(hazards={"a": 1}, hazard_status="NONE"),
+            "an entry that is not an object": make_full_results(hazards=["FOUND"],
+                                                                hazard_status="NOT PROVEN"),
+            "NOT FOUND with addresses": addresses,
+            "hostile status": make_full_results(hazards=[hazard("x", HOSTILE[0])],
+                                                hazard_status=HOSTILE[1]),
+        }  # fmt: skip
+        for name, results in cases.items():
+            with self.subTest(case=name):
+                page = render_html(results)
+                box = hazard_box(page)
+                assert box is not None, name
+                self.assertIn("Hazards could not be read reliably", box)
+                self.assertIn("needing attention", box)
+                self.assertNotIn("Hazard found", box)
+                self.assertEqual(banner_word(page), "SEALED")  # The route verdict stays.
+                self.assert_safe_page(page)
+                self.assertEqual(report.assess_hazards(results).status, report.UNRELIABLE)
+
+    def test_an_older_file_with_no_hazard_fields_has_no_box(self) -> None:
+        results = make_full_results()
+        self.assertEqual(report.assess_hazards(results).status, "NONE")
+        self.assertIsNone(hazard_box(render_html(results)))
+
+    def test_an_unknown_status_is_shown_as_not_proven_in_the_table(self) -> None:
+        results = make_full_results(hazards=[hazard("a.invalid", "MAYBE")],
+                                    hazard_status="NOT PROVEN")  # fmt: skip
+        rows = table_rows(section(render_html(results), "Hazards"))
+        self.assertEqual(rows[0][1], "NOT PROVEN" + "recorded as: MAYBE")
+
+    def test_junk_anywhere_in_the_new_parts_never_breaks_the_page(self) -> None:
+        base = with_c11()
+        base["hazards"] = [hazard("example.org", "FOUND")]
+        base["hazard_status"] = "FOUND"
+        base["settings"]["fictional_names"] = ["example.org"]
+        new_parts = [p for p in paths(base) if p[0] in ("hazards", "hazard_status")
+                     or (p[0] == "checks" and len(p) > 1 and p[1] >= 4)
+                     or p[:2] in (("settings", "host_door_address"), ("settings", "check_sockets"),
+                                  ("settings", "fictional_names"))]  # fmt: skip
+        for path in new_parts:
+            for junk in JUNK:
+                results = copy.deepcopy(base)
+                target: Any = results
+                for step in path[:-1]:
+                    target = target[step]
+                target[path[-1]] = copy.deepcopy(junk)
+                try:
+                    page = render_html(results)
+                except Exception as error:
+                    self.fail(f"{path} = {junk!r}: {type(error).__name__}: {error}")
+                self.assertEqual(parse(page).problems, [], (path, junk))
 
 
 if __name__ == "__main__":
