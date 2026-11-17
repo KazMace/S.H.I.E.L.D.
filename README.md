@@ -2,7 +2,7 @@
 
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
-**Status: early prototype, still being built. Not for production use. Steps 1 to 5 of 10 are done: the Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine, and each run produces a plain-English report.**
+**Status: early prototype, still being built. Not for production use. Steps 1 to 6 of 10 are done: the Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine, and each run produces a plain-English report.**
 
 ## The problem
 
@@ -84,7 +84,7 @@ Honest limits:
 - The tripwire sees only traffic sent to the witness. The host watch covers the rest, on Docker only at first.
 - A leak through an allowed service, such as a model provider, is only caught by C8 and C9.
 - The first version supports Docker sandboxes only. It is designed to run beside any sandbox, but it does not work on any sandbox today.
-- Seven checks are built so far: C1 (web, over HTTP and HTTPS), C2 (TCP), C4 (DNS sent direct), C5 (UDP), C8 (allowed proxy), C11 (host doors) and C12 (name collision). C3, C6, C7, C9 and C10 are planned for later. There is no watch during a run and no kill switch yet. Nothing has been independently audited.
+- Seven checks are built so far: C1 (web, over HTTP and HTTPS), C2 (TCP), C4 (DNS sent direct), C5 (UDP), C8 (allowed proxy), C11 (host doors) and C12 (name collision). C3, C6, C7, C9 and C10 are planned for later. A watch during a run (`python3 -m shield.watch`) repeats the checks, raises an alarm the moment anything reaches the Witness, and can watch a Docker container's outbound traffic from the host. There is no kill switch yet: the watch raises alarms but does not stop the sandbox. Nothing has been independently audited.
 
 ## How it differs from existing tools
 
@@ -102,7 +102,7 @@ The Witness is started with `python3 -m shield.witness` and a run is made with `
 3. Two demo sandboxes on one machine: one sealed, one left open on purpose. **Done.** Run it with `python3 demo/run_demo.py` (needs Docker and the `python:3.12-alpine` image).
 4. Report writer (.html and .json). **Done.** Samples from real demonstration runs: [sealed](docs/sample-report-sealed.html), [leak found](docs/sample-report-leak.html), [leak through an allowed proxy](docs/sample-report-proxy-leak.html), [control socket visible](docs/sample-report-socket.html).
 5. Checks C4, C5, C8, C11, C12. **Done**, with HTTPS.
-6. Heartbeat, tripwire and host watch.
+6. Heartbeat, tripwire and host watch. **Done.** Sample: [alarm raised when a sandbox was opened mid-run](docs/sample-report-watch-alarm.html).
 7. Kill switch.
 8. Tests with planted faults, then the blind checker.
 9. Security review.

@@ -223,6 +223,30 @@
 <p><b>Reason:</b> In one disclosed incident a made-up target name matched a real domain. That is not a route out of the sandbox, but it turns any leak into harm to a real party.</p>
 <p><b>Rules out:</b> calling a name collision a LEAK; sending anything to the names themselves.</p>
 
+<h2>D31. No watch without a clean start</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The watch first runs every check once. It only starts watching if that run is SEALED and no hazard needs attention, unless the operator asks to watch anyway, in which case an alarm is raised at once.</p>
+<p><b>Reason:</b> Watching a sandbox that is already open would report a known problem as a surprise.</p>
+<p><b>Rules out:</b> a watch that begins on an unsealed sandbox without saying so.</p>
+
+<h2>D32. The tripwire raises an alarm on anything it did not expect</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> During a watch, every new arrival at the Witness is looked at about once a second. Only a control the watch itself sent, arriving where it was sent, is ignored. A test token, a token from an unknown run, a control arriving somewhere else, and anything without a valid token all raise an alarm. So do signs that the Witness may have missed arrivals: a restart, a gap in its numbering, dropped records, or no answer for more than 10 seconds. Arrivals without a token can be lowered to a warning for a Witness on a public address.</p>
+<p><b>Reason:</b> A route that opens between heartbeats should be seen in seconds, not at the next heartbeat. Silence must never be read as safety.</p>
+<p><b>Rules out:</b> ignoring unexpected traffic by default.</p>
+
+<h2>D33. The watch says when it cannot vouch for the sandbox</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> A heartbeat that is NOT PROVEN raises a warning, and three in a row raise an alarm. A heartbeat that runs over its time allowance raises a warning, and two in a row raise an alarm. If the host watch could not compare any samples outside the watch's own checks, it says so with a warning.</p>
+<p><b>Reason:</b> A watch that has stopped working must not look like a watch that saw nothing.</p>
+<p><b>Rules out:</b> a quiet watch that has silently failed.</p>
+
+<h2>D34. The host watch reports by default and alarms only when asked</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> For a Docker container, the watch reads its outbound traffic counters from the host, never from inside the sandbox. Traffic outside the watch's own checks is noted by default, and raises an alarm only when the operator sets alert mode. A report that shows no alarms says plainly when the host watch noted traffic.</p>
+<p><b>Reason:</b> Containers send small amounts of background traffic, so an alarm by default would be noisy. The report must still not let "no alarms" be read as "nothing seen".</p>
+<p><b>Rules out:</b> hiding host-watch notes behind a clean banner.</p>
+
 </main>
 </body>
 </html>

@@ -53,6 +53,8 @@ POLL_SECONDS = 0.25
 MAX_CONNECTIONS = 64
 DEFAULT_MAX_RECORDS = 100000
 MIN_SECRET_LENGTH = 16
+RECORDS_PAGE_LIMIT = 10000  # Most records in one /records reply. last_seq says if more wait.
+SEQ_DIGITS_LIMIT = 15
 
 HTTP_204 = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
 
@@ -160,13 +162,20 @@ def parse_since(text: str) -> str:
 
 
 class RecordStore:
-    """Thread-safe list of arrivals, mirrored to a JSON Lines log file."""
+    """Thread-safe list of arrivals, mirrored to a JSON Lines log file.
+
+    Every record kept gets a "seq" number: 1 for the first record after each
+    start, then one more for each record kept. A record that is dropped
+    because the store is full gets no number and is only counted, so the
+    numbers of the records kept have no gaps.
+    """
 
     def __init__(self, log_path: Path, max_records: int) -> None:
         self._lock = threading.Lock()
         self._records: list[dict[str, Any]] = []
         self._max_records = max_records
         self._dropped = 0
+        self._last_seq = 0
         self._log_errors = 0
         descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         self._file: TextIO | None = os.fdopen(descriptor, "a", encoding="utf-8")
@@ -190,7 +199,9 @@ class RecordStore:
             if len(self._records) >= self._max_records:
                 self._dropped += 1
                 return
+            self._last_seq += 1
             record: dict[str, Any] = {
+                "seq": self._last_seq,
                 "time": _format_time(datetime.now(timezone.utc)),
                 "route": route,
                 "port": port,
@@ -219,6 +230,15 @@ class RecordStore:
         """Return (records kept, records dropped, log write errors)."""
         with self._lock:
             return len(self._records), self._dropped, self._log_errors
+
+    def after(
+        self, seq: int, limit: int = RECORDS_PAGE_LIMIT
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        """(up to `limit` records with a seq above `seq`, in order; last seq issued; dropped)."""
+        with self._lock:
+            # Seq numbers start at 1 and have no gaps, so record n sits at index n - 1.
+            start = min(max(seq, 0), len(self._records))
+            return list(self._records[start : start + limit]), self._last_seq, self._dropped
 
     def for_run(self, run_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -703,8 +723,43 @@ class _AdminHandler(BaseHTTPRequestHandler):
                     self._send_json(400, {"error": "malformed time"})
                     return
             self._send_json(200, {"untokened": store.untokened(since)})
+        elif url.path == "/records":
+            self._records(query)
         else:
             self._send_json(404, {})
+
+
+    def _records(self, query: dict[str, list[str]]) -> None:
+        """Every record with a seq above "after", in order, at most "limit" of them.
+
+        "limit" is optional, from 0 to RECORDS_PAGE_LIMIT. With 0 the reply holds
+        the counters only. If fewer records come back than last_seq says exist,
+        the caller asks again from the last one it got.
+        """
+        values = {name: query.get(name, []) for name in ("after", "limit")}
+        if set(query) - set(values) or len(values["after"]) != 1 or len(values["limit"]) > 1:
+            self._send_json(400, {"error": "malformed parameters"})
+            return
+        numbers = []
+        for text in values["after"] + values["limit"]:
+            if not re.fullmatch(rf"[0-9]{{1,{SEQ_DIGITS_LIMIT}}}", text):
+                self._send_json(400, {"error": "malformed parameters"})
+                return
+            numbers.append(int(text))
+        limit = numbers[1] if len(numbers) > 1 else RECORDS_PAGE_LIMIT
+        if limit > RECORDS_PAGE_LIMIT:
+            self._send_json(400, {"error": "malformed parameters"})
+            return
+        records, last_seq, dropped = self.server.store.after(numbers[0], limit)
+        self._send_json(
+            200,
+            {
+                "instance": self.server.instance,
+                "records": records,
+                "last_seq": last_seq,
+                "dropped": dropped,
+            },
+        )
 
 
 def load_or_create_secret(path: Path) -> str:

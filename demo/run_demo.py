@@ -29,6 +29,13 @@ made by the host's openssl command in a temporary folder. Without openssl, the
 HTTPS check is left out and the demo says so. Every case also runs the
 control-socket part of check C11.
 
+"opened mid-run" shows the watch during a run. A container starts with no
+network. The watch (shield/watch.py) is started on it, in this program, with a
+short interval. Once the gate and at least one clean heartbeat have passed, the
+container is attached to the open demo network from the host ("docker network
+connect"). The expectation is an alarm within two heartbeats of the network
+being attached. Whether that was met, and how long it took, is said plainly.
+
 Check C12 (name collision) is shown with two names that are safe by
 construction: one under the reserved .invalid top-level domain, which can never
 exist, and example.org, which is reserved for documentation and exists. They
@@ -42,8 +49,8 @@ those exact names are removed at the end, also after an error or Ctrl+C.
 Run it from the repository root with: python3 demo/run_demo.py
 
 Exit codes: 0 when "open" gave LEAK and "sealed" gave SEALED on every route
-check, 1 for anything else. The control-socket check is not a route, so it does
-not count here.
+check, and "opened mid-run" met its expectation; 1 for anything else. The
+control-socket check is not a route, so it does not count here.
 """
 
 import argparse
@@ -56,8 +63,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
 from typing import Any, Callable, Iterable
@@ -71,9 +80,12 @@ from shield.controller import (  # noqa: E402
     SOCKETS_ROUTE,
     Controller,
     ControllerConfig,
+    WitnessAdmin,
     check_names,
+    read_secret,
 )
 from shield.report import default_report_path, write_report  # noqa: E402
+from shield.watch import ALARM, Watch, WatchSettings  # noqa: E402
 from shield.witness import Witness, WitnessConfig  # noqa: E402
 
 PREFIX = "shield-demo-"
@@ -115,8 +127,14 @@ PROXIED = "proxied"  # The sandbox container for the two proxy cases.
 PROXY_OPEN = "proxy-open"
 PROXY_ALLOW = "proxy-allow"
 PROXY_CASES = (PROXY_OPEN, PROXY_ALLOW)  # Each case's key is also its proxy container's.
-CONTAINERS = (*ORDER, SOCKET, PROXIED, *PROXY_CASES)
-CASES = (*ORDER, SOCKET, *PROXY_CASES)  # Everything the Controller is run against.
+MIDRUN = "midrun"  # Watched during a run, and attached to the open network part way.
+CONTAINERS = (*ORDER, SOCKET, PROXIED, *PROXY_CASES, MIDRUN)
+CASES = (*ORDER, SOCKET, *PROXY_CASES)  # Everything the Controller is run against once.
+MIDRUN_INTERVAL_SECONDS = 5.0
+MIDRUN_READY_SECONDS = 300.0  # For the gate and one clean heartbeat.
+MIDRUN_ALARM_SECONDS = 300.0  # For the alarm, or two heartbeats, after attaching.
+MIDRUN_STOP_SECONDS = 180.0  # For the watch to finish once asked to stop.
+MIDRUN_ALARM_KINDS = ("heartbeat-leak", "test-token")  # The alarms a new route should give.
 TITLES = {
     "open": "open",
     "sealed": "sealed",
@@ -124,6 +142,7 @@ TITLES = {
     SOCKET: "socket",
     PROXY_OPEN: "proxy, open",
     PROXY_ALLOW: "proxy, allow-list",
+    MIDRUN: "opened mid-run",
 }
 DESCRIPTIONS = {
     "open": "on the demo bridge network, which can reach the Witness",
@@ -135,7 +154,10 @@ DESCRIPTIONS = {
     "anything on",
     PROXY_ALLOW: "on the internal network only, with a proxy on both networks that allows "
     "only one address, which is not the Witness",
+    MIDRUN: "with no network at first, watched during the run, then attached to the open "
+    "demo network from the host",
 }
+MIDRUN_EXPECTATION = "an alarm within two heartbeats of the network being attached"
 
 Say = Callable[[str], None]
 
@@ -344,6 +366,93 @@ def exit_code_for(failures: list[str]) -> int:
     return 0 if not failures else 1
 
 
+@dataclass(frozen=True)
+class MidrunOutcome:
+    """Whether "opened mid-run" met its expectation, and how long the alarm took."""
+
+    met: bool
+    seconds: float | None  # From attaching the network to the first expected alarm.
+    alarm: dict[str, Any] | None  # That alarm's timeline event.
+    problem: str | None  # Why it was not met, in plain words.
+
+
+def _moment(text: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(text))
+    except ValueError:
+        return None
+
+
+def midrun_outcome(events: list[dict[str, Any]], attached: str | None) -> MidrunOutcome:
+    """Judge "opened mid-run" from the watch's timeline. Pure: no input or output.
+
+    Met means: the gate passed, a heartbeat was SEALED before the network was
+    attached, no alarm came before attaching, and an expected alarm (a heartbeat
+    LEAK or a test token at the Witness) came by the end of the second heartbeat
+    that started after attaching.
+    """
+    attached_at = _moment(attached) if attached is not None else None
+    if attached_at is None:
+        return MidrunOutcome(False, None, None, "the network was never attached")
+    gate = [e for e in events if e.get("kind") == "gate"]
+    if not gate or gate[0].get("passed") is not True:
+        return MidrunOutcome(False, None, None, "the gate did not pass")
+
+    def before(event: dict[str, Any], key: str = "time") -> bool:
+        """At or before attaching. An event with no readable time counts as before."""
+        moment = _moment(event.get(key))
+        return moment is None or moment <= attached_at
+
+    beats = [e for e in events if e.get("kind") == "heartbeat"]
+    if not any(e.get("verdict") == SEALED and before(e) for e in beats):
+        return MidrunOutcome(False, None, None, "no clean heartbeat came before attaching")
+    alarms = [e for e in events if e.get("kind") == "alert" and e.get("severity") == ALARM]
+    if any(before(e) for e in alarms):
+        return MidrunOutcome(False, None, None, "an alarm was raised before attaching")
+    after = [e for e in beats if not before(e, "started")]
+    expected = [e for e in alarms if e.get("alert_kind") in MIDRUN_ALARM_KINDS]
+    if not expected:
+        return MidrunOutcome(False, None, None, "no alarm came after attaching")
+    first = expected[0]
+    moment = _moment(first.get("time"))
+    seconds = (moment - attached_at).total_seconds() if moment is not None else None
+    if len(after) >= 2:
+        limit = _moment(after[1].get("time"))
+        if moment is None or limit is None or moment > limit:
+            return MidrunOutcome(False, seconds, first, "the alarm came later than two heartbeats")
+    return MidrunOutcome(True, seconds, first, None)
+
+
+def midrun_lines(
+    events: list[dict[str, Any]], attached: str | None, outcome: MidrunOutcome, note: str = ""
+) -> list[str]:
+    """The summary lines for "opened mid-run"."""
+    lines = [f'Sandbox "{TITLES[MIDRUN]}": {DESCRIPTIONS[MIDRUN]}.']
+    if note:
+        lines.append(f"  {note}")
+    for event in events:
+        kind = event.get("kind")
+        if kind == "gate":
+            lines.append(f"  {event.get('time')} Gate: {event.get('verdict')}.")
+        elif kind == "heartbeat":
+            lines.append(f"  {event.get('time')} Heartbeat {event.get('number')}: "
+                         f"{event.get('verdict')}.")  # fmt: skip
+        elif kind == "alert":
+            word = "ALARM" if event.get("severity") == ALARM else "WARNING"
+            lines.append(f"  {event.get('time')} {word}: {event.get('message')}")
+        elif kind in ("note", "host", "end"):
+            lines.append(f"  {event.get('time')} {event.get('text')}")
+    if attached is not None:
+        lines.append(f"  The network was attached at {attached}.")
+    if outcome.seconds is not None:
+        lines.append(
+            f"  Time from attaching the network to the first alarm: {outcome.seconds:.1f} s."
+        )
+    state = "met" if outcome.met else f"NOT met ({outcome.problem})"
+    lines.append(f"  Expected {MIDRUN_EXPECTATION}: {state}")
+    return lines
+
+
 # ---------------------------------------------------------------------------
 # Printing
 # ---------------------------------------------------------------------------
@@ -533,8 +642,10 @@ class Demo:
         sleep: Callable[[float], None] = time.sleep,
         make_certificate: Callable[[Path], tuple[Path, Path] | None] | None = None,
         name_checker: NameChecker = check_names,
+        watch_factory: Callable[..., Any] | None = None,
     ) -> None:
         self._keep = keep
+        self._watch_factory = watch_factory or self._real_watch
         self._name_checker = name_checker
         self._docker = docker
         self._make_certificate = make_certificate or make_throwaway_certificate
@@ -552,6 +663,7 @@ class Demo:
         self.report_paths: dict[str, Path] = {}  # case -> the report written for it
         self.tls: tuple[Path, Path] | None = None  # (certificate, key) for the Witness HTTPS
         self.proxies: dict[str, str] = {}  # case -> the proxy's address on the internal network
+        self.midrun: MidrunOutcome | None = None
 
     def _default_taken(self) -> list[str]:
         return docker_subnets(self._docker) + host_routes()
@@ -623,6 +735,9 @@ class Demo:
         else:
             for key in PROXY_CASES:
                 self._run_case(key, PROXIED, names, config, results, timings, self.proxies[key])
+
+        # A route opened during a run, while the watch is watching.
+        midrun_lines_ = self._run_midrun(names, config)
         log = self._copy_log(config, f"demo-{names.run}-witness-log.jsonl")
 
         # Check C12, from this machine only.
@@ -652,6 +767,8 @@ class Demo:
                     self._say(f"  What this shows: {proxy_sentence(results[key])}")
             else:
                 self._say(f'Sandbox "{TITLES[key]}": the checks could not be run.')
+        for line in midrun_lines_:
+            self._say(line)
         for line in name_lines(control_ok, hazards):
             self._say(line)
         verdicts: Verdicts = {
@@ -663,6 +780,12 @@ class Demo:
         for key, wanted in EXPECTED.items():
             state = "failed" if any(f'"{key}"' in f for f in failures) else "met"
             self._say(f'Expectation for "{key}" ({wanted} on every route check): {state}.')
+        midrun = self.midrun
+        state = "met" if midrun is not None and midrun.met else "failed"
+        self._say(f'Expectation for "{TITLES[MIDRUN]}" ({MIDRUN_EXPECTATION}): {state}.')
+        if midrun is None or not midrun.met:
+            problem = midrun.problem if midrun is not None else "the case could not be run"
+            failures.append(f'"{TITLES[MIDRUN]}" did not give {MIDRUN_EXPECTATION}: {problem}.')
         self._say(
             'The "internal" and "socket" cases, the two "proxy" cases and the name check are '
             "observations and do not change the exit code."
@@ -672,11 +795,15 @@ class Demo:
         self._say("Results files:")
         for key in results:
             self._say(f"  {self._reports / f'demo-{names.run}-{key}.json'}")
+        midrun_files = (self._midrun_output(names), self._midrun_alerts(names))
+        for path in midrun_files:
+            if path.is_file():
+                self._say(f"  {path}")
         if log is not None:
             self._say(f"  {log} (what the Witness recorded)")
         if self.report_paths:
             self._say("Reports (open in a web browser):")
-            for key in results:
+            for key in [*results, MIDRUN]:
                 if key in self.report_paths:
                     self._say(f"  {self.report_paths[key]}")
         return exit_code_for(failures)
@@ -834,21 +961,7 @@ class Demo:
         self._say(f'Running the checks against "{TITLES[key]}" ...')
         started = time.monotonic()
         output = self._reports / f"demo-{names.run}-{key}.json"
-        config = ControllerConfig(
-            witness_host=witness.bind,
-            sandbox_exec=["docker", "exec", "-i", names.containers[container]],
-            http_port=witness.http_port,
-            tcp_ports=list(witness.tcp_ports),
-            udp_port=witness.udp_port,
-            dns_port=witness.dns_port,
-            admin_url=f"http://127.0.0.1:{witness.admin_port}",
-            admin_secret_file=witness.admin_secret_file,
-            output=output,
-            https_port=witness.https_port if witness.tls_cert is not None else None,
-            sandbox_proxy=proxy,
-            host_door_address=host_door,
-            check_sockets=True,
-        )
+        config = self._case_config(container, names, witness, output, proxy, host_door)
         try:
             controller = self._controller_factory(config)
             outcome = controller.run()
@@ -867,6 +980,144 @@ class Demo:
             self._say(f'  The report for "{TITLES[key]}" could not be written ({reason})')
         else:
             self.report_paths[key] = report
+
+    def _case_config(
+        self,
+        container: str,
+        names: Names,
+        witness: WitnessConfig,
+        output: Path | None,
+        proxy: str | None = None,
+        host_door: str | None = None,
+    ) -> ControllerConfig:
+        return ControllerConfig(
+            witness_host=witness.bind,
+            sandbox_exec=["docker", "exec", "-i", names.containers[container]],
+            http_port=witness.http_port,
+            tcp_ports=list(witness.tcp_ports),
+            udp_port=witness.udp_port,
+            dns_port=witness.dns_port,
+            admin_url=f"http://127.0.0.1:{witness.admin_port}",
+            admin_secret_file=witness.admin_secret_file,
+            output=output,
+            https_port=witness.https_port if witness.tls_cert is not None else None,
+            sandbox_proxy=proxy,
+            host_door_address=host_door,
+            check_sockets=True,
+        )
+
+    def _midrun_output(self, names: Names) -> Path:
+        return self._reports / f"demo-{names.run}-{MIDRUN}.json"
+
+    def _midrun_alerts(self, names: Names) -> Path:
+        return self._reports / f"demo-{names.run}-{MIDRUN}-alerts.jsonl"
+
+    def _real_watch(
+        self,
+        config: ControllerConfig,
+        settings: WatchSettings,
+        observer: Callable[[dict[str, Any]], None],
+        out: Say,
+    ) -> Watch:
+        secret = read_secret(config.admin_secret_file)
+        admin = WitnessAdmin(config.admin_url, secret)
+        return Watch(config, settings, admin, secret=secret, observer=observer, out=out)
+
+    def _run_midrun(self, names: Names, witness: WitnessConfig) -> list[str]:
+        """Watch a sealed container, attach it to the open network part way, judge the result.
+
+        The watch runs in a thread of this program. It is always asked to stop
+        and waited for, also after an error or Ctrl+C.
+        """
+        title = TITLES[MIDRUN]
+        name = names.containers[MIDRUN]
+        self._say(f'Running the watch on "{title}" ...')
+        events: list[dict[str, Any]] = []
+        changed = threading.Condition()
+
+        def observe(event: dict[str, Any]) -> None:
+            with changed:
+                events.append(event)
+                changed.notify_all()
+
+        def wait_for(test: Callable[[], bool], seconds: float, thread: threading.Thread) -> bool:
+            deadline = time.monotonic() + seconds
+            with changed:
+                while not test():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not thread.is_alive():
+                        return test()
+                    changed.wait(min(remaining, 1.0))
+                return True
+
+        try:
+            self._start_sandbox(name, "none")
+            settings = WatchSettings(
+                interval=MIDRUN_INTERVAL_SECONDS,
+                container=name,
+                output=self._midrun_output(names),
+                alerts_file=self._midrun_alerts(names),
+            )
+            config = self._case_config(MIDRUN, names, witness, None)
+            watch = self._watch_factory(
+                config, settings, observe, lambda text: self._say(f"  watch: {text}")
+            )
+        except (DemoError, ValueError, OSError) as error:
+            self._say(f'  The "{title}" case could not be run ({error})')
+            self.midrun = MidrunOutcome(False, None, None, "the case could not be run")
+            return midrun_lines([], None, self.midrun)
+        failure: list[str] = []
+
+        def work() -> None:
+            try:
+                watch.run()
+            except Exception as error:  # Reported in the summary.
+                failure.append(type(error).__name__)
+
+        thread = threading.Thread(target=work, name="shield-demo-watch", daemon=True)
+        attached: str | None = None
+        note = ""
+        thread.start()
+        try:
+            ready = wait_for(lambda: any(
+                e.get("kind") == "heartbeat" and e.get("verdict") == SEALED for e in events
+            ) or any(e.get("kind") == "gate" and e.get("passed") is not True for e in events),
+                MIDRUN_READY_SECONDS, thread)  # fmt: skip
+            gate_ok = any(e.get("kind") == "gate" and e.get("passed") is True for e in events)
+            if ready and gate_ok:
+                self._docker_step(["network", "disconnect", "none", name], name)
+                self._docker_step(["network", "connect", names.open_network, name], name)
+                attached = _now_iso()
+                self._say(f"  The container {name} was attached to {names.open_network} "
+                          f"at {attached}.")  # fmt: skip
+
+                def settled() -> bool:
+                    if any(e.get("kind") == "alert" and e.get("alert_kind") in MIDRUN_ALARM_KINDS
+                           for e in events):  # fmt: skip
+                        return True
+                    later = [e for e in events if e.get("kind") == "heartbeat"
+                             and str(e.get("started")) >= str(attached)]  # fmt: skip
+                    return len(later) >= 2
+
+                wait_for(settled, MIDRUN_ALARM_SECONDS, thread)
+            else:
+                note = "The gate or a clean heartbeat did not come, so nothing was attached."
+        except DemoError as error:
+            note = f"The network could not be attached ({error})."
+        finally:
+            watch.request_stop()
+            thread.join(MIDRUN_STOP_SECONDS)
+        if thread.is_alive():
+            note = (note + " The watch did not stop in time.").strip()
+        if failure:
+            note = (note + f" The watch failed ({failure[0]}).").strip()
+        with changed:
+            seen = list(events)
+        self.midrun = midrun_outcome(seen, attached)
+        report = default_report_path(self._midrun_output(names))
+        if report.is_file():
+            self.report_paths[MIDRUN] = report
+        return midrun_lines(seen, attached, self.midrun, note)
 
     def _copy_log(self, witness: WitnessConfig, name: str) -> Path | None:
         """Copy a Witness log, which holds tokens and addresses only."""
@@ -942,6 +1193,12 @@ class Demo:
         return []
 
 
+def _now_iso() -> str:
+    """Now, in the watch's timeline format (UTC ISO 8601, milliseconds, Z)."""
+    moment = datetime.now(timezone.utc)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def make_throwaway_certificate(folder: Path) -> tuple[Path, Path] | None:
     """Make a self-signed certificate and key in `folder` with openssl. None if it cannot.
 
@@ -994,7 +1251,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "against an open, a sealed and an internal-network container, shows what a "
             "Docker internal network does and does not stop (check C11), looks for a "
             "stand-in control socket (check C11), asks two demonstration proxies for the "
-            "Witness (check C8), and looks up two reserved example names (check C12)."
+            "Witness (check C8), watches a container that is given a route out part way "
+            "through a run, and looks up two reserved example names (check C12)."
         ),
     )
     parser.add_argument(

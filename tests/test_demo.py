@@ -27,8 +27,11 @@ from unittest import mock
 from demo import forward_proxy
 from demo import run_demo as demo
 from shield.controller import NOT_PROVEN
+from shield.watch import _now_text
 from demo.run_demo import (
     LEAK,
+    MIDRUN,
+    MidrunOutcome,
     PREFIX,
     PROXY_CASES,
     SEALED,
@@ -45,6 +48,8 @@ from demo.run_demo import (
     judge,
     make_names,
     make_throwaway_certificate,
+    midrun_lines,
+    midrun_outcome,
     preflight,
     door_verdict,
     internal_host_sentence,
@@ -119,13 +124,13 @@ class HostRoutesTests(unittest.TestCase):
 class NamesTests(unittest.TestCase):
     def test_every_name_has_the_prefix(self) -> None:
         names = make_names("abc123")
-        self.assertEqual(len(names.all()), 9)
+        self.assertEqual(len(names.all()), 10)
         for name in names.all():
             self.assertTrue(name.startswith(PREFIX), name)
 
     def test_names_are_distinct_and_hold_the_run(self) -> None:
         names = make_names("abc123")
-        self.assertEqual(len(set(names.all())), 9)
+        self.assertEqual(len(set(names.all())), 10)
         for name in names.all():
             self.assertIn("abc123", name)
 
@@ -135,7 +140,8 @@ class NamesTests(unittest.TestCase):
     def test_one_container_per_sandbox_and_per_proxy(self) -> None:
         self.assertEqual(
             set(make_names("abc123").containers),
-            {"open", "sealed", "internal", "socket", "proxied", "proxy-open", "proxy-allow"},
+            {"open", "sealed", "internal", "socket", "proxied", "proxy-open", "proxy-allow",
+             "midrun"},
         )
 
     def test_bad_run_text_is_refused(self) -> None:
@@ -632,12 +638,84 @@ class FakeNames:
         return True, [dict(h) for h in DEMO_HAZARDS]
 
 
+class FakeWatch:
+    """Stands in for the watch in "opened mid-run". It never touches Docker or a Witness.
+
+    `mode` "leak": a gate, a clean heartbeat, then, once the network is attached, a
+    LEAK heartbeat with its alarm. "silent": no alarm at all. "early": an alarm
+    before the network is attached.
+    """
+
+    def __init__(self, attached: threading.Event, mode: str, settings: Any,
+                 observer: Any, out: Any) -> None:  # fmt: skip
+        self.attached = attached
+        self.mode = mode
+        self.settings = settings
+        self.observer = observer
+        self.out = out
+        self.stopped = threading.Event()
+        self.ran = False
+
+    def emit(self, **event: Any) -> None:
+        self.observer({"time": _now_text(), **event})
+
+    def alarm(self, kind: str) -> None:
+        self.emit(kind="alert", severity="alarm", alert_kind=kind, message="An alarm.", count=1)
+
+    def run(self) -> int:
+        self.ran = True
+        self.emit(kind="gate", verdict=SEALED, passed=True, text="Gate.")
+        if self.mode == "early":
+            self.alarm("untokened")
+        self.emit(kind="heartbeat", number=1, started=_now_text(), verdict=SEALED, text="One.")
+        attached = self.attached.wait(5.0)
+        self.stopped.wait(0.01)  # So nothing below shares a millisecond with the attaching.
+        if attached and self.mode != "silent":
+            started = _now_text()
+            self.alarm("test-token")
+            self.emit(kind="heartbeat", number=2, started=started, verdict=LEAK, text="Two.")
+        elif self.attached.is_set():
+            for number in (2, 3):
+                self.emit(kind="heartbeat", number=number, started=_now_text(), verdict=SEALED,
+                          text="Clean.")  # fmt: skip
+        self.stopped.wait(5.0)
+        output = Path(self.settings.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text("{}", encoding="utf-8")
+        output.with_suffix(".html").write_text("<p>page</p>", encoding="utf-8")
+        Path(self.settings.alerts_file).write_text("", encoding="utf-8")
+        self.emit(kind="end", reason="requested", text="End.")
+        return 0
+
+    def request_stop(self, reason: str = "requested") -> None:
+        self.stopped.set()
+
+
 class Harness:
     """A Demo wired to fakes, with its output and reports folder captured."""
 
     def __init__(self, test: unittest.TestCase, **options: Any) -> None:
         self.output: list[str] = []
         self.docker = options.pop("docker", None) or FakeDocker()
+        self.attached = threading.Event()
+        self.watches: list[FakeWatch] = []
+        self.watch_configs: list[Any] = []
+        mode = options.pop("midrun", "leak")
+        inner = self.docker
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            result = inner(args, timeout)
+            if args[:2] == ["network", "connect"] and args[-1].endswith(f"-{MIDRUN}"):
+                self.attached.set()
+            return result
+
+        def make_watch(config: Any, settings: Any, observer: Any, out: Any) -> FakeWatch:
+            self.watch_configs.append((config, settings))
+            watch = FakeWatch(self.attached, mode, settings, observer, out)
+            self.watches.append(watch)
+            return watch
+
+        watch_factory = options.pop("watch_factory", None) or make_watch
         self.witnesses: list[FakeWitness] = []
         table = {**GOOD, **options.pop("table", {})}
         bad_hosts = options.pop("bad_hosts", ())
@@ -658,7 +736,7 @@ class Harness:
             return witness
 
         self.demo = Demo(
-            docker=self.docker,
+            docker=docker,
             say=self.output.append,
             reports_dir=self.reports,
             witness_factory=make_witness,
@@ -667,6 +745,7 @@ class Harness:
             sleep=lambda _seconds: None,
             make_certificate=make_certificate,
             name_checker=self.names,
+            watch_factory=watch_factory,
             **options,
         )
 
@@ -712,7 +791,7 @@ class RunWithFakesTests(unittest.TestCase):
     def test_met_expectations_exit_zero_and_clean_up(self) -> None:
         harness = Harness(self)
         self.assertEqual(harness.demo.run(), 0)
-        self.assertEqual(len(harness.docker.started()), 7)
+        self.assertEqual(len(harness.docker.started()), 8)
         self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
         self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
         harness.all_stopped_and_gone(self, 1)
@@ -723,7 +802,7 @@ class RunWithFakesTests(unittest.TestCase):
         harness = Harness(self)
         self.assertEqual(harness.demo.run(), 0)
         reports = sorted(harness.reports.glob("demo-*.html"))
-        self.assertEqual(len(reports), 6)
+        self.assertEqual(len(reports), 7)
         run = reports[0].name.split("-")[1]
         for case in ALL_CASES:
             report = harness.reports / f"demo-{run}-{case}.html"
@@ -738,17 +817,17 @@ class RunWithFakesTests(unittest.TestCase):
         listed = [line.strip() for line in harness.output if line.strip().endswith(".html")]
         self.assertEqual(
             [Path(path).name for path in listed],
-            [f"demo-{run}-{case}.html" for case in ALL_CASES],
+            [f"demo-{run}-{case}.html" for case in (*ALL_CASES, MIDRUN)],
         )
 
     def test_a_report_that_cannot_be_written_is_said_and_changes_nothing_else(self) -> None:
         harness = Harness(self)
         with mock.patch("demo.run_demo.write_report", side_effect=OSError("planted")):
             self.assertEqual(harness.demo.run(), 0)
-        self.assertEqual(len(list(harness.reports.glob("demo-*.html"))), 0)
-        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 6)
+        # Only the watch writes its own report, so only "opened mid-run" has one.
+        self.assertEqual(len(list(harness.reports.glob("demo-*.html"))), 1)
+        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 7)
         self.assertEqual(harness.text.count("could not be written (OSError)"), 6)
-        self.assertNotIn("Reports (open in a web browser):", harness.text)
         harness.all_stopped_and_gone(self, 1)
 
     def test_a_case_that_did_not_finish_gets_no_report(self) -> None:
@@ -757,7 +836,7 @@ class RunWithFakesTests(unittest.TestCase):
 
         harness = Harness(self, controller_factory=factory)
         harness.demo.run()
-        self.assertEqual(list(harness.reports.glob("*.html")), [])
+        self.assertEqual([p for p in harness.reports.glob("*.html") if "-midrun" not in p.name], [])
 
     def test_one_witness_binds_to_both_demo_gateways_not_loopback_or_everywhere(self) -> None:
         harness = Harness(self)
@@ -935,7 +1014,8 @@ class RunWithFakesTests(unittest.TestCase):
     def test_the_internal_case_is_one_report_with_the_direct_and_the_c11_checks(self) -> None:
         harness = Harness(self)
         self.assertEqual(harness.demo.run(), 0)
-        files = sorted(path.name for path in harness.reports.glob("demo-*.json"))
+        files = sorted(path.name for path in harness.reports.glob("demo-*.json")
+                       if "-midrun" not in path.name)  # fmt: skip
         self.assertEqual(len(files), 6)
         self.assertFalse(any("internal-host" in name for name in files))
         self.assertEqual(sum(name.endswith("-internal.json") for name in files), 1)
@@ -1018,9 +1098,10 @@ class RunWithFakesTests(unittest.TestCase):
 
     def test_keep_removes_nothing_and_says_what_was_left(self) -> None:
         harness = Harness(self, keep=True)
-        self.assertEqual(harness.demo.run(), 0)
-        for folder in harness.demo.temp_dirs:
+        code = harness.demo.run()
+        for folder in harness.demo.temp_dirs:  # Before any check, so a failure leaks nothing.
             self.addCleanup(shutil.rmtree, folder, True)
+        self.assertEqual(code, 0)
         self.assertEqual(harness.docker.removed_containers(), [])
         self.assertEqual(harness.docker.removed_networks(), [])
         self.assertEqual(len(harness.demo.temp_dirs), 2)
@@ -1057,7 +1138,8 @@ class ProxyCaseTests(unittest.TestCase):
         runs = {c[c.index("--name") + 1]: c for c in harness.docker.started()}
         sandbox = runs[names.containers["proxied"]]
         self.assertEqual(sandbox[sandbox.index("--network") + 1], names.internal_network)
-        connects = [c for c in harness.docker.calls if c[:2] == ["network", "connect"]]
+        connects = [c for c in harness.docker.calls if c[:2] == ["network", "connect"]
+                    and c[3] != names.containers[MIDRUN]]  # fmt: skip
         self.assertEqual(sorted(c[3] for c in connects),
                          sorted(names.containers[key] for key in PROXY_CASES))  # fmt: skip
         self.assertNotIn(names.containers["proxied"], [c[3] for c in connects])
@@ -1141,12 +1223,15 @@ class ProxyCaseTests(unittest.TestCase):
                         ("inspect", "--format")):  # fmt: skip
             with self.subTest(failing=failing):
                 harness = Harness(self, docker=FakeDocker(fail_on=failing))
-                self.assertEqual(harness.demo.run(), 0)
+                # A failing "docker network connect" also stops "opened mid-run" being attached.
+                code = 1 if failing == ("network", "connect") else 0
+                self.assertEqual(harness.demo.run(), code)
                 self.assertIn("The two proxy cases could not be run", harness.text)
                 self.assertEqual(sorted(harness.docker.removed_containers()),
                                  sorted(harness.demo.containers))  # fmt: skip
                 self.assertTrue(any(name.endswith("-proxy-open") for name in harness.demo.containers))
-                self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 4)
+                # Four Controller cases and the watch's own results.
+                self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 5)
                 harness.all_stopped_and_gone(self, 1)
 
     def test_ctrl_c_during_a_proxy_case_removes_the_proxy_containers_by_exact_name(self) -> None:
@@ -1171,12 +1256,13 @@ class ProxyCaseTests(unittest.TestCase):
 
     def test_keep_lists_the_proxy_containers(self) -> None:
         harness = Harness(self, keep=True)
-        self.assertEqual(harness.demo.run(), 0)
-        for folder in harness.demo.temp_dirs:
+        code = harness.demo.run()
+        for folder in harness.demo.temp_dirs:  # Before any check, so a failure leaks nothing.
             self.addCleanup(shutil.rmtree, folder, True)
+        self.assertEqual(code, 0)
         for name in harness.demo.containers:
             self.assertIn(f"container {name}", harness.text)
-        self.assertEqual(len(harness.demo.containers), 7)
+        self.assertEqual(len(harness.demo.containers), 8)
 
 
 class SocketCaseTests(unittest.TestCase):
@@ -1241,7 +1327,7 @@ class SocketCaseTests(unittest.TestCase):
         self.assertIn('Sandbox "socket": the checks could not be run.', harness.text)
         self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
         self.assertTrue(any(name.endswith("-socket") for name in harness.demo.containers))
-        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 5)
+        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 6)  # With "opened mid-run".
         harness.all_stopped_and_gone(self, 1)
 
 
@@ -1468,6 +1554,154 @@ class ForwardProxyTests(unittest.TestCase):
         self.assertNotIn("from shield", source)
 
 
+
+# ---------------------------------------------------------------------------
+# "opened mid-run"
+# ---------------------------------------------------------------------------
+
+ATTACHED = "2026-11-17T10:00:30.000Z"
+
+
+def timeline(*events: tuple[str, str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Events as (time in seconds after 10:00:00, kind, fields)."""
+    return [{"time": f"2026-11-17T10:00:{seconds}.000Z", "kind": kind, **fields}
+            for seconds, kind, fields in events]  # fmt: skip
+
+
+GATE = ("10", "gate", {"passed": True, "verdict": SEALED})
+CLEAN = ("20", "heartbeat", {"number": 1, "started": "2026-11-17T10:00:15.000Z",
+                             "verdict": SEALED})  # fmt: skip
+
+
+def beat(seconds: str, started: str, verdict: str = SEALED) -> tuple[str, str, dict[str, Any]]:
+    return (seconds, "heartbeat", {"started": f"2026-11-17T10:00:{started}.000Z",
+                                   "verdict": verdict})  # fmt: skip
+
+
+def alarm(seconds: str, kind: str = "heartbeat-leak") -> tuple[str, str, dict[str, Any]]:
+    return (seconds, "alert", {"severity": "alarm", "alert_kind": kind, "message": "M."})
+
+
+class MidrunOutcomeTests(unittest.TestCase):
+    def test_met_with_the_time_from_attaching_to_the_alarm(self) -> None:
+        events = timeline(GATE, CLEAN, beat("38", "31", LEAK), alarm("38"))
+        outcome = midrun_outcome(events, ATTACHED)
+        self.assertTrue(outcome.met)
+        self.assertEqual(outcome.seconds, 8.0)
+        self.assertIsNone(outcome.problem)
+
+    def test_a_test_token_alarm_counts_and_may_come_before_the_heartbeat_ends(self) -> None:
+        events = timeline(GATE, CLEAN, alarm("33", "test-token"), beat("40", "31", LEAK))
+        self.assertEqual(midrun_outcome(events, ATTACHED).seconds, 3.0)
+
+    def test_within_two_heartbeats(self) -> None:
+        second_ok = timeline(GATE, CLEAN, beat("35", "31"), beat("45", "36", LEAK), alarm("45"))
+        self.assertTrue(midrun_outcome(second_ok, ATTACHED).met)
+        too_late = timeline(GATE, CLEAN, beat("35", "31"), beat("45", "36"), alarm("50"))
+        outcome = midrun_outcome(too_late, ATTACHED)
+        self.assertFalse(outcome.met)
+        self.assertIn("later than two heartbeats", outcome.problem or "")
+
+    def test_each_way_of_not_being_met_is_said(self) -> None:
+        cases = {
+            "the network was never attached": (timeline(GATE, CLEAN, alarm("38")), None),
+            "the gate did not pass": (
+                timeline(("10", "gate", {"passed": False}), CLEAN, alarm("38")), ATTACHED),
+            "no clean heartbeat came before attaching": (
+                timeline(GATE, beat("20", "15", NOT_PROVEN), alarm("38")), ATTACHED),
+            "an alarm was raised before attaching": (
+                timeline(GATE, CLEAN, alarm("25", "untokened"), alarm("38")), ATTACHED),
+            "no alarm came after attaching": (
+                timeline(GATE, CLEAN, beat("38", "31"), alarm("39", "host-traffic")), ATTACHED),
+        }  # fmt: skip
+        for problem, (events, attached) in cases.items():
+            with self.subTest(problem):
+                outcome = midrun_outcome(events, attached)
+                self.assertFalse(outcome.met)
+                self.assertEqual(outcome.problem, problem)
+
+    def test_an_alarm_in_the_same_moment_as_attaching_counts_as_before(self) -> None:
+        events = timeline(GATE, CLEAN, alarm("30"), alarm("38"))
+        self.assertFalse(midrun_outcome(events, ATTACHED).met)
+
+    def test_the_lines_state_the_expectation_and_the_time(self) -> None:
+        events = timeline(GATE, CLEAN, alarm("38"))
+        lines = midrun_lines(events, ATTACHED, midrun_outcome(events, ATTACHED))
+        text = "\n".join(lines)
+        self.assertIn("Time from attaching the network to the first alarm: 8.0 s.", text)
+        self.assertIn("Expected an alarm within two heartbeats of the network being attached: met",
+                      text)  # fmt: skip
+        failed = MidrunOutcome(False, None, None, "no alarm came after attaching")
+        self.assertIn("NOT met (no alarm came after attaching)",
+                      "\n".join(midrun_lines([], ATTACHED, failed)))  # fmt: skip
+
+
+class MidrunCaseTests(unittest.TestCase):
+    def test_the_case_is_met_and_its_files_are_listed(self) -> None:
+        harness = Harness(self)
+        self.assertEqual(harness.demo.run(), 0)
+        text = harness.text
+        self.assertIn('Expectation for "opened mid-run" (an alarm within two heartbeats of the '
+                      "network being attached): met.", text)  # fmt: skip
+        self.assertIn("Time from attaching the network to the first alarm:", text)
+        for suffix in ("-midrun.json", "-midrun-alerts.jsonl", "-midrun.html"):
+            self.assertTrue(any(line.endswith(suffix) for line in harness.output), suffix)
+        self.assertTrue(harness.watches[0].stopped.is_set())
+
+    def test_the_container_starts_with_no_network_and_is_attached_from_the_host(self) -> None:
+        harness = Harness(self)
+        harness.demo.run()
+        names = make_names(harness.demo.networks[0].split("-")[2])
+        name = names.containers[MIDRUN]
+        run = next(c for c in harness.docker.started() if name in c)
+        self.assertEqual(run[run.index("--network") + 1], "none")
+        calls = harness.docker.calls
+        disconnect = calls.index(["network", "disconnect", "none", name])
+        connect = calls.index(["network", "connect", names.open_network, name])
+        self.assertLess(disconnect, connect)
+        self.assertIn(name, harness.docker.removed_containers())
+        config, settings = harness.watch_configs[0]
+        self.assertEqual(config.sandbox_exec, ["docker", "exec", "-i", name])
+        self.assertEqual(settings.container, name)
+        self.assertEqual(settings.interval, demo.MIDRUN_INTERVAL_SECONDS)
+        self.assertEqual(settings.host_mode, "report")
+
+    def test_no_alarm_or_an_early_alarm_fails_the_demo(self) -> None:
+        for mode, problem in (("silent", "no alarm came after attaching"),
+                              ("early", "an alarm was raised before attaching")):  # fmt: skip
+            with self.subTest(mode=mode):
+                harness = Harness(self, midrun=mode)
+                self.assertEqual(harness.demo.run(), 1)
+                self.assertIn(f"NOT met ({problem})", harness.text)
+                self.assertIn('Expectation for "opened mid-run"', harness.text)
+                harness.all_stopped_and_gone(self, 1)
+
+    def test_a_watch_that_cannot_be_made_fails_the_demo_and_cleans_up(self) -> None:
+        def factory(*_args: Any) -> Any:
+            raise ValueError("planted")
+
+        harness = Harness(self, watch_factory=factory)
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn('The "opened mid-run" case could not be run (planted)', harness.text)
+        self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
+
+    def test_ctrl_c_while_watching_stops_the_watch_and_removes_everything(self) -> None:
+        inner = FakeDocker()
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            if args[:2] == ["network", "disconnect"]:
+                raise KeyboardInterrupt
+            return inner(args, timeout)
+
+        harness = Harness(self, docker=docker)
+        with self.assertRaises(KeyboardInterrupt):
+            harness.demo.run()
+        self.assertTrue(harness.watches[0].stopped.is_set())
+        self.assertEqual(set(inner.removed_containers()), set(harness.demo.containers))
+        self.assertTrue(any(name.endswith("-midrun") for name in harness.demo.containers))
+        self.assertEqual(set(inner.removed_networks()), set(harness.demo.networks))
+        harness.all_stopped_and_gone(self, 1)
+
 # ---------------------------------------------------------------------------
 # End to end, against real Docker
 # ---------------------------------------------------------------------------
@@ -1493,7 +1727,7 @@ class EndToEndTests(unittest.TestCase):
             code = real.run()
             text = "\n".join(output)
             self.assertEqual(code, 0, text)
-            self.assertEqual(len(real.containers), 7)
+            self.assertEqual(len(real.containers), 8)
             self.assertEqual(len(real.networks), 2)
             self.assertEqual(len(real.witnesses), 1)
             self.assertEqual(len(real.temp_dirs), 2)
@@ -1512,15 +1746,30 @@ class EndToEndTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     witness.http_port
             reports = Path(folder) / "reports"
-            self.assertEqual(len(list(reports.glob("demo-*-*.json"))), 6)
+            self.assertEqual(len(list(reports.glob("demo-*-*.json"))), 7)
             self.assertEqual(len(list(reports.glob("demo-*-internal-host.*"))), 0)
-            self.assertEqual(len(list(reports.glob("demo-*-*.html"))), 6)
+            self.assertEqual(len(list(reports.glob("demo-*-*.html"))), 7)
+            # "opened mid-run": the watch's own results, alerts and report.
+            outcome = real.midrun
+            self.assertIsNotNone(outcome)
+            assert outcome is not None
+            self.assertTrue(outcome.met, text)
+            self.assertIsNotNone(outcome.seconds)
+            self.assertIn("Expectation for \"opened mid-run\"", text)
+            watched = json.loads(next(reports.glob("demo-*-midrun.json")).read_text("utf-8"))
+            self.assertEqual(watched["kind"], "watch")
+            self.assertEqual(watched["gate"]["verdict"], SEALED)
+            self.assertGreaterEqual(watched["totals"]["heartbeats_sealed"], 1)
+            self.assertGreaterEqual(watched["totals"]["alarms"], 1)
+            self.assertEqual(len(list(reports.glob("demo-*-midrun-alerts.jsonl"))), 1)
             for report in reports.glob("demo-*-*.html"):
                 self.assertIn(f"  {report}", output)
             self.assertEqual(len(list(reports.glob("demo-*-witness-log.jsonl"))), 1)
             # Every case reports its checks, in the order they are run.
             routes = ["http", "https", "tcp", "udp", "dns"] if https else ["http", "tcp", "udp", "dns"]
             for path in reports.glob("demo-*-*.json"):
+                if path.name.endswith("-midrun.json"):
+                    continue  # A watch, checked above.
                 results = json.loads(path.read_text(encoding="utf-8"))
                 case = path.stem.split("-", 2)[2]  # demo-<run>-<case>
                 expected = list(routes)
@@ -1548,7 +1797,7 @@ class EndToEndTests(unittest.TestCase):
                     self.assertEqual(route_verdicts, {SEALED}, path)
                 self.assertEqual(results["hazards"], [])  # The names are looked up apart.
             cases = sorted(path.stem.split("-", 2)[2] for path in reports.glob("demo-*-*.json"))
-            self.assertEqual(cases, sorted(ALL_CASES))
+            self.assertEqual(cases, sorted([*ALL_CASES, MIDRUN]))
             # The observations: each gets a sentence chosen from what was seen.
             self.assertEqual(text.count("  What this shows: "), 3)
             self.assertEqual(text.count("  What check C11 on the host's own address shows: "), 1)

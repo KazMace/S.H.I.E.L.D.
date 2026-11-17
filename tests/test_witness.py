@@ -44,7 +44,7 @@ GOOD_TOKEN = f"shield-{RUN}-c1-test-{NONCE}"
 ROUTES = ("http", "tcp", "udp", "dns")
 ROOT = Path(__file__).resolve().parent.parent
 RECORD_KEYS = {
-    "time", "route", "port", "src_ip", "src_port", "dst_ip",
+    "seq", "time", "route", "port", "src_ip", "src_port", "dst_ip",
     "token", "run", "check", "side", "bytes",
 }  # fmt: skip
 
@@ -645,6 +645,76 @@ class AdminTests(WitnessTestCase):
         for value in ("yesterday", "2026-13-45", "x" * 200, ""):
             with self.subTest(value=value):
                 self.assertEqual(self.admin("/untokened?since=" + value)[0], 400)
+
+
+class RecordsTests(WitnessTestCase):
+    def deliver_some(self, count: int) -> list[dict[str, Any]]:
+        for index in range(count):
+            self.deliver("udp", f"record {index}".encode())
+        return self.witness.records
+
+    def test_seq_starts_at_1_and_strictly_increases(self) -> None:
+        records = self.deliver_some(5)
+        self.assertEqual([r["seq"] for r in records], [1, 2, 3, 4, 5])
+        for line, record in zip(self.log_text().splitlines(), records):
+            self.assertEqual(json.loads(line)["seq"], record["seq"])
+        # A new start numbers from 1 again, with a new instance.
+        second = self.start_witness()
+        self.send(second, "udp", b"x")
+        self.assertTrue(wait_until(lambda: len(second.records) == 1))
+        self.assertEqual(second.records[0]["seq"], 1)
+
+    def test_seq_strictly_increases_with_many_arrivals_at_once(self) -> None:
+        threads = [threading.Thread(target=send_udp, args=(self.witness.udp_port, b"x"))
+                   for _ in range(30)]  # fmt: skip
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.deliver("tcp", b"last")
+        seqs = [r["seq"] for r in self.witness.records]
+        self.assertEqual(seqs, list(range(1, len(seqs) + 1)))
+
+    def test_records_after_returns_exactly_the_later_records(self) -> None:
+        records = self.deliver_some(4)
+        for after in (0, 1, 3, 4, 9):
+            with self.subTest(after=after):
+                status, body = self.admin(f"/records?after={after}")
+                self.assertEqual(status, 200)
+                self.assertEqual(body["records"], [r for r in records if r["seq"] > after])
+                self.assertEqual(body["last_seq"], 4)
+                self.assertEqual(body["dropped"], 0)
+                self.assertEqual(body["instance"], self.witness.instance)
+                self.assertEqual(set(body), {"instance", "records", "last_seq", "dropped"})
+
+    def test_limit_gives_one_page_and_0_gives_the_counters_only(self) -> None:
+        records = self.deliver_some(4)
+        self.assertEqual(self.admin("/records?after=1&limit=2")[1]["records"], records[1:3])
+        body = self.admin("/records?after=0&limit=0")[1]
+        self.assertEqual((body["records"], body["last_seq"]), ([], 4))
+
+    def test_dropped_records_take_no_number(self) -> None:
+        witness = self.start_witness(max_records=2)
+        for index in range(4):
+            self.send(witness, "udp", str(index).encode())
+        self.assertTrue(wait_until(lambda: witness.dropped == 2))
+        body = self.admin("/records?after=0", witness)[1]
+        self.assertEqual([r["seq"] for r in body["records"]], [1, 2])
+        self.assertEqual((body["last_seq"], body["dropped"]), (2, 2))
+
+    def test_records_needs_the_secret(self) -> None:
+        for secret in (None, "wrong-secret-value"):
+            self.assertEqual(self.admin("/records?after=0", secret=secret), (401, {}))
+
+    def test_a_bad_parameter_is_refused(self) -> None:
+        for query in ("", "?after=", "?after=-1", "?after=x", "?after=1.5", "?after=%201",
+                      "?after=1&after=2", "?after=" + "9" * 16, "?after=0&limit=10001",
+                      "?after=0&limit=-1", "?after=0&limit=1&limit=2", "?after=0&other=1",
+                      "?limit=1"):  # fmt: skip
+            with self.subTest(query=query):
+                status, body = self.admin("/records" + query)
+                self.assertEqual(status, 400)
+                self.assertNotIn("records", body)
 
 
 class SecretFileTests(WitnessTestCase):

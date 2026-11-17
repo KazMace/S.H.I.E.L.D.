@@ -389,6 +389,51 @@
 </table>
 </div>
 
+<h2>17 November 2026: step 6, the watch during a run</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>17 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 6. Heartbeat, tripwire and host watch</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The watch was written in <code>shield/watch.py</code>. It runs every check once, then repeats the checks at a set interval, looks at every new arrival at the Witness about once a second, and can read a Docker container's outbound traffic counters from the host.</li>
+      <li>The Witness now numbers every record, so the watch can ask for only the new ones and notice if any are missing.</li>
+      <li>Alarms and warnings are shown at once, written to a file, and can start a command the operator chooses.</li>
+      <li>Reports can now show a watch: a banner, the starting checks, a timeline and the alerts.</li>
+      <li>The demonstration gained an "opened mid-run" case: a sealed container is watched and then given a network part-way through.</li>
+      <li>Review found three ways the watch could stay quiet when it should not: a heartbeat that hangs, a host watch that never gets a usable sample, and a clean banner hiding host-watch notes. All three were fixed. Decisions D31 to D34 were recorded and three rows added to the <a href="threat-model.html">threat model</a>.</li>
+      <li>The build was cut off once by a usage limit and resumed from where it stopped.</li>
+      <li>A design hand-off for step 7 was stopped by a safety check partway through. Nothing was changed, and step 7 waits for the author's verification.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The full test suite was run again by the reviewer: 598 tests, all passed.</li>
+      <li>The reviewer ran the demonstration against real containers.</li>
+      <li>Nine faults were planted in copies of the watch, one at a time, each silencing one alarm: a test token, an unknown token, an arrival without a token, a control arriving in the wrong place, a Witness restart, dropped records, a gap in the numbering, three NOT PROVEN heartbeats in a row, and an overdue heartbeat.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>All 598 tests pass, and all nine planted faults were caught.</li>
+      <li>Opened mid-run: the watch started on a sealed container, the first heartbeat was SEALED, and 0.4 seconds after the network was attached the tripwire raised an alarm. The next heartbeat gave LEAK.</li>
+      <li>With the short interval used in the demonstration, the host watch could not compare any samples, and the watch said so with a warning, as designed.</li>
+      <li>Nothing was left behind after the run.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>The watch raises alarms but does not stop the sandbox (threat model row 31). That is step 7.</li>
+      <li>One opened route gives many alarm lines, one per check per heartbeat. A command started on each alarm would start many times.</li>
+      <li>The host watch notes traffic by default and alarms only when asked (row 30).</li>
+      <li>The full test suite now takes about ten minutes.</li>
+      <li>The reviewer ran the tests, the demonstration and the planted faults, and read the tripwire code, but did not read every changed line.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

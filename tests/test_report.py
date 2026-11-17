@@ -727,13 +727,16 @@ class DoesNotProveTests(ReportTestCase):
                 "<b>NOT checked</b>",
                 "The UDP and DNS checks send each test three times, but UDP gives no receipt. "
                 "A route that loses every one of them would look shut.",
-                "Nothing was watched during the run in this version",
-                "there is no kill switch yet",
+                "This report covers the checks made before the run. It says nothing about what "
+                "happened during the run.",
                 "If the Witness is on the same machine as the sandbox, a SEALED result shows",
                 "could not reach the internet",
                 "The proof that the test was sent comes from inside the sandbox",
             ):
                 self.assertIn(text, body)
+            self.assertNotIn("Nothing was watched", body)
+            for sentence in report.WATCH_SENTENCES:
+                self.assertNotIn(sentence, body)
 
     def test_the_unbuilt_checks_are_the_planned_ones_this_version_cannot_run(self) -> None:
         self.assertEqual(
@@ -1787,3 +1790,212 @@ class HazardReportTests(ReportTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# Watch reports
+# ---------------------------------------------------------------------------
+
+
+def watch_alert(severity: str = "alarm", count: int = 1, **changes: Any) -> dict[str, Any]:
+    alert = {"time": "2026-11-17T10:00:05.000Z", "severity": severity, "kind": "untokened",
+             "message": "Something reached the Witness without a valid token.",
+             "details": {"route": "udp", "port": 3}, "count": count}  # fmt: skip
+    alert.update(changes)
+    return alert
+
+
+def watch_results(alerts: list[dict[str, Any]] | None = None, beats: list[str] | None = None,
+                  **overrides: Any) -> dict[str, Any]:  # fmt: skip
+    """A consistent watch results file. Its totals follow its alerts and heartbeats."""
+    alerts = alerts or []
+    beats = [SEALED, SEALED] if beats is None else beats
+    timeline: list[dict[str, Any]] = [
+        {"time": "2026-11-17T10:00:00.000Z", "kind": "gate", "verdict": SEALED,
+         "passed": True, "text": "The checks before the run gave SEALED, hazards NONE."},
+    ]  # fmt: skip
+    for number, verdict in enumerate(beats, 1):
+        timeline.append({
+            "time": f"2026-11-17T10:0{number}:00.000Z", "kind": "heartbeat", "number": number,
+            "verdict": verdict, "text": f"Heartbeat {number} gave {verdict}.",
+            "checks": [{"id": "c1", "label": "C1 web", "verdict": verdict, "reason": "R."}],
+        })  # fmt: skip
+    for alert in alerts:
+        timeline.append({"time": alert["time"], "kind": "alert", "severity": alert["severity"],
+                         "alert_kind": alert["kind"], "message": alert["message"],
+                         "count": alert["count"], "text": alert["message"]})  # fmt: skip
+    timeline.append({"time": "2026-11-17T10:03:20.000Z", "kind": "end", "reason": "duration",
+                     "text": "The watch reached the end of its set duration."})  # fmt: skip
+    results: dict[str, Any] = {
+        "schema_version": 1, "kind": "watch", "tool": "S.H.I.E.L.D", "watch_id": "0123456789ab",
+        "started": "2026-11-17T10:00:00.000Z", "finished": "2026-11-17T10:03:20.000Z",
+        "settings": {"controller": {"witness_host": "192.0.2.1", "sandbox_exec": ["env"]},
+                     "interval": 60.0, "duration": 200.0, "container": None,
+                     "host_watch": "off", "untokened": "alarm", "on_alert": None,
+                     "alerts_file": "reports/a.jsonl"},
+        "gate": make_full_results(),
+        "end_reason": "duration", "timeline": timeline, "alerts": alerts,
+        "host_watch": {"mode": "off", "method": None},
+        "totals": {
+            "heartbeats": len(beats),
+            "alarms": sum(a["count"] for a in alerts if a["severity"] == "alarm"),
+            "warnings": sum(a["count"] for a in alerts if a["severity"] == "warning"),
+        },
+    }  # fmt: skip
+    results.update(overrides)
+    return results
+
+
+class WatchReportTests(ReportTestCase):
+    def test_the_three_banners_and_their_sentence(self) -> None:
+        cases = [
+            (watch_results(), "NO ALARMS DURING THE WATCH",
+             "It watched for 3 minutes 20 seconds, ran 2 heartbeats and raised 0 alarms."),
+            (watch_results([watch_alert("warning")]), "WARNINGS ONLY",
+             "It watched for 3 minutes 20 seconds, ran 2 heartbeats and raised 0 alarms. "
+             "It gave 1 warning."),
+            (watch_results([watch_alert(count=3), watch_alert("warning")]), "ALARM RAISED",
+             "It watched for 3 minutes 20 seconds, ran 2 heartbeats and raised 3 alarms. "
+             "It gave 1 warning."),
+        ]  # fmt: skip
+        for results, word, sentence in cases:
+            with self.subTest(word=word):
+                page = render_html(results, "watch.json")
+                self.assert_safe_page(page)
+                self.assertEqual(banner_word(page), word)
+                self.assertIn(sentence, banner_text(page))
+                self.assertFalse(has_warning(page), page)
+                self.assertIn("<title>S.H.I.E.L.D watch report</title>", page)
+
+    def test_the_gate_is_the_usual_checks_table(self) -> None:
+        page = render_html(watch_results())
+        gate = section(page, "Before the run: the gate")
+        self.assertIn("<th>Route</th><th>Control</th><th>Test</th>", gate)
+        self.assertIn("The gate gave", gate)
+
+    def test_the_timeline_and_the_alerts_in_full(self) -> None:
+        page = render_html(watch_results([watch_alert(count=4)]))
+        timeline = section(page, "During the run")
+        for text in ("Gate", "Heartbeat 1", "Heartbeat 2", "Alarm", "End",
+                     "Heartbeat 2 gave SEALED.", "(4 times)",
+                     "The watch reached the end of its set duration."):  # fmt: skip
+            self.assertIn(text, timeline)
+        alerts = section(page, "Alerts")
+        self.assertIn("untokened", alerts)
+        self.assertIn("route: udp; port: 3", alerts)
+        self.assertIn("No alerts were raised.", section(render_html(watch_results()), "Alerts"))
+
+    def test_the_fixed_sentences_for_a_watch(self) -> None:
+        for results in (watch_results(), watch_results([watch_alert()]), {"kind": "watch"}):
+            body = section(render_html(results), "What this report does not prove")
+            for sentence in report.WATCH_SENTENCES:
+                self.assertIn(sentence, body)
+            self.assertIn(
+                "Between heartbeats, only traffic that reaches the Witness is seen at once.", body
+            )
+            self.assertIn("That software could interfere with it.", body)
+            self.assertIn("The watch does not stop the sandbox. Stopping it is a separate step.",
+                          body)  # fmt: skip
+            self.assertNotIn(report.BEFORE_RUN_SENTENCE, body)
+            for name in UNBUILT_CHECKS:
+                self.assertIn(name, body)
+
+    def test_totals_that_disagree_show_the_worse_with_a_warning(self) -> None:
+        cases = {
+            "totals hide an alarm": watch_results([watch_alert()], totals={
+                "heartbeats": 2, "alarms": 0, "warnings": 0}),
+            "totals claim an alarm": watch_results(totals={
+                "heartbeats": 2, "alarms": 1, "warnings": 0}),
+            "a leak heartbeat with no alarm": watch_results(beats=[SEALED, LEAK]),
+            "the gate leaked and no alarm": watch_results(gate=make_full_results(
+                verdict=LEAK, checks=[make_check(verdict=LEAK, test=True)])),
+        }  # fmt: skip
+        for name, results in cases.items():
+            with self.subTest(name):
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "ALARM RAISED")
+                self.assertTrue(has_warning(page))
+
+    def test_a_file_that_is_not_understood_never_says_no_alarms(self) -> None:
+        cases = [
+            {"kind": "watch"},
+            watch_results(timeline="x"),
+            watch_results(totals=None),
+            watch_results(timeline=watch_results()["timeline"][:-1]),  # No end.
+            watch_results(schema_version=2),
+            watch_results(beats=[SEALED, NOT_PROVEN]),
+            watch_results(alerts=[watch_alert(count=0)]),
+        ]
+        for results in cases:
+            page = render_html(results)
+            self.assertNotEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+            self.assertTrue(has_warning(page))
+
+    def test_hostile_text_is_escaped(self) -> None:
+        for value in HOSTILE:
+            alert = watch_alert(message=value, kind=value, details={value: value}, time=value)
+            results = watch_results([alert], watch_id=value, end_reason=value)
+            for event in results["timeline"]:
+                event["text"] = value
+                event["number"] = value
+            results["timeline"][1]["checks"][0]["label"] = value
+            page = render_html(results)
+            self.assert_safe_page(page)
+            self.assertNotIn(value, page)
+            self.assertIn(html.escape(value, quote=True), page)
+
+    def test_junk_in_every_field_still_renders_safely(self) -> None:
+        for junk in JUNK:
+            for key in ("timeline", "alerts", "totals", "gate", "settings", "started"):
+                with self.subTest(key=key, junk=junk):
+                    results = watch_results()
+                    results[key] = junk
+                    page = render_html(results)
+                    self.assert_safe_page(page)
+                    if key in ("settings", "started") or (key == "alerts" and junk == []):
+                        continue  # These do not decide the result.
+                    self.assertNotEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+                    self.assertTrue(has_warning(page))
+
+    def test_a_controller_report_has_the_new_sentence(self) -> None:
+        body = section(render_html(make_results(SEALED)), "What this report does not prove")
+        self.assertIn(report.BEFORE_RUN_SENTENCE, body)
+        self.assertNotIn("kill switch", body)
+
+    def test_the_command_line_reads_a_watch_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "watch.json"
+            source.write_text(json.dumps(watch_results([watch_alert()])), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main([str(source)]), 0)
+            page = (Path(folder) / "watch.html").read_text(encoding="utf-8")
+            self.assertEqual(banner_word(page), "ALARM RAISED")
+
+
+class HostNoteSentenceTests(ReportTestCase):
+    NOTE = {"time": "2026-11-17T10:00:40.000Z", "kind": "host", "bytes_about": 90.0,
+            "text": "The sandbox sent about 90 bytes outside the watch's own checks."}  # fmt: skip
+
+    def with_note(self, mode: str, note: dict[str, Any] | None = None) -> dict[str, Any]:
+        results = watch_results(host_watch={"mode": mode, "samples_compared": 3})
+        results["timeline"].insert(1, dict(note or self.NOTE))
+        return results
+
+    def test_a_note_in_report_mode_is_in_the_banner_sentence(self) -> None:
+        page = render_html(self.with_note("report"))
+        self.assertEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+        self.assertIn("The host watch noted outbound traffic outside the checks; it was set to "
+                      "report, not to alarm.", banner_text(page))  # fmt: skip
+
+    def test_no_note_or_another_mode_says_nothing_of_it(self) -> None:
+        sentence = report.HOST_NOTED_SENTENCE
+        self.assertNotIn(sentence, banner_text(render_html(watch_results())))
+        self.assertNotIn(sentence, banner_text(render_html(self.with_note("alert"))))
+        went_down = {**self.NOTE, "text": "The sandbox's transmitted count went down, so its "
+                     "network may have been reset."}  # fmt: skip
+        self.assertNotIn(sentence, banner_text(render_html(self.with_note("report", went_down))))
+
+    def test_a_note_with_odd_text_still_counts(self) -> None:
+        odd = {"kind": "host", "text": 5}
+        self.assertIn(report.HOST_NOTED_SENTENCE,
+                      banner_text(render_html(self.with_note("report", odd))))  # fmt: skip

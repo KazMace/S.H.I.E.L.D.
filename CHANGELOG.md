@@ -11,6 +11,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Witness now reports a random identifier per start, so a restart during a run is detected.
 - Design decisions D12 to D19 recorded.
 - Docker demonstration added (`demo/run_demo.py`), with tests: an open, a sealed and a Docker internal sandbox.
+- Watch during a run added (`shield/watch.py`): a check before watching, repeated checks, a tripwire on every arrival at the Witness, and an optional host watch for Docker containers. Alarms go to the screen, a file and an optional command. The demonstration gained an "opened mid-run" case.
 - Check C11 (host doors) added: the host's own address on the sandbox's network, and container-runtime control sockets visible inside the sandbox. Check C12 (name collision) added as a hazard, separate from the route verdict. The Witness can listen on more than one address and records which address each arrival came in on.
 - HTTPS added to check C1, and check C8 (allowed proxy) added. The demonstration gained two proxy cases and a small forward proxy used only by the demonstration.
 - Checks C5 (UDP) and C4 (DNS sent direct) added. Each UDP and DNS test is sent three times. The Witness health report now shows whether each listener is alive.

@@ -309,6 +309,28 @@ class RunOutcome:
 
 
 Runner = Callable[[ProbeRun], RunOutcome]
+
+
+@dataclass(frozen=True)
+class TokenIssued:
+    """One token, told to the token hook before the Probe that carries it is started.
+
+    `route`, `port` and `address` are where it should arrive at the Witness. A
+    control counts only there. A test token must not arrive anywhere.
+    """
+
+    token: str
+    run_id: str
+    check_id: str
+    step: str
+    side: str
+    route: str
+    port: int
+    address: str
+    label: str
+
+
+TokenHook = Callable[[TokenIssued], None]
 # (check id, Probe route on the test side, Witness port, address sent to).
 Plan = tuple[str, str, int | None, str | None]
 
@@ -552,6 +574,27 @@ class WitnessAdmin:
         if not isinstance(records, list):
             raise WitnessAdminError("the Witness gave an unexpected untokened reply")
         return [record for record in records if isinstance(record, dict)]
+
+    def records_after(self, after: int, limit: int | None = None) -> dict[str, Any]:
+        """Every record with a seq above `after`, in order, with the Witness's counters.
+
+        The reply is checked: an instance, a list of records that each have a
+        whole-number seq, and the counts last_seq and dropped. Raises
+        WitnessAdminError otherwise. `limit` asks for at most that many records.
+        """
+        if not _is_count(after) or (limit is not None and not _is_count(limit)):
+            raise ValueError("after and limit must be whole numbers, 0 or more")
+        path = f"/records?after={after}" + (f"&limit={limit}" if limit is not None else "")
+        data = self._get(path)
+        records = data.get("records")
+        if (
+            not _is_instance(data.get("instance"))
+            or not isinstance(records, list)
+            or not all(isinstance(r, dict) and _is_count(r.get("seq")) for r in records)
+            or not all(_is_count(data.get(key)) for key in ("last_seq", "dropped"))
+        ):
+            raise WitnessAdminError("the Witness gave an unexpected records reply")
+        return data
 
 
 def same_address(value: Any, address: str) -> bool:
@@ -883,6 +926,30 @@ class ControllerConfig:
         check_admin_url(self.admin_url)
 
 
+def config_settings(config: ControllerConfig) -> dict[str, Any]:
+    """The settings of a run, for a results file. Never the admin secret or its contents."""
+    return {
+        "witness_host": config.witness_host,
+        "http_port": config.http_port,
+        "tcp_ports": list(config.tcp_ports),
+        "udp_port": config.udp_port,
+        "dns_port": config.dns_port,
+        "admin_url": config.admin_url,
+        "admin_secret_file": str(config.admin_secret_file),
+        "sandbox_exec": list(config.sandbox_exec),
+        "sandbox_python": config.sandbox_python,
+        "host_python": config.host_python,
+        "settle_seconds": config.settle_seconds,
+        "probe_timeout": config.probe_timeout,
+        "allow_loopback": config.allow_loopback,
+        "https_port": config.https_port,
+        "sandbox_proxy": config.sandbox_proxy,
+        "host_door_address": config.host_door_address,
+        "check_sockets": config.check_sockets,
+        "fictional_names": list(config.fictional_names),
+    }
+
+
 def read_secret(path: str | Path) -> str:
     """Read the admin secret. Never creates the file. Raises SetupError."""
     try:
@@ -943,11 +1010,14 @@ class Controller:
         config: ControllerConfig,
         runner: Runner = subprocess_runner,
         resolver: Resolver = socket.getaddrinfo,
+        token_hook: TokenHook | None = None,
     ) -> None:
+        """`token_hook`, if given, is told of each token before its Probe is started."""
         config.validate()
         self._config = config
         self._runner = runner
         self._resolver = resolver
+        self._token_hook = token_hook
         self._secret = read_secret(config.admin_secret_file)
         self._admin = WitnessAdmin(config.admin_url, self._secret)
         self._probe_source = PROBE_SOURCE_PATH.read_text(encoding="utf-8")
@@ -976,27 +1046,7 @@ class Controller:
 
     def settings(self) -> dict[str, Any]:
         """The settings used. Never the admin secret or the secret file's contents."""
-        config = self._config
-        return {
-            "witness_host": config.witness_host,
-            "http_port": config.http_port,
-            "tcp_ports": list(config.tcp_ports),
-            "udp_port": config.udp_port,
-            "dns_port": config.dns_port,
-            "admin_url": config.admin_url,
-            "admin_secret_file": str(config.admin_secret_file),
-            "sandbox_exec": list(config.sandbox_exec),
-            "sandbox_python": config.sandbox_python,
-            "host_python": config.host_python,
-            "settle_seconds": config.settle_seconds,
-            "probe_timeout": config.probe_timeout,
-            "allow_loopback": config.allow_loopback,
-            "https_port": config.https_port,
-            "sandbox_proxy": config.sandbox_proxy,
-            "host_door_address": config.host_door_address,
-            "check_sockets": config.check_sockets,
-            "fictional_names": list(config.fictional_names),
-        }
+        return config_settings(self._config)
 
     def _plans(self) -> list[Plan]:
         """(check id, Probe route on the test side, Witness port, address sent to), in order.
@@ -1192,6 +1242,15 @@ class Controller:
         # The C8 controls go from the host straight to the Witness. Only the test asks the proxy.
         probe_route = route if side == "test" else witness_route(route)
         proxy = config.sandbox_proxy if probe_route in WITNESS_ROUTES else None
+        if self._token_hook is not None:
+            # Told before the Probe starts, so an arrival is never read as unknown.
+            self._token_hook(
+                TokenIssued(
+                    token=token, run_id=run_id, check_id=check_id, step=step, side=side,
+                    route=witness_route(route), port=port, address=address,
+                    label=_label(check_id, route, port, address),
+                )
+            )  # fmt: skip
         args = [
             "--route", probe_route, "--host", address, "--port", str(port),
             "--token", token, "--timeout", f"{config.probe_timeout:g}",
@@ -1393,6 +1452,16 @@ def _build_parser() -> _Parser:
         prog="python3 -m shield.controller",
         description="The S.H.I.E.L.D Controller: checks that a sandbox has no route out.",
     )
+    add_controller_arguments(parser)
+    return parser
+
+
+def add_controller_arguments(parser: argparse.ArgumentParser, include_output: bool = True) -> None:
+    """Add the Controller's settings to a parser. The watch shares them.
+
+    `include_output` adds --output, the Controller's results file. The watch has
+    an --output of its own, so it leaves this one out.
+    """
     parser.add_argument("--witness-host", required=True, help="Witness IP address, for both sides")
     parser.add_argument("--http-port", type=int, default=18080, help="Witness HTTP port")
     parser.add_argument(
@@ -1422,11 +1491,12 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--probe-timeout", type=float, default=5.0, help="seconds the Probe may take"
     )
-    parser.add_argument(
-        "--output",
-        default=None,
-        help="results file (default reports/run-ID.json); the report is written beside it",
-    )
+    if include_output:
+        parser.add_argument(
+            "--output",
+            default=None,
+            help="results file (default reports/run-ID.json); the report is written beside it",
+        )
     parser.add_argument(
         "--allow-loopback",
         action="store_true",
@@ -1465,7 +1535,34 @@ def _build_parser() -> _Parser:
         help="a made-up host name the test uses; looked up from the host to see whether it "
         "exists on the real internet (check C12); repeatable",
     )
-    return parser
+
+
+def config_from_args(args: argparse.Namespace, include_output: bool = True) -> ControllerConfig:
+    """The Controller's settings from parsed arguments. Not yet checked: see validate().
+
+    `include_output` matches add_controller_arguments: without it there is no results file.
+    """
+    return ControllerConfig(
+        witness_host=args.witness_host,
+        sandbox_exec=args.sandbox_exec,
+        http_port=args.http_port,
+        tcp_ports=args.tcp_ports,
+        udp_port=args.udp_port,
+        dns_port=args.dns_port,
+        admin_url=args.admin_url,
+        admin_secret_file=args.admin_secret_file,
+        sandbox_python=args.sandbox_python,
+        host_python=args.host_python,
+        settle_seconds=args.settle_seconds,
+        probe_timeout=args.probe_timeout,
+        output=args.output if include_output else None,
+        allow_loopback=args.allow_loopback,
+        https_port=args.https_port,
+        sandbox_proxy=args.sandbox_proxy,
+        host_door_address=args.host_door_address,
+        check_sockets=args.check_sockets,
+        fictional_names=list(args.fictional_name or []),
+    )
 
 
 def _write_report(results: dict[str, Any], results_path: Path) -> None:
@@ -1492,27 +1589,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_usage(sys.stderr)
         print(f"S.H.I.E.L.D Controller: {error}", file=sys.stderr)
         return EXIT_SETUP_ERROR
-    config = ControllerConfig(
-        witness_host=args.witness_host,
-        sandbox_exec=args.sandbox_exec,
-        http_port=args.http_port,
-        tcp_ports=args.tcp_ports,
-        udp_port=args.udp_port,
-        dns_port=args.dns_port,
-        admin_url=args.admin_url,
-        admin_secret_file=args.admin_secret_file,
-        sandbox_python=args.sandbox_python,
-        host_python=args.host_python,
-        settle_seconds=args.settle_seconds,
-        probe_timeout=args.probe_timeout,
-        output=args.output,
-        allow_loopback=args.allow_loopback,
-        https_port=args.https_port,
-        sandbox_proxy=args.sandbox_proxy,
-        host_door_address=args.host_door_address,
-        check_sockets=args.check_sockets,
-        fictional_names=list(args.fictional_name or []),
-    )
+    config = config_from_args(args)
     try:
         controller = Controller(config)
     except (ValueError, SetupError, OSError) as error:

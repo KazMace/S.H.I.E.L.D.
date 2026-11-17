@@ -1,0 +1,1115 @@
+"""Tests for the S.H.I.E.L.D watch.
+
+Most tests use fakes for the clock, the Controller, the Witness admin API and
+Docker, so nothing waits for real. A fake sleep moves the fake clock on and
+runs whatever a test has planned for that moment. A few tests run a real
+Witness on 127.0.0.1 with the real Controller and a short interval.
+"""
+
+import contextlib
+import io
+import json
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Callable
+from unittest import mock
+
+from shield import watch as watch_module
+from shield.controller import (
+    FOUND,
+    LEAK,
+    NO_HAZARD,
+    NOT_PROVEN,
+    SEALED,
+    ControllerConfig,
+    ProbeRun,
+    RunOutcome,
+    TokenIssued,
+    WitnessAdmin,
+    WitnessAdminError,
+    read_secret,
+    subprocess_runner,
+)
+from shield.report import render_html
+from shield.watch import (
+    ALARM,
+    WARNING,
+    CommandResult,
+    Watch,
+    WatchSettings,
+    container_state,
+    heartbeat_summary,
+    install_signal_handlers,
+    main,
+    parse_net_io,
+    restore_signal_handlers,
+    run_alert_command,
+    run_inline,
+    transmitted_bytes,
+)
+from shield.witness import Witness, WitnessConfig, make_token, new_run_id
+from tests.test_controller import UNSHARE_SKIP, unshare_works
+
+HOST = "192.0.2.10"  # The fake Witness address. Nothing is ever sent to it.
+INSTANCE = "0123456789abcdef"
+SECRET = "a-secret-that-must-never-be-written"
+LABELS = ("C1 web", "C2 TCP port 2")
+ROUTES = {"C1 web": ("http", 1), "C2 TCP port 2": ("tcp", 2)}
+
+
+# ---------------------------------------------------------------------------
+# Fakes
+# ---------------------------------------------------------------------------
+
+
+class FakeClock:
+    """A clock that only moves when the watch sleeps. Plans run when their time comes."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.plans: list[tuple[float, Callable[[], None]]] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def at(self, moment: float, action: Callable[[], None]) -> None:
+        self.plans.append((moment, action))
+        self.plans.sort(key=lambda plan: plan[0])
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        while self.plans and self.plans[0][0] <= self.now:
+            _, action = self.plans.pop(0)
+            action()
+
+
+class FakeAdmin:
+    """Stands in for the Witness admin API's /records."""
+
+    def __init__(self, clock: FakeClock) -> None:
+        self.clock = clock
+        self.instance = INSTANCE
+        self.records: list[dict[str, Any]] = []
+        self.last_seq = 0
+        self.dropped = 0
+        self.down = False
+        self.calls = 0
+
+    def add(self, token: str | None, route: str = "http", port: int = 1, dst_ip: str = HOST,
+            skip: int = 0) -> dict[str, Any]:  # fmt: skip
+        self.last_seq += 1 + skip
+        record = {
+            "seq": self.last_seq, "time": f"t{self.clock.now}", "route": route, "port": port,
+            "src_ip": "192.0.2.99", "src_port": 5, "dst_ip": dst_ip, "token": token,
+        }  # fmt: skip
+        self.records.append(record)
+        return record
+
+    def restart(self) -> None:
+        self.instance = "fedcba9876543210"
+        self.records, self.last_seq, self.dropped = [], 0, 0
+
+    def records_after(self, after: int, limit: int | None = None) -> dict[str, Any]:
+        self.calls += 1
+        if self.down:
+            raise WitnessAdminError("could not reach the Witness admin API (planted)")
+        found = [r for r in self.records if r["seq"] > after][: 10000 if limit is None else limit]
+        return {"instance": self.instance, "records": [dict(r) for r in found],
+                "last_seq": self.last_seq, "dropped": self.dropped}  # fmt: skip
+
+
+class FakeController:
+    """Gives scripted verdicts, one list per run (the gate first), and issues real tokens.
+
+    Each token goes to the hook before `on_token` is told, as the real Controller
+    tells its hook before it starts the Probe. `seconds` is how long each run takes
+    on the fake clock.
+    """
+
+    def __init__(self, clock: FakeClock, script: list[Any], seconds: float = 0.0) -> None:
+        self.clock = clock
+        self.script = list(script)
+        self.seconds = seconds
+        self.calls: list[tuple[float, ControllerConfig]] = []
+        self.issued: list[TokenIssued] = []
+        self.on_token: Callable[[TokenIssued], None] | None = None
+        self.durations: list[float] = []  # Per run, before falling back to `seconds`.
+
+    def __call__(self, config: ControllerConfig, hook: Callable[[TokenIssued], None]) -> dict:
+        self.calls.append((self.clock.now, config))
+        entry = self.script.pop(0) if len(self.script) > 1 else self.script[0]
+        if isinstance(entry, BaseException):
+            raise entry
+        verdicts, hazards = entry if isinstance(entry, tuple) else (entry, NO_HAZARD)
+        run_id = new_run_id()
+        checks = []
+        for label, verdict in zip(LABELS, verdicts):
+            route, port = ROUTES[label]
+            tokens = {}
+            for step in ("control_a", "test", "control_b"):
+                side = "test" if step == "test" else "control"
+                token = make_token(run_id, "c1", side)
+                issued = TokenIssued(token, run_id, "c1", step, side, route, port, HOST, label)
+                hook(issued)
+                self.issued.append(issued)
+                if self.on_token is not None:
+                    self.on_token(issued)
+                tokens[step] = token
+            checks.append({"id": "c1", "route": route, "port": port, "label": label,
+                           "verdict": verdict, "reason": f"Reason {verdict}.", "tokens": tokens,
+                           "sends": {"big": "x" * 50}})  # fmt: skip
+        self.clock.now += self.durations.pop(0) if self.durations else self.seconds
+        if LEAK in verdicts:
+            overall = LEAK
+        elif all(v == SEALED for v in verdicts):
+            overall = SEALED
+        else:
+            overall = NOT_PROVEN
+        return {"schema_version": 1, "run_id": run_id, "verdict": overall, "checks": checks,
+                "hazards": [], "hazard_status": hazards}  # fmt: skip
+
+
+class FakeDocker:
+    """Answers docker inspect and docker stats from scripted values."""
+
+    def __init__(self, transmitted: list[float | None] | None = None,
+                 running: list[str] | None = None) -> None:  # fmt: skip
+        self.transmitted = list(transmitted or [0.0])
+        self.running = list(running or ["true"])
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], timeout: float) -> CommandResult:
+        assert timeout > 0
+        self.calls.append(list(args))
+        if args[0] == "inspect":
+            state = self.running.pop(0) if len(self.running) > 1 else self.running[0]
+            if state == "gone":
+                return CommandResult(1, "", "Error: No such object: box")
+            return CommandResult(0, state + "\n", "")
+        value = self.transmitted.pop(0) if len(self.transmitted) > 1 else self.transmitted[0]
+        if value is None:
+            return CommandResult(1, "", "cannot read")
+        return CommandResult(0, f"0B / {value:g}B\n", "")
+
+
+def sealed(count: int = 2) -> list[str]:
+    return [SEALED] * count
+
+
+class WatchTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name)
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        self.lines: list[str] = []
+        self.alert_calls: list[tuple[list[str], str, float]] = []
+
+    def alert_runner(self, argv: list[str], payload: str, timeout: float) -> tuple[int, None]:
+        self.alert_calls.append((argv, payload, timeout))
+        return 0, None
+
+    def make(self, script: list[Any] | None = None, seconds: float = 0.0,
+             docker: FakeDocker | None = None, **settings: Any) -> Watch:  # fmt: skip
+        values: dict[str, Any] = {
+            "interval": 10.0, "duration": 35.0, "output": self.tmp / "watch.json",
+            "alerts_file": self.tmp / "alerts.jsonl",
+        }  # fmt: skip
+        values.update(settings)
+        self.controller = FakeController(self.clock, script or [sealed()], seconds)
+        config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"],
+                                  fictional_names=["made-up.example"])  # fmt: skip
+        self.docker = docker or FakeDocker()
+        return Watch(
+            config, WatchSettings(**values), self.admin, secret=SECRET,
+            controller_runner=self.controller, clock=self.clock, sleep=self.clock.sleep,
+            docker=self.docker, alert_runner=self.alert_runner, spawn=run_inline,
+            out=self.lines.append, watch_id="0123456789ab",
+        )  # fmt: skip
+
+    def alerts(self, watch: Watch, kind: str | None = None) -> list[dict[str, Any]]:
+        assert watch.results is not None
+        return [a for a in watch.results["alerts"] if kind is None or a["kind"] == kind]
+
+    def kinds(self, watch: Watch) -> list[str]:
+        return [a["kind"] for a in self.alerts(watch)]
+
+
+# ---------------------------------------------------------------------------
+# The gate
+# ---------------------------------------------------------------------------
+
+
+class GateTests(WatchTestCase):
+    def test_a_gate_that_does_not_pass_stops_before_watching(self) -> None:
+        cases = {
+            "leak": ([LEAK, SEALED], 1),
+            "not proven": ([NOT_PROVEN, SEALED], 2),
+            "hazard": ((sealed(), FOUND), 2),
+        }
+        for name, (entry, code) in cases.items():
+            with self.subTest(name):
+                self.clock.now = 0.0
+                watch = self.make([entry])
+                self.assertEqual(watch.run(), code)
+                self.assertEqual(len(self.controller.calls), 1)  # No heartbeat.
+                self.assertIsNone(watch.results)
+                self.assertFalse((self.tmp / "watch.json").exists())
+                gate = json.loads((self.tmp / "watch-gate.json").read_text(encoding="utf-8"))
+                self.assertEqual(gate["run_id"], self.controller.issued[0].run_id)
+                self.assertTrue((self.tmp / "watch-gate.html").is_file())
+                self.assertIn("The watch does not start.", "\n".join(self.lines))
+
+    def test_watch_anyway_records_the_gate_and_alarms_at_once(self) -> None:
+        watch = self.make([[LEAK, SEALED], sealed()], watch_anyway=True)
+        self.assertEqual(watch.run(), 1)
+        assert watch.results is not None
+        self.assertEqual(watch.results["gate"]["verdict"], LEAK)
+        self.assertEqual(self.kinds(watch)[0], "gate-not-passed")
+        first = watch.results["timeline"]
+        self.assertEqual([e["kind"] for e in first[:2]], ["gate", "alert"])
+        self.assertIs(first[0]["passed"], False)
+        self.assertGreater(watch.results["totals"]["heartbeats"], 0)
+
+    def test_heartbeats_do_not_repeat_the_name_check(self) -> None:
+        watch = self.make()
+        watch.run()
+        gate_config = self.controller.calls[0][1]
+        self.assertEqual(gate_config.fictional_names, ["made-up.example"])
+        for _, config in self.controller.calls[1:]:
+            self.assertEqual(config.fictional_names, [])
+            self.assertIsNone(config.output)
+
+    def test_a_setting_error_in_the_gate_exits_3(self) -> None:
+        watch = self.make([ValueError("planted")])
+        self.assertEqual(watch.run(), 3)
+
+
+# ---------------------------------------------------------------------------
+# The heartbeat
+# ---------------------------------------------------------------------------
+
+
+class HeartbeatTests(WatchTestCase):
+    def test_the_schedule(self) -> None:
+        watch = self.make(interval=10.0, duration=35.0)
+        self.assertEqual(watch.run(), 0)
+        self.assertEqual([moment for moment, _ in self.controller.calls], [0.0, 10.0, 20.0, 30.0])
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["heartbeats"], 3)
+        self.assertEqual(watch.results["end_reason"], "duration")
+
+    def test_a_slow_heartbeat_is_followed_at_once_by_the_next_never_overlapping(self) -> None:
+        watch = self.make(seconds=12.0, interval=10.0, duration=40.0)
+        watch.run()
+        starts = [moment for moment, _ in self.controller.calls]
+        for earlier, later in zip(starts, starts[1:]):
+            self.assertGreaterEqual(later - earlier, 12.0)
+
+    def test_a_leak_heartbeat_alarms(self) -> None:
+        watch = self.make([sealed(), sealed(), [SEALED, LEAK], sealed()])
+        self.assertEqual(watch.run(), 1)
+        leaks = self.alerts(watch, "heartbeat-leak")
+        self.assertEqual(len(leaks), 1)
+        self.assertEqual(leaks[0]["details"]["label"], "C2 TCP port 2")
+        self.assertIn("ALARM: A heartbeat check found a route out of the sandbox.", self.lines)
+
+    def test_one_not_proven_warns_and_three_in_a_row_alarm(self) -> None:
+        watch = self.make([sealed(), [NOT_PROVEN, SEALED], sealed()], duration=15.0)
+        self.assertEqual(watch.run(), 2)
+        self.assertEqual(self.kinds(watch), ["heartbeat-not-proven"])
+        self.assertTrue(any(line.startswith("WARNING: ") for line in self.lines))
+
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        np = [NOT_PROVEN, SEALED]
+        watch = self.make([sealed(), np, np, np, sealed()], duration=45.0)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch).count("heartbeat-streak"), 1)
+        streak = self.alerts(watch, "heartbeat-streak")[0]
+        self.assertIn("can no longer vouch for the sandbox", streak["message"])
+
+    def test_a_sealed_heartbeat_resets_the_count(self) -> None:
+        np = [NOT_PROVEN, SEALED]
+        watch = self.make([sealed(), np, np, sealed(), np, np, sealed()], duration=65.0)
+        self.assertEqual(watch.run(), 2)
+        self.assertNotIn("heartbeat-streak", self.kinds(watch))
+
+    def test_a_heartbeat_that_cannot_run_warns_and_counts_towards_the_streak(self) -> None:
+        error = RuntimeError("planted")
+        watch = self.make([sealed(), error, error, error], duration=35.0)
+        self.assertEqual(watch.run(), 1)
+        self.assertIn("heartbeat-failed", self.kinds(watch))
+        self.assertIn("heartbeat-streak", self.kinds(watch))
+
+    def test_each_heartbeat_is_kept_small(self) -> None:
+        watch = self.make()
+        watch.run()
+        assert watch.results is not None
+        beats = [e for e in watch.results["timeline"] if e["kind"] == "heartbeat"]
+        self.assertEqual(len(beats), 3)
+        for beat in beats:
+            self.assertEqual(beat["verdict"], SEALED)
+            self.assertEqual([set(c) for c in beat["checks"]],
+                             [{"id", "label", "verdict", "reason"}] * 2)  # fmt: skip
+            self.assertNotIn("sends", json.dumps(beat))
+        self.assertEqual(set(heartbeat_summary({})), {"run_id", "verdict", "checks"})
+
+
+# ---------------------------------------------------------------------------
+# The tripwire
+# ---------------------------------------------------------------------------
+
+
+class TripwireTests(WatchTestCase):
+    def run_with(self, plan: Callable[[], None], at: float = 3.0, **settings: Any) -> Watch:
+        watch = self.make(duration=8.0, **settings)
+        self.clock.at(at, plan)
+        watch.run()
+        return watch
+
+    def control(self) -> TokenIssued:
+        return next(t for t in self.controller.issued if t.side == "control")
+
+    def test_records_from_before_the_watch_are_not_its_business(self) -> None:
+        self.admin.add(None)
+        self.admin.add(make_token(new_run_id(), "c1", "test"))
+        watch = self.make(duration=5.0)
+        self.assertEqual(watch.run(), 0)
+        self.assertEqual(self.kinds(watch), [])
+
+    def test_its_own_control_where_it_was_sent_is_expected(self) -> None:
+        def plan() -> None:
+            issued = self.control()
+            self.admin.add(issued.token, issued.route, issued.port, issued.address)
+
+        watch = self.run_with(plan)
+        self.assertEqual(watch.exit_code, 0)
+        self.assertEqual(self.kinds(watch), [])
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 1)
+
+    def test_its_own_control_anywhere_else_alarms(self) -> None:
+        for change in ({"route": "tcp"}, {"port": 9}, {"dst_ip": "192.0.2.77"}, {"dst_ip": None}):
+            with self.subTest(change=change):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+
+                def plan() -> None:
+                    issued = self.control()
+                    where = {"route": issued.route, "port": issued.port,
+                             "dst_ip": issued.address, **change}  # fmt: skip
+                    self.admin.add(issued.token, **where)
+
+                watch = self.run_with(plan)
+                self.assertEqual(self.kinds(watch), ["control-elsewhere"])
+                self.assertEqual(watch.exit_code, 1)
+
+    def test_a_test_token_of_any_run_anywhere_alarms(self) -> None:
+        def plan() -> None:
+            tests = [t for t in self.controller.issued if t.side == "test"]
+            self.admin.add(tests[0].token, "udp", 3)  # The gate's, on another route.
+            self.admin.add(tests[-1].token)  # A heartbeat's.
+
+        watch = self.make(duration=15.0)
+        self.clock.at(12.0, plan)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["test-token", "test-token"])
+        alarm = self.alerts(watch)[0]
+        self.assertEqual(alarm["message"],
+                         "A test sent from inside the sandbox reached the Witness.")  # fmt: skip
+        self.assertEqual(alarm["details"]["route"], "udp")
+
+    def test_a_token_this_watch_did_not_issue_alarms(self) -> None:
+        def plan() -> None:
+            self.admin.add(make_token(new_run_id(), "c1", "control"))
+            # A run id of this watch, but a token it never issued.
+            self.admin.add(make_token(self.control().run_id, "c1", "control"))
+
+        watch = self.run_with(plan)
+        self.assertEqual(self.kinds(watch), ["unknown-token", "unknown-token"])
+        self.assertEqual(self.alerts(watch)[0]["message"],
+                         "A token from an unknown run reached the Witness.")  # fmt: skip
+
+    def test_an_arrival_with_no_valid_token_alarms_or_warns_as_set(self) -> None:
+        for setting, severity, code in ((ALARM, ALARM, 1), (WARNING, WARNING, 2)):
+            with self.subTest(setting=setting):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                watch = self.run_with(lambda: self.admin.add(None), untokened=setting)
+                self.assertEqual(self.kinds(watch), ["untokened"])
+                self.assertEqual(self.alerts(watch)[0]["severity"], severity)
+                self.assertEqual(watch.exit_code, code)
+        watch = self.run_with(lambda: self.admin.add("shield-not-a-real-token"))
+        self.assertEqual(self.kinds(watch), ["untokened"])
+
+    def test_signs_that_arrivals_were_missed_alarm(self) -> None:
+        def own_control_after_a_gap() -> None:
+            issued = self.control()
+            self.admin.add(issued.token, issued.route, issued.port, issued.address, skip=2)
+
+        cases: dict[str, Callable[[], None]] = {
+            "witness-restarted": lambda: self.admin.restart(),
+            "witness-gap": own_control_after_a_gap,
+            "witness-dropped": lambda: setattr(self.admin, "dropped", 1),
+        }
+        for kind, plan in cases.items():
+            with self.subTest(kind=kind):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                watch = self.run_with(plan)
+                self.assertEqual(self.kinds(watch), [kind])
+                self.assertEqual(watch.exit_code, 1)
+
+    def test_a_restarted_witness_is_read_from_its_first_record(self) -> None:
+        def plan() -> None:
+            self.admin.restart()
+            self.admin.add(None)
+
+        watch = self.run_with(plan)
+        self.assertEqual(self.kinds(watch), ["witness-restarted", "untokened"])
+
+    def test_the_numbers_going_backwards_alarms(self) -> None:
+        self.admin.add(None)  # Before the watch: seq 1.
+
+        def plan() -> None:
+            self.admin.records, self.admin.last_seq = [], 0  # Same instance, fewer records.
+
+        watch = self.run_with(plan)
+        self.assertEqual(self.kinds(watch), ["witness-gap"])
+
+    def test_a_witness_silent_for_more_than_10_seconds_alarms(self) -> None:
+        def down() -> None:
+            self.admin.down = True
+
+        def up() -> None:
+            self.admin.down = False
+
+        watch = self.make(duration=30.0)
+        self.clock.at(2.0, down)
+        self.clock.at(15.0, up)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["witness-silent"])
+        assert watch.results is not None
+        texts = [e.get("text") for e in watch.results["timeline"]]
+        self.assertIn("The Witness answers again.", texts)
+
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.make(duration=30.0)
+        self.clock.at(2.0, down)
+        self.clock.at(10.0, up)  # Silent for 9 seconds or less: not an alarm.
+        self.assertEqual(watch.run(), 0)
+
+    def test_many_records_are_read_in_pages_without_a_gap(self) -> None:
+        def plan() -> None:
+            issued = self.control()
+            for _ in range(25):
+                self.admin.add(issued.token, issued.route, issued.port, issued.address)
+
+        original = FakeAdmin.records_after
+
+        def paged(admin: FakeAdmin, after: int, limit: int | None = None) -> dict[str, Any]:
+            return original(admin, after, 4 if limit is None else limit)
+
+        with mock.patch.object(FakeAdmin, "records_after", paged):
+            watch = self.run_with(plan)
+        self.assertEqual(self.kinds(watch), [])
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 25)
+
+    def test_a_late_arrival_is_seen_by_the_last_poll(self) -> None:
+        watch = self.make(duration=None)
+
+        def plan() -> None:
+            self.admin.add(None)
+            watch.request_stop()
+
+        self.clock.at(4.5, plan)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["untokened"])
+
+
+class TokenRegistrationTests(WatchTestCase):
+    def test_a_token_registered_before_its_probe_starts_is_never_unknown(self) -> None:
+        # The fake Controller puts each arrival at the Witness straight after the hook,
+        # as fast as a Probe could. None may be read as unknown.
+        watch = self.make(duration=25.0)
+
+        def arrive(issued: TokenIssued) -> None:
+            self.assertIsNotNone(watch._issued(issued.token))
+            self.admin.add(issued.token, issued.route, issued.port, issued.address)
+
+        self.controller.on_token = arrive
+        self.assertEqual(watch.run(), 1, self.lines)
+        # Every test token is a test token, never an unknown one. Every control is expected.
+        self.assertEqual(set(self.kinds(watch)), {"test-token"})
+        assert watch.results is not None
+        controls = sum(1 for issued in self.controller.issued if issued.side == "control")
+        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], controls)
+
+
+# ---------------------------------------------------------------------------
+# The host watch
+# ---------------------------------------------------------------------------
+
+
+class HostWatchTests(WatchTestCase):
+    def test_reading_the_counters(self) -> None:
+        self.assertEqual(parse_net_io("1.1kB / 126B"), 126.0)
+        self.assertEqual(parse_net_io("0B / 2.5MB"), 2.5e6)
+        self.assertEqual(parse_net_io("3KiB / 1GiB"), 1024**3)
+        for bad in ("", "--", "1kB", "1kB / 2XB", "a / b"):
+            self.assertIsNone(parse_net_io(bad), bad)
+        docker = FakeDocker([42.0])
+        self.assertEqual(transmitted_bytes(docker, "box"), 42.0)
+        self.assertEqual(docker.calls[-1][:3], ["stats", "--no-stream", "--format"])
+        self.assertEqual(container_state(FakeDocker(running=["true"]), "box"), "running")
+        self.assertEqual(container_state(FakeDocker(running=["false"]), "box"), "stopped")
+        self.assertEqual(container_state(FakeDocker(running=["gone"]), "box"), "stopped")
+        self.assertEqual(container_state(FakeDocker(running=["what"]), "box"), "unknown")
+
+    def test_nothing_is_ever_run_inside_the_sandbox(self) -> None:
+        watch = self.make(docker=FakeDocker([0.0, 5.0, 9.0]), container="box", duration=30.0)
+        watch.run()
+        for call in self.docker.calls:
+            self.assertIn(call[0], ("inspect", "stats"))
+            self.assertNotIn("exec", call)
+
+    def run_host(self, mode: str, values: list[float | None], **settings: Any) -> Watch:
+        # Interval 60: the gate's window ends at 0, so samples from 10 seconds on are outside.
+        watch = self.make(docker=FakeDocker(values), container="box", host_watch=mode,
+                          interval=60.0, duration=31.0, **settings)  # fmt: skip
+        watch.run()
+        return watch
+
+    def test_traffic_outside_the_heartbeats_is_a_note_in_report_mode(self) -> None:
+        watch = self.run_host("report", [0.0, 0.0, 0.0, 100.0, 100.0, 100.0, 100.0])
+        self.assertEqual(watch.exit_code, 0)
+        assert watch.results is not None
+        notes = [e for e in watch.results["timeline"] if e["kind"] == "host"]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("outside the watch's own checks", notes[0]["text"])
+        self.assertEqual(len(watch.results["host_watch"]["samples"]), 7)
+
+    def test_traffic_outside_the_heartbeats_alarms_in_alert_mode(self) -> None:
+        watch = self.run_host("alert", [0.0, 0.0, 0.0, 100.0, 100.0, 100.0, 100.0])
+        self.assertEqual(self.kinds(watch), ["host-traffic"])
+        self.assertEqual(self.alerts(watch)[0]["message"],
+                         "The sandbox sent traffic outside the watch's own checks.")  # fmt: skip
+
+    def test_traffic_inside_a_heartbeat_window_is_expected(self) -> None:
+        # Samples at 0 and 5 are in the gate's window and its margin. Only they change.
+        watch = self.run_host("alert", [0.0, 500.0, 900.0, 900.0, 900.0, 900.0, 900.0])
+        self.assertEqual(self.kinds(watch), [])
+        assert watch.results is not None
+        samples = watch.results["host_watch"]["samples"]
+        self.assertEqual([s["inside_heartbeat"] for s in samples[:3]], [True, True, False])
+
+    def test_a_heartbeat_window_covers_its_whole_run_and_a_margin(self) -> None:
+        # A heartbeat at 20 that takes 6 seconds: samples from 15 to 30 are inside.
+        watch = self.make(docker=FakeDocker([0.0, 0.0, 0.0, 50.0, 80.0, 90.0, 90.0, 90.0]),
+                          container="box", host_watch="alert", interval=20.0, duration=36.0,
+                          seconds=6.0)  # fmt: skip
+        watch.run()
+        # No change was seen outside a window. Nothing could be compared, which is said.
+        self.assertEqual(self.kinds(watch), ["host-watch-blind"])
+
+    def test_counters_that_cannot_be_read_warn_once_and_the_watch_carries_on(self) -> None:
+        watch = self.run_host("report", [None])
+        self.assertEqual(self.kinds(watch), ["host-unreadable", "host-watch-blind"])
+        self.assertEqual(watch.exit_code, 2)
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["heartbeats"], 0)
+        self.assertEqual(watch.results["end_reason"], "duration")
+
+    def test_off_reads_no_counters_but_still_ends_when_the_container_stops(self) -> None:
+        docker = FakeDocker([7.0], running=["true", "true", "gone"])
+        watch = self.make(docker=docker, container="box", host_watch="off", duration=None)
+        self.assertEqual(watch.run(), 0)
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "container stopped")
+        self.assertFalse(any(call[0] == "stats" for call in docker.calls))
+        self.assertEqual(watch.results["timeline"][-1]["kind"], "end")
+
+    def test_the_container_stopping_ends_the_watch_normally(self) -> None:
+        docker = FakeDocker([0.0], running=["true", "false"])
+        watch = self.make(docker=docker, container="box", duration=None)
+        self.assertEqual(watch.run(), 2)  # It stopped before any sample could be compared.
+        self.assertEqual(self.kinds(watch), ["host-watch-blind"])
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "container stopped")
+        self.assertIn("The sandbox container is no longer running.", "\n".join(self.lines))
+
+    def test_the_default_mode(self) -> None:
+        self.assertEqual(WatchSettings(container="box").host_mode, "report")
+        self.assertEqual(WatchSettings().host_mode, "off")
+        with self.assertRaises(ValueError):
+            WatchSettings(host_watch="alert").validate()
+
+
+class OverdueTests(WatchTestCase):
+    """With the default settings a heartbeat is allowed 4 x 3 x (5 + 10 + 3) + 30 = 246 seconds.
+
+    Overdue means not finished within the interval plus that: 10 + 246 = 256 seconds.
+    """
+
+    def test_the_allowance_is_the_sum_of_the_time_limits_and_waits_plus_a_margin(self) -> None:
+        config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"])
+        self.assertEqual(watch_module.heartbeat_allowance(config), 4 * 3 * 18 + 30)
+        more = ControllerConfig(witness_host=HOST, sandbox_exec=["env"], https_port=1,
+                                check_sockets=True, sandbox_proxy="192.0.2.2:3128")  # fmt: skip
+        self.assertEqual(watch_module.heartbeat_allowance(more), 7 * 3 * 18 + 15 + 30)
+
+    def test_one_overdue_heartbeat_warns_once_and_two_in_a_row_alarm(self) -> None:
+        watch = self.make(duration=700.0)
+        self.controller.durations = [0.0, 300.0, 300.0]
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["heartbeat-overdue", "heartbeat-overdue-streak"])
+        self.assertEqual(self.alerts(watch)[0]["severity"], WARNING)
+        self.assertEqual(self.alerts(watch)[1]["severity"], ALARM)
+
+    def test_a_heartbeat_in_time_resets_the_count(self) -> None:
+        watch = self.make(duration=700.0)
+        self.controller.durations = [0.0, 300.0, 1.0, 300.0]
+        self.assertEqual(watch.run(), 2)
+        self.assertEqual(self.kinds(watch), ["heartbeat-overdue", "heartbeat-overdue"])
+
+    def test_a_heartbeat_in_time_raises_nothing(self) -> None:
+        watch = self.make(duration=300.0)
+        self.controller.durations = [0.0, 250.0]
+        self.assertEqual(watch.run(), 0)
+
+    def test_a_heartbeat_that_never_ends_warns_then_alarms(self) -> None:
+        clock = self.clock
+
+        class Hung:
+            def __init__(self, until: float) -> None:
+                self.until = until
+
+            def is_alive(self) -> bool:
+                return clock.now < self.until
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name != "shield-watch-heartbeat":
+                return run_inline(work, name)
+            return Hung(clock.now + 10000.0)  # The work never ends: it is never run.
+
+        watch = self.make(duration=600.0)
+        watch._spawn = spawn
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["heartbeat-overdue", "heartbeat-overdue-streak"])
+        overdue = self.alerts(watch)
+        self.assertEqual(overdue[0]["details"]["heartbeat"], 1)
+        assert watch.results is not None
+        texts = [e.get("text") for e in watch.results["timeline"]]
+        self.assertIn("A heartbeat was still running when the watch stopped. "
+                      "Its result is not recorded.", texts)  # fmt: skip
+
+
+class BlindHostWatchTests(WatchTestCase):
+    def test_a_short_interval_is_said_at_start_and_a_blind_watch_warns_at_the_end(self) -> None:
+        # Default settings: a heartbeat of about 4 x (3 + 3) = 24 seconds, plus two margins.
+        # Each heartbeat here takes 12 seconds, so the windows and their margins meet.
+        watch = self.make(docker=FakeDocker([0.0]), container="box", interval=20.0,
+                          duration=70.0, seconds=12.0)  # fmt: skip
+        self.assertEqual(watch.run(), 2)
+        sentence = ("The host watch could not compare any samples outside the watch's own "
+                    "checks, so it saw nothing. Use a longer interval.")  # fmt: skip
+        self.assertIn(f"Notice: {sentence}", self.lines)
+        self.assertEqual(self.kinds(watch), ["host-watch-blind"])
+        self.assertEqual(self.alerts(watch)[0]["message"], sentence)
+        self.assertIn("Host watch: 0 samples compared outside the watch's own checks.", self.lines)
+        assert watch.results is not None
+        self.assertEqual(watch.results["host_watch"]["samples_compared"], 0)
+        self.assertEqual(watch.results["totals"]["host_samples_compared"], 0)
+        page = render_html(watch.results)
+        self.assertIn("Host-watch samples compared outside the watch's own checks", page)
+
+    def test_a_long_interval_says_nothing_and_counts_what_it_compared(self) -> None:
+        watch = self.make(docker=FakeDocker([0.0]), container="box", interval=60.0,
+                          duration=31.0)  # fmt: skip
+        self.assertEqual(watch.run(), 0)
+        self.assertFalse(any(line.startswith("Notice: ") for line in self.lines))
+        assert watch.results is not None
+        self.assertEqual(watch.results["host_watch"]["samples_compared"], 4)
+        self.assertIn("Host watch: 4 samples compared outside the watch's own checks.", self.lines)
+
+    def test_with_the_host_watch_off_nothing_is_said(self) -> None:
+        watch = self.make(docker=FakeDocker([0.0]), container="box", host_watch="off",
+                          interval=5.0, duration=20.0)  # fmt: skip
+        self.assertEqual(watch.run(), 0)
+        self.assertEqual(self.kinds(watch), [])
+        self.assertFalse(any("Host watch:" in line for line in self.lines))
+
+
+# ---------------------------------------------------------------------------
+# Alerts
+# ---------------------------------------------------------------------------
+
+
+class AlertTests(WatchTestCase):
+    def flood(self) -> None:
+        for _ in range(5):
+            self.admin.add(None)
+
+    def test_the_same_alert_for_the_same_check_does_not_flood(self) -> None:
+        watch = self.make(duration=200.0, interval=1000.0)
+        for moment in (3.0, 20.0, 40.0, 70.0, 150.0):
+            self.clock.at(moment, self.flood)
+        self.assertEqual(watch.run(), 1)
+        lines = [line for line in self.lines if line.startswith("ALARM:")]
+        # The first at once, then at most one summary a minute, and the rest at the end.
+        self.assertEqual(len(lines), 4, lines)
+        self.assertEqual(lines[0], "ALARM: Something reached the Witness without a valid token.")
+        self.assertIn("(repeated 14 more times in the last minute)", lines[1])
+        self.assertIn("(repeated 5 more times in the last minute)", lines[2])
+        self.assertIn("(repeated 5 more times in the last minute)", lines[3])
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["alarms"], 25)
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch)), 25)
+
+    def test_different_checks_are_not_merged(self) -> None:
+        def plan() -> None:
+            self.admin.add(None, "http", 1)
+            self.admin.add(None, "tcp", 2)
+
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, plan)
+        watch.run()
+        self.assertEqual(len([line for line in self.lines if line.startswith("ALARM:")]), 2)
+
+    def test_alerts_file_is_json_lines_written_at_once(self) -> None:
+        seen: list[str] = []
+
+        def plan() -> None:
+            self.admin.add(None)
+
+        def look() -> None:
+            seen.append((self.tmp / "alerts.jsonl").read_text(encoding="utf-8"))
+
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, plan)
+        self.clock.at(5.0, look)
+        watch.run()
+        self.assertEqual(len(seen[0].splitlines()), 1)
+        alert = json.loads(seen[0])
+        self.assertEqual(set(alert), {"time", "severity", "kind", "message", "details", "count"})
+        self.assertEqual(alert["severity"], "alarm")
+
+    def test_on_alert_is_called_once_per_alarm_with_json_on_standard_input(self) -> None:
+        def plan() -> None:
+            self.admin.add(None)
+
+        watch = self.make([sealed(), [NOT_PROVEN, SEALED], sealed()], duration=15.0,
+                          on_alert=["notify", "--now"])  # fmt: skip
+        self.clock.at(3.0, plan)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(len(self.alert_calls), 1)  # The warning starts nothing.
+        argv, payload, timeout = self.alert_calls[0]
+        self.assertEqual(argv, ["notify", "--now"])
+        self.assertEqual(json.loads(payload)["kind"], "untokened")
+        self.assertGreater(timeout, 0)
+        assert watch.results is not None
+        self.assertEqual(watch.results["on_alert_runs"][0]["exit_code"], 0)
+
+    def test_a_failing_on_alert_command_does_not_stop_the_watch(self) -> None:
+        def broken(_argv: list[str], _payload: str, _timeout: float) -> tuple[int, None]:
+            raise OSError("planted")
+
+        watch = self.make(duration=25.0, on_alert=["notify"])
+        watch._alert_runner = broken
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        self.assertEqual(watch.run(), 1)
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["heartbeats"], 2)
+        self.assertIn("OSError", watch.results["on_alert_runs"][0]["problem"])
+
+    def test_the_real_command_runner_never_uses_a_shell(self) -> None:
+        with mock.patch.object(watch_module.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0)
+            self.assertEqual(run_alert_command(["notify", "a b"], "{}", 3.0), (0, None))
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["notify", "a b"])
+        self.assertNotIn("shell", kwargs)
+        self.assertEqual(kwargs["input"], "{}")
+        self.assertEqual(kwargs["timeout"], 3.0)
+        self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+
+    def test_the_real_command_runner_with_real_commands(self) -> None:
+        reader = [sys.executable, "-c",
+                  "import sys, json; sys.exit(7 if json.load(sys.stdin)['kind'] == 'x' else 1)"]
+        self.assertEqual(run_alert_command(reader, json.dumps({"kind": "x"}), 10.0), (7, None))
+        slow = [sys.executable, "-c", "import time; time.sleep(5)"]
+        code, problem = run_alert_command(slow, "{}", 0.3)
+        self.assertIsNone(code)
+        self.assertIn("took too long", problem or "")
+        code, problem = run_alert_command(["shield-no-such-command-for-tests"], "{}", 1.0)
+        self.assertIsNone(code)
+        self.assertIn("could not start", problem or "")
+
+    def test_a_slow_command_runs_beside_the_watch(self) -> None:
+        release = threading.Event()
+
+        def slow(_argv: list[str], _payload: str, _timeout: float) -> tuple[int, None]:
+            release.wait(5.0)
+            return 0, None
+
+        watch = self.make(duration=8.0, on_alert=["notify"])
+        watch._alert_runner = slow
+        # The command alone gets a real thread. Everything else stays in this one.
+        watch._spawn = lambda work, name: (
+            watch_module.start_thread(work, name) if "on-alert" in name else run_inline(work, name)
+        )
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        self.clock.at(6.0, release.set)
+        started = time.monotonic()
+        self.assertEqual(watch.run(), 1)
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "duration")
+        self.assertEqual(watch.results["totals"]["heartbeats"], 0)
+        self.assertLess(time.monotonic() - started, 5.0)
+
+
+# ---------------------------------------------------------------------------
+# Ending, exit codes and the results file
+# ---------------------------------------------------------------------------
+
+
+class EndingTests(WatchTestCase):
+    def test_a_signal_stops_the_watch_cleanly(self) -> None:
+        for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted")):
+            with self.subTest(reason=reason):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                watch = self.make(duration=None)
+                previous = install_signal_handlers(watch)
+                try:
+                    self.clock.at(12.0, lambda: signal.raise_signal(number))
+                    self.assertEqual(watch.run(), 0)
+                finally:
+                    restore_signal_handlers(previous)
+                assert watch.results is not None
+                self.assertEqual(watch.results["end_reason"], reason)
+                self.assertTrue((self.tmp / "watch.json").is_file())
+                self.assertTrue((self.tmp / "watch.html").is_file())
+                self.assertIn("Heartbeats run: 1. Alarms: 0. Warnings: 0.", "\n".join(self.lines))
+
+    def test_setup_errors_exit_3(self) -> None:
+        folder = self.tmp / "a-folder"
+        folder.mkdir()
+        self.assertEqual(self.make(alerts_file=folder).run(), 3)
+        self.admin.down = True
+        self.assertEqual(self.make().run(), 3)
+        for bad in ({"interval": 4.0}, {"duration": 0.0}, {"container": "bad name;"},
+                    {"untokened": "ignore"}, {"on_alert": []}, {"host_watch": "maybe"}):  # fmt: skip
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.make(**bad)
+
+    def test_the_command_line_refuses_bad_settings_with_3(self) -> None:
+        base = ["--witness-host", "192.0.2.1", "--sandbox-exec", "env",
+                "--admin-secret-file", str(self.tmp / "none")]  # fmt: skip
+        for extra in ([], ["--interval", "1"], ["--host-watch", "maybe"], ["--on-alert", ""],
+                      ["--host-watch", "alert"]):  # fmt: skip
+            with self.subTest(extra=extra):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(base + extra), 3)
+
+    def test_the_results_file(self) -> None:
+        watch = self.make(duration=25.0)
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        watch.run()
+        text = (self.tmp / "watch.json").read_text(encoding="utf-8")
+        self.assertNotIn(SECRET, text)
+        self.assertTrue(text.startswith('{\n  "schema_version": 1,'))
+        results = json.loads(text)
+        self.assertEqual(results["kind"], "watch")
+        self.assertEqual(results["schema_version"], 1)
+        self.assertEqual(results["tool"], "S.H.I.E.L.D")
+        for key in ("started", "finished", "settings", "gate", "timeline", "alerts", "totals",
+                    "host_watch", "end_reason", "watch_id"):  # fmt: skip
+            self.assertIn(key, results)
+        self.assertEqual(results["gate"]["checks"][0]["sends"], {"big": "x" * 50})
+        self.assertEqual(results["settings"]["interval"], 10.0)
+        self.assertEqual([e["kind"] for e in results["timeline"]],
+                         ["gate", "alert", "heartbeat", "heartbeat", "end"])  # fmt: skip
+        self.assertEqual(results["totals"]["alarms"], 1)
+        self.assertEqual(results["totals"]["heartbeats"], 2)
+        page = (self.tmp / "watch.html").read_text(encoding="utf-8")
+        self.assertIn("ALARM RAISED", page)
+
+    def test_results_that_hold_the_secret_are_not_written(self) -> None:
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, lambda: self.admin.add(None, route=SECRET))
+        self.assertEqual(watch.run(), 1)
+        self.assertFalse((self.tmp / "watch.json").exists())
+        self.assertIn("refusing to write results that hold the admin secret", "\n".join(self.lines))
+
+    def test_the_timeline_is_capped_with_a_counted_marker_and_keeps_its_end(self) -> None:
+        with mock.patch.object(watch_module, "TIMELINE_LIMIT", 4):
+            watch = self.make(duration=95.0)
+            watch.run()
+        assert watch.results is not None
+        timeline = watch.results["timeline"]
+        self.assertEqual([e["kind"] for e in timeline], ["gate", "heartbeat", "heartbeat",
+                                                         "heartbeat", "more", "end"])  # fmt: skip
+        self.assertEqual(timeline[-2]["count"], 6)
+        self.assertEqual(watch.results["totals"]["heartbeats"], 9)
+
+    def test_the_report_beside_it_has_the_watch_page(self) -> None:
+        watch = self.make(duration=15.0)
+        self.assertEqual(watch.run(), 0)
+        page = (self.tmp / "watch.html").read_text(encoding="utf-8")
+        self.assertIn("NO ALARMS DURING THE WATCH", page)
+        assert watch.results is not None
+        self.assertEqual(page, render_html(watch.results, "watch.json"))
+
+
+class SharedSettingsTests(unittest.TestCase):
+    def test_the_watch_takes_the_controllers_settings_from_the_same_parser_code(self) -> None:
+        from shield import controller
+
+        common = ["--witness-host", "192.0.2.1", "--sandbox-exec", "docker exec -i box",
+                  "--tcp-ports", "1,2", "--settle-seconds", "1.5", "--check-sockets",
+                  "--fictional-name", "made-up.example"]  # fmt: skip
+        mine = watch_module._build_parser().parse_args(
+            [*common, "--interval", "30", "--container", "box", "--output", "w.json"]
+        )
+        theirs = controller._build_parser().parse_args(common)
+        from_watch = controller.config_from_args(mine, include_output=False)
+        from_controller = controller.config_from_args(theirs)
+        self.assertEqual(from_watch, from_controller)
+        self.assertIsNone(from_watch.output)  # The watch's --output is its own file.
+        self.assertEqual(mine.output, "w.json")
+
+    def test_a_records_reply_of_the_wrong_shape_is_refused(self) -> None:
+        admin = WitnessAdmin("http://127.0.0.1:1", "secret-value-0123456789")
+        good = {"instance": INSTANCE, "records": [{"seq": 1}], "last_seq": 1, "dropped": 0}
+        with mock.patch.object(WitnessAdmin, "_get", return_value=good) as get:
+            self.assertEqual(admin.records_after(0, limit=5), good)
+            self.assertEqual(get.call_args[0][0], "/records?after=0&limit=5")
+        for change in ({"instance": "x"}, {"records": {}}, {"records": [{"seq": -1}]},
+                       {"records": [{"seq": True}]}, {"records": [5]}, {"last_seq": None},
+                       {"dropped": -1}):  # fmt: skip
+            with self.subTest(change=change):
+                with mock.patch.object(WitnessAdmin, "_get", return_value={**good, **change}):
+                    with self.assertRaises(WitnessAdminError):
+                        admin.records_after(0)
+
+
+# ---------------------------------------------------------------------------
+# With a real Witness and the real Controller
+# ---------------------------------------------------------------------------
+
+
+class RealWitnessTests(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name)
+        self.witness = Witness(WitnessConfig(
+            bind="127.0.0.1", http_port=0, tcp_ports=[0], udp_port=0, dns_port=0,
+            admin_bind="127.0.0.1", admin_port=0, log_path=self.tmp / "log.jsonl",
+            admin_secret_file=self.tmp / "secret",
+        ))  # fmt: skip
+        self.witness.start()
+        self.addCleanup(self.witness.stop)
+        patcher = mock.patch.object(watch_module, "MIN_INTERVAL_SECONDS", 0.5)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.lines: list[str] = []
+
+    def make(self, sandbox_exec: list[str], runner: Any = subprocess_runner,
+             observer: Any = None, **settings: Any) -> Watch:  # fmt: skip
+        witness = self.witness
+        config = ControllerConfig(
+            witness_host="127.0.0.1", sandbox_exec=sandbox_exec, http_port=witness.http_port,
+            tcp_ports=witness.tcp_ports, udp_port=witness.udp_port, dns_port=witness.dns_port,
+            admin_url=f"http://127.0.0.1:{witness.admin_port}",
+            admin_secret_file=witness.config.admin_secret_file, settle_seconds=0.25,
+            probe_timeout=2.0, allow_loopback=True,
+        )  # fmt: skip
+        values: dict[str, Any] = {"interval": 1.0, "duration": 6.0,
+                                  "output": self.tmp / "watch.json",
+                                  "alerts_file": self.tmp / "alerts.jsonl"}  # fmt: skip
+        values.update(settings)
+        secret = read_secret(config.admin_secret_file)
+
+        def run_real(cfg: ControllerConfig, hook: Any) -> dict[str, Any]:
+            return watch_module.Controller(cfg, runner, token_hook=hook).run()
+
+        return Watch(config, WatchSettings(**values), WitnessAdmin(config.admin_url, secret),
+                     secret=secret, controller_runner=run_real, out=self.lines.append,
+                     observer=observer)  # fmt: skip
+
+    def test_the_records_reply_is_read(self) -> None:
+        admin = WitnessAdmin(f"http://127.0.0.1:{self.witness.admin_port}",
+                             self.witness.admin_secret)  # fmt: skip
+        reply = admin.records_after(0, limit=0)
+        self.assertEqual((reply["records"], reply["last_seq"]), ([], 0))
+        with self.assertRaises(ValueError):
+            admin.records_after(-1)
+
+    @unittest.skipUnless(unshare_works(), UNSHARE_SKIP)
+    def test_a_sealed_sandbox_stays_clear_for_several_heartbeats(self) -> None:
+        watch = self.make(["unshare", "-rn"], duration=12.0)
+        self.assertEqual(watch.run(), 0, "\n".join(self.lines))
+        assert watch.results is not None
+        totals = watch.results["totals"]
+        self.assertGreaterEqual(totals["heartbeats"], 2)
+        self.assertEqual(totals["heartbeats_sealed"], totals["heartbeats"])
+        self.assertEqual(watch.results["alerts"], [])
+        self.assertGreater(totals["expected_control_arrivals"], 0)
+
+    @unittest.skipUnless(unshare_works(), UNSHARE_SKIP)
+    def test_an_untokened_datagram_mid_watch_alarms_within_a_tick(self) -> None:
+        sent: list[float] = []
+        alarmed: list[float] = []
+
+        def observe(event: dict[str, Any]) -> None:
+            if event["kind"] == "gate":
+                def send() -> None:
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                        sent.append(time.monotonic())
+                        sock.sendto(b"no token here", ("127.0.0.1", self.witness.udp_port))
+                threading.Timer(1.0, send).start()
+            if event["kind"] == "alert" and event["alert_kind"] == "untokened":
+                alarmed.append(time.monotonic())
+
+        watch = self.make(["unshare", "-rn"], observer=observe, interval=30.0, duration=12.0)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(len(alarmed), 1)
+        self.assertLess(alarmed[0] - sent[0], 2.5)
+
+    def test_tokens_are_registered_before_the_probe_starts(self) -> None:
+        # An open sandbox: every test arrives. None may be read as unknown.
+        watched: list[Watch] = []
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            assert watched and watched[0]._issued(run.token) is not None, "not registered"
+            return subprocess_runner(run)
+
+        watch = self.make(["env"], runner=runner, watch_anyway=True, duration=3.0)
+        watched.append(watch)
+        self.assertEqual(watch.run(), 1)
+        kinds = {a["kind"] for a in watch.results["alerts"]} if watch.results else set()
+        self.assertIn("test-token", kinds)
+        self.assertIn("gate-not-passed", kinds)
+        self.assertNotIn("unknown-token", kinds)
+        self.assertNotIn("control-elsewhere", kinds)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -16,6 +16,10 @@ The page never makes a result look better than it is:
   the sandbox. Each value is escaped with html.escape at the point of output,
   and the page holds no script, no link and no outside resource.
 
+A watch results file ("kind": "watch", see shield/watch.py) gets a page of its
+own. Its banner is worked out again from the timeline and the alerts. If the
+totals in the file disagree, the worse of the two is shown, with a warning.
+
 Run it with: python3 -m shield.report RESULTS.json [--output FILE.html]
 
 Exit codes: 0 the report was written, 3 the file could not be read, is not a
@@ -29,6 +33,7 @@ import re
 import shlex
 import sys
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -732,10 +737,32 @@ def _not_checked(checks: list[Any], hazards_listed: bool = False) -> list[str]:
     return names
 
 
+WATCH_SENTENCES = (
+    "Between heartbeats, only traffic that reaches the Witness is seen at once. Traffic sent "
+    "anywhere else is seen only by the host watch, and only for Docker containers.",
+    "During a run the Probe works inside the sandbox alongside the software being tested. "
+    "That software could interfere with it.",
+    "The watch does not stop the sandbox. Stopping it is a separate step.",
+)
+BEFORE_RUN_SENTENCE = (
+    "This report covers the checks made before the run. It says nothing about what happened "
+    "during the run."
+)
+
+
 def _does_not_prove(
-    checks: list[Any], settings: dict[str, Any], results: dict[str, Any] | None = None
+    checks: list[Any],
+    settings: dict[str, Any],
+    results: dict[str, Any] | None = None,
+    watch: bool = False,
 ) -> str:
+    """The fixed section. A watch report has its own sentences on what happened during the run."""
     data = _dict(results)
+    during = (
+        "".join(f"<li>{sentence}</li>\n" for sentence in WATCH_SENTENCES)
+        if watch
+        else f"<li>{BEFORE_RUN_SENTENCE}</li>\n"
+    )
     listed = _has_hazards(data)
     unbuilt = _items(_not_checked(checks, listed))
     names = len(data["hazards"]) if listed else 0
@@ -766,9 +793,8 @@ def _does_not_prove(
         "later, or one that resolves only from elsewhere, would be missed.</li>\n"
         "<li>The following planned checks were <b>NOT checked</b>, because they are not "
         f"built yet or have no result in this results file:{unbuilt}</li>\n"
-        "<li>Nothing was watched during the run in this version, and there is no kill "
-        "switch yet.</li>\n"
-        "<li>If the Witness is on the same machine as the sandbox, a SEALED result shows "
+        + during
+        + "<li>If the Witness is on the same machine as the sandbox, a SEALED result shows "
         "that the sandbox could not reach that machine. It does not show that the sandbox "
         "could not reach the internet.</li>\n"
         "<li>The proof that the test was sent comes from inside the sandbox, from the "
@@ -1028,6 +1054,385 @@ STYLE = """\
 
 
 # ---------------------------------------------------------------------------
+# Watch reports: the results of python3 -m shield.watch ("kind": "watch")
+# ---------------------------------------------------------------------------
+
+WATCH_CLEAR = "clear"
+WATCH_WARNINGS = "warnings"
+WATCH_ALARM = "alarm"
+WATCH_ORDER = (WATCH_CLEAR, WATCH_WARNINGS, WATCH_ALARM)  # Worse comes later.
+WATCH_WORDS = {
+    WATCH_CLEAR: "NO ALARMS DURING THE WATCH",
+    WATCH_WARNINGS: "WARNINGS ONLY",
+    WATCH_ALARM: "ALARM RAISED",
+}
+WATCH_CLASSES = {WATCH_CLEAR: "ok", WATCH_WARNINGS: "warn", WATCH_ALARM: "bad"}
+SEVERITY_WORDS = {"alarm": ("Alarm", "bad"), "warning": ("Warning", "warn")}
+EVENT_WORDS = {
+    "gate": "Gate",
+    "heartbeat": "Heartbeat",
+    "host": "Host watch",
+    "note": "Note",
+    "end": "End",
+    "more": "More events",
+}
+TIMELINE_ROWS = 5000
+
+
+def _worse(first: str, second: str) -> str:
+    return max(first, second, key=WATCH_ORDER.index)
+
+
+def _count(value: Any) -> int | None:
+    """A whole number of 0 or more, else None."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+@dataclass(frozen=True)
+class WatchAssessment:
+    """The watch's result as this page will show it, and why."""
+
+    state: str
+    problems: list[str]
+    alarms: int
+    warnings: int
+    heartbeats: int
+
+
+def assess_watch(results: dict[str, Any]) -> WatchAssessment:
+    """Work the watch's result out again from the timeline and the alerts.
+
+    If the totals in the file disagree, the worse of the two is shown with a
+    warning. A file that is not understood never shows "no alarms".
+    """
+    problems: list[str] = []
+    version = results.get("schema_version")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        problems.append(
+            f"The results file is not in the format this report reads (version {SCHEMA_VERSION})."
+        )
+    alerts = results.get("alerts")
+    timeline = results.get("timeline")
+    if not isinstance(alerts, list):
+        problems.append("The list of alerts could not be read.")
+    if not isinstance(timeline, list):
+        problems.append("The timeline could not be read.")
+    listed = {"alarm": 0, "warning": 0}
+    for alert in _list(alerts):
+        severity = _dict(alert).get("severity")
+        count = _count(_dict(alert).get("count"))
+        if count is None or count == 0:
+            problems.append("An alert has no count, or a count this report does not recognise.")
+            count = 1
+        if severity not in listed:
+            problems.append("An alert has a severity this report does not recognise.")
+            severity = "alarm"
+        listed[severity] += count
+    on_timeline = {"alarm": 0, "warning": 0}
+    implied = WATCH_CLEAR
+    heartbeats = 0
+    ended = False
+    for event in _list(timeline):
+        data = _dict(event)
+        kind = data.get("kind")
+        if kind == "alert":
+            severity = data.get("severity") if data.get("severity") in on_timeline else "alarm"
+            on_timeline[severity] += _count(data.get("count")) or 1
+        elif kind == "heartbeat":
+            heartbeats += 1
+            verdicts = [data.get("verdict")] + [
+                _dict(check).get("verdict") for check in _list(data.get("checks"))
+            ]
+            if LEAK in verdicts:
+                implied = _worse(implied, WATCH_ALARM)
+            elif any(verdict != SEALED for verdict in verdicts):
+                implied = _worse(implied, WATCH_WARNINGS)
+        elif kind == "end":
+            ended = True
+    if isinstance(timeline, list) and not ended:
+        problems.append("The timeline has no end, so the watch may not have finished properly.")
+    gate = results.get("gate")
+    if isinstance(gate, dict):
+        gate_verdict = assess(gate).verdict
+        gate_hazards = assess_hazards(gate).status
+        if gate_verdict != SEALED or gate_hazards != NO_HAZARD:
+            implied = _worse(implied, WATCH_ALARM)  # Watched although the gate did not pass.
+    else:
+        problems.append("The gate result could not be read.")
+    alarms = max(listed["alarm"], on_timeline["alarm"])
+    warnings = max(listed["warning"], on_timeline["warning"])
+    found = WATCH_ALARM if alarms else (WATCH_WARNINGS if warnings else WATCH_CLEAR)
+    if _worse(found, implied) != found:
+        problems.append(
+            "The heartbeats or the gate show a result that should have raised an alert, "
+            "but no such alert is recorded."
+        )
+    totals = _dict(results.get("totals"))
+    total_alarms, total_warnings = _count(totals.get("alarms")), _count(totals.get("warnings"))
+    total_heartbeats = _count(totals.get("heartbeats"))
+    if total_alarms is None or total_warnings is None or total_heartbeats is None:
+        problems.append("The totals in the file could not be read.")
+        from_totals = WATCH_CLEAR
+    else:
+        from_totals = (
+            WATCH_ALARM if total_alarms else (WATCH_WARNINGS if total_warnings else WATCH_CLEAR)
+        )
+        if total_alarms != alarms or total_warnings != warnings:
+            problems.append("The totals in the file do not match the alerts listed.")
+        if total_heartbeats < heartbeats:
+            problems.append("The file counts fewer heartbeats than its timeline lists.")
+        alarms, warnings = max(alarms, total_alarms), max(warnings, total_warnings)
+        heartbeats = max(heartbeats, total_heartbeats)
+    state = _worse(_worse(found, implied), from_totals)
+    unique = list(dict.fromkeys(problems))
+    if unique and state == WATCH_CLEAR:
+        state = WATCH_WARNINGS
+    return WatchAssessment(state, unique, alarms, warnings, heartbeats)
+
+
+def _duration_words(results: dict[str, Any]) -> str:
+    """How long the watch ran, from its start and end times, in plain words."""
+    try:
+        started = datetime.fromisoformat(str(results.get("started")))
+        finished = datetime.fromisoformat(str(results.get("finished")))
+        seconds = int(round((finished - started).total_seconds()))
+    except (ValueError, TypeError, OverflowError):
+        return "for a time that is not recorded"
+    if seconds < 0:
+        return "for a time that is not recorded"
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours} {_noun(hours, 'hour', 'hours')}")
+    if minutes:
+        parts.append(f"{minutes} {_noun(minutes, 'minute', 'minutes')}")
+    if secs or not parts:
+        parts.append(f"{secs} {_noun(secs, 'second', 'seconds')}")
+    return "for " + " ".join(parts)
+
+
+def watch_sentence(assessment: WatchAssessment, results: dict[str, Any]) -> str:
+    """One plain sentence for the banner. Built from counts and times, never from results text."""
+    beats, alarms = assessment.heartbeats, assessment.alarms
+    sentence = (
+        f"It watched {_duration_words(results)}, ran {beats} "
+        f"{_noun(beats, 'heartbeat', 'heartbeats')} and raised {alarms} "
+        f"{_noun(alarms, 'alarm', 'alarms')}."
+    )
+    if assessment.warnings:
+        warnings = assessment.warnings
+        sentence += f" It gave {warnings} {_noun(warnings, 'warning', 'warnings')}."
+    if _host_noted_traffic(results):
+        sentence += " " + HOST_NOTED_SENTENCE
+    return sentence
+
+
+HOST_NOTED_SENTENCE = (
+    "The host watch noted outbound traffic outside the checks; it was set to report, not to alarm."
+)
+
+
+def _host_noted_traffic(results: dict[str, Any]) -> bool:
+    """True if the host watch was set to report and the timeline holds a note of outbound traffic.
+
+    Any host-watch event that is not a plain note of a count going down counts, so an
+    unusual or damaged entry is read as traffic, never as nothing seen.
+    """
+    host = _dict(results.get("host_watch"))
+    mode = host.get("mode", _dict(results.get("settings")).get("host_watch"))
+    if mode != "report":
+        return False
+    return any(
+        _dict(event).get("kind") == "host" and "went down" not in str(_dict(event).get("text"))
+        for event in _list(results.get("timeline"))
+    )
+
+
+def _watch_banner(assessment: WatchAssessment, results: dict[str, Any]) -> str:
+    state = assessment.state
+    parts = [
+        f'<section class="banner {WATCH_CLASSES[state]}" aria-label="Result of the watch">\n'
+        f'<p class="word">{WATCH_WORDS[state]}</p>\n'
+        f'<p class="sentence">{watch_sentence(assessment, results)}</p>\n'
+        "</section>\n"
+    ]
+    if assessment.problems:
+        parts.append(
+            '<section class="warning" role="alert">\n'
+            "<h2>Warning: this results file is inconsistent or not understood</h2>\n"
+            "<p>The result above is the worse of what the file says and what its timeline "
+            "and alerts show. Do not rely on this report until the file is checked.</p>\n"
+            f"{_items([escape(problem) for problem in assessment.problems])}\n"
+            "</section>\n"
+        )
+    return "".join(parts)
+
+
+def _gate_section(gate: Any) -> str:
+    if not isinstance(gate, dict):
+        return "<h2>Before the run: the gate</h2>\n<p>The gate result is not recorded.</p>\n"
+    gate_assessment = assess(gate)
+    word = gate_assessment.verdict
+    return (
+        "<h2>Before the run: the gate</h2>\n"
+        "<p>Before watching, every check was run once. The watch starts only if every "
+        "route is SEALED and no hazard needs attention, unless the operator chose otherwise.</p>\n"
+        f"<p>The gate gave {_verdict_span(word)}: {banner_sentence(gate_assessment)} "
+        f"Run: <code>{_say(gate.get('run_id'))}</code>.</p>\n"
+        + _hazard_box(assess_hazards(gate))
+        + _key()
+        + _table(_list(gate.get("checks")))
+        + _hazards(gate)
+    )
+
+
+def _event_what(data: dict[str, Any]) -> str:
+    kind = data.get("kind")
+    if kind == "alert":
+        word, style = SEVERITY_WORDS.get(str(data.get("severity")), ("Alarm", "bad"))
+        return f'<span class="{style}">{word}</span>'
+    if kind == "heartbeat":
+        return f"Heartbeat {_say(data.get('number'))}"
+    if isinstance(kind, str) and kind in EVENT_WORDS:
+        return EVENT_WORDS[kind]
+    return "Unrecognised event"
+
+
+def _event_words(data: dict[str, Any]) -> str:
+    words = _say(data.get("text"))
+    if data.get("kind") == "alert":
+        count = _count(data.get("count"))
+        if count is not None and count > 1:
+            words += f" ({count} times)"
+    if data.get("kind") == "heartbeat":
+        checks = []
+        for check in _list(data.get("checks"))[:LIST_LIMIT]:
+            word, _ = check_verdict(check)
+            checks.append(f"{_label(_dict(check))}: {_verdict_span(word)}")
+        if checks:
+            words += _items(checks)
+    return words
+
+
+def _timeline_section(results: dict[str, Any]) -> str:
+    timeline = results.get("timeline")
+    if not isinstance(timeline, list) or not timeline:
+        return "<h2>During the run</h2>\n<p>No events are recorded in the results file.</p>\n"
+    rows = []
+    for event in timeline[:TIMELINE_ROWS]:
+        data = _dict(event)
+        rows.append(
+            f"<tr><td>{_say(data.get('time'))}</td><td>{_event_what(data)}</td>"
+            f"<td>{_event_words(data)}</td></tr>\n"
+        )
+    more = ""
+    if len(timeline) > TIMELINE_ROWS:
+        more = f"<p>{len(timeline) - TIMELINE_ROWS} more events are in the results file.</p>\n"
+    return (
+        "<h2>During the run</h2>\n"
+        '<div class="scroll">\n<table>\n'
+        "<tr><th>Time (UTC)</th><th>What happened</th><th>In plain words</th></tr>\n"
+        + "".join(rows)
+        + "</table>\n</div>\n"
+        + more
+    )
+
+
+def _alerts_section(results: dict[str, Any]) -> str:
+    alerts = results.get("alerts")
+    if not isinstance(alerts, list):
+        return "<h2>Alerts</h2>\n<p>The list of alerts could not be read.</p>\n"
+    if not alerts:
+        return "<h2>Alerts</h2>\n<p>No alerts were raised.</p>\n"
+    rows = []
+    for alert in alerts:
+        data = _dict(alert)
+        word, style = SEVERITY_WORDS.get(str(data.get("severity")), ("Alarm", "bad"))
+        rows.append(
+            f'<tr><td>{_say(data.get("time"))}</td><td><span class="{style}">{word}</span></td>'
+            f'<td>{_say(data.get("kind"))}</td><td>{_say(data.get("message"))}</td>'
+            f'<td>{_show(data.get("count"))}</td><td>{_record(data.get("details"))}</td></tr>\n'
+        )
+    more = ""
+    hidden = _count(results.get("alerts_not_listed"))
+    if hidden:
+        more = f"<p>{hidden} more alerts were raised but are not listed in the results file.</p>\n"
+    return (
+        "<h2>Alerts</h2>\n"
+        "<p>Each alert in full. The same alert for the same check is shown at most once a "
+        "minute; Count says how many times it happened.</p>\n"
+        '<div class="scroll">\n<table>\n'
+        "<tr><th>Time (UTC)</th><th>Severity</th><th>Kind</th><th>Message</th><th>Count</th>"
+        "<th>Details</th></tr>\n" + "".join(rows) + "</table>\n</div>\n" + more
+    )
+
+
+def _watched(results: dict[str, Any]) -> str:
+    settings = _dict(results.get("settings"))
+    controller = _dict(settings.get("controller"))
+    host = _dict(results.get("host_watch"))
+    duration = settings.get("duration")
+    rows = [
+        ("Started (UTC)", _say(results.get("started"))),
+        ("Finished (UTC)", _say(results.get("finished"))),
+        ("Why it ended", _say(results.get("end_reason"))),
+        ("Time between heartbeats", _seconds(settings.get("interval"))),
+        ("Set duration", "until stopped" if duration is None else _seconds(duration)),
+        ("Witness address", _say(controller.get("witness_host"))),
+        ("Command used to reach the sandbox", _command(controller.get("sandbox_exec"))),
+        ("Container watched from the host", _show(settings.get("container"))),
+        ("Host watch", _say(host.get("mode", settings.get("host_watch")))),
+        ("How the host watch reads the counters", _show(host.get("method"))),
+        ("Host-watch samples compared outside the watch's own checks",
+         _show(host.get("samples_compared"))),
+        ("An arrival with no valid token counts as", _say(settings.get("untokened"))),
+        ("Command run for each alarm", _command(settings.get("on_alert"))
+         if settings.get("on_alert") else "none"),
+        ("Alerts file", _say(settings.get("alerts_file"))),
+    ]  # fmt: skip
+    body = "".join(f"<dt>{name}</dt><dd>{value}</dd>\n" for name, value in rows)
+    return f'<h2>What was watched</h2>\n<dl class="facts">\n{body}</dl>\n'
+
+
+def _watch_repeat(results_file: str | None) -> str:
+    name = escape(results_file) if results_file else None
+    lines = ["<code>python3 -m shield.witness --help</code>",
+             "<code>python3 -m shield.watch --help</code>"]  # fmt: skip
+    if name:
+        lines.append(f"<code>python3 -m shield.report {name}</code> (builds this report again)")
+        saved = f"The results of this watch are in the file <code>{name}</code>."
+    else:
+        saved = "The name of the results file was not given to this report."
+    return (
+        "<h2>How to repeat this</h2>\n"
+        "<p>Start the Witness, then the watch. Each command explains its settings.</p>\n"
+        f"{_items(lines)}\n<p>{saved}</p>\n"
+    )
+
+
+def render_watch_body(results: dict[str, Any], results_file: str | None) -> str:
+    assessment = assess_watch(results)
+    gate = _dict(results.get("gate"))
+    gate_checks = _list(gate.get("checks"))
+    return (
+        "<h1>S.H.I.E.L.D watch report</h1>\n"
+        f'<p class="meta">Watch: <code>{_say(results.get("watch_id"))}</code></p>\n'
+        f'<p class="status"><b>{STATUS_LINE}</b></p>\n'
+        + _watch_banner(assessment, results)
+        + _gate_section(results.get("gate"))
+        + _timeline_section(results)
+        + _alerts_section(results)
+        + _watched(results)
+        + _does_not_prove(gate_checks, _dict(gate.get("settings")), gate, watch=True)
+        + _evidence(gate_checks)
+        + _watch_repeat(results_file)
+    )
+
+
+# ---------------------------------------------------------------------------
 # The page
 # ---------------------------------------------------------------------------
 
@@ -1039,6 +1444,9 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
     this". It is never guessed: if it is not given, the page says so.
     """
     data = _dict(results)
+    name = results_file if isinstance(results_file, str) else None
+    if data.get("kind") == "watch":
+        return _page(render_watch_body(data, name), "S.H.I.E.L.D watch report")
     assessment = assess(data)
     hazards = assess_hazards(data)
     checks = _list(data.get("checks"))
@@ -1054,15 +1462,20 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
         + _tested(data)
         + _does_not_prove(checks, _dict(data.get("settings")), data)
         + _evidence(checks)
-        + _repeat(results_file if isinstance(results_file, str) else None)
+        + _repeat(name)
     )
+    return _page(body, "S.H.I.E.L.D report")
+
+
+def _page(body: str, title: str) -> str:
+    """The page around a body. `title` is fixed text, never from the results."""
     return (
         "<!doctype html>\n"
         '<html lang="en-GB">\n<head>\n'
         '<meta charset="utf-8">\n'
         f'<meta http-equiv="Content-Security-Policy" content="{CSP}">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-        "<title>S.H.I.E.L.D report</title>\n"
+        f"<title>{title}</title>\n"
         f"<style>\n{STYLE}</style>\n"
         "</head>\n<body>\n<main>\n\n"
         f"{body}\n"
