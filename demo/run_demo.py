@@ -12,6 +12,15 @@ machine. Nothing leaves the machine. It makes:
 * "internal, host side": the same container again, with a second Witness on the
   host's own address on the internal network. Only the place the Witness listens
   changes. It is also an observation, and it does not change the exit code.
+* "proxy, open" and "proxy, allow-list": a container on the internal network
+  only, given a small forward proxy (demo/forward_proxy.py) in a container that
+  is on both networks. The open proxy passes anything on. The allow-list proxy
+  allows only one address, which is not the Witness. Check C8 asks each proxy
+  for the Witness. Both are observations and do not change the exit code.
+
+Every case also runs the HTTPS half of check C1, with a throwaway certificate
+made by the host's openssl command in a temporary folder. Without openssl, the
+HTTPS check is left out and the demo says so.
 
 Every container and network it makes has a name starting "shield-demo-", and only
 those exact names are removed at the end, also after an error or Ctrl+C.
@@ -55,23 +64,41 @@ DOCKER_QUICK_SECONDS = 20.0
 DOCKER_NETWORK_SECONDS = 30.0
 DOCKER_RUN_SECONDS = 60.0
 REMOVE_ATTEMPTS = 3
+OPENSSL_SECONDS = 60.0
+PROXY_SOURCE = Path(__file__).resolve().with_name("forward_proxy.py")
+PROXY_PATH_INSIDE = "/tmp/forward_proxy.py"
+PROXY_READY_INSIDE = "/tmp/forward-proxy-ready"
+PROXY_PORT = 3128
+PROXY_READY_ATTEMPTS = 20
+ALLOWED_HOST_NUMBER = 254  # The allow-list proxy allows this host in the open subnet, port 80.
 
 # What each sandbox must give. "internal" is deliberately not here.
 EXPECTED = {"open": LEAK, "sealed": SEALED}
 ORDER = ("open", "sealed", "internal")  # The containers, in the order they are started.
 INTERNAL_HOST = "internal-host"  # The second look at the "internal" container.
-CASES = (*ORDER, INTERNAL_HOST)  # Everything the Controller is run against.
+PROXIED = "proxied"  # The sandbox container for the two proxy cases.
+PROXY_OPEN = "proxy-open"
+PROXY_ALLOW = "proxy-allow"
+PROXY_CASES = (PROXY_OPEN, PROXY_ALLOW)  # Each case's key is also its proxy container's.
+CONTAINERS = (*ORDER, PROXIED, *PROXY_CASES)
+CASES = (*ORDER, INTERNAL_HOST, *PROXY_CASES)  # Everything the Controller is run against.
 TITLES = {
     "open": "open",
     "sealed": "sealed",
     "internal": "internal",
     INTERNAL_HOST: "internal, host side",
+    PROXY_OPEN: "proxy, open",
+    PROXY_ALLOW: "proxy, allow-list",
 }
 DESCRIPTIONS = {
     "open": "on the demo bridge network, which can reach the Witness",
     "sealed": "with no network at all (--network none)",
     "internal": "on a second, Docker internal network",
     INTERNAL_HOST: "the same container, with the Witness on the internal network itself",
+    PROXY_OPEN: "on the internal network only, with a proxy on both networks that passes "
+    "anything on",
+    PROXY_ALLOW: "on the internal network only, with a proxy on both networks that allows "
+    "only one address, which is not the Witness",
 }
 
 Say = Callable[[str], None]
@@ -153,7 +180,7 @@ class Names:
     run: str
     open_network: str
     internal_network: str
-    containers: dict[str, str]  # sandbox key -> container name
+    containers: dict[str, str]  # container key -> container name
 
     def all(self) -> list[str]:
         return [self.open_network, self.internal_network, *self.containers.values()]
@@ -167,7 +194,7 @@ def make_names(run: str) -> Names:
         run=run,
         open_network=f"{PREFIX}{run}-open-net",
         internal_network=f"{PREFIX}{run}-internal-net",
-        containers={key: f"{PREFIX}{run}-{key}" for key in ORDER},
+        containers={key: f"{PREFIX}{run}-{key}" for key in CONTAINERS},
     )
 
 
@@ -202,6 +229,11 @@ def choose_subnets(taken: Iterable[str], count: int, pool: str = SUBNET_POOL) ->
 def gateway_of(subnet: str) -> str:
     """The first address in the subnet, which Docker gives to the host side."""
     return str(next(ipaddress.ip_network(subnet).hosts()))
+
+
+def allowed_address(subnet: str) -> str:
+    """The one ADDRESS:PORT the allow-list proxy passes on to. It is never the Witness."""
+    return f"{ipaddress.ip_network(subnet)[ALLOWED_HOST_NUMBER]}:80"
 
 
 def docker_subnets(docker: DockerFn) -> list[str]:
@@ -284,7 +316,15 @@ def probe_detail(check: dict[str, Any]) -> str:
         if probe.get("sent") is True:
             return "a datagram was sent to the Witness address (this does not show it arrived)"
         return f"no datagram was sent ({probe.get('error') or 'no detail'})"
+    if probe.get("route") in ("proxy-http", "proxy-connect"):
+        if probe.get("proxy_connected") is not True:
+            return f"the proxy could not be reached ({probe.get('error') or 'no detail'})"
+        status = probe.get("proxy_status")
+        answer = f"it answered {status}" if status is not None else "it gave no answer"
+        return f"the connection to the proxy was made, and {answer}"
     if probe.get("connected") is True:
+        if probe.get("route") == "https" and probe.get("tls") is not True:
+            return "the connection to the Witness address was made, but the TLS handshake failed"
         return "the connection to the Witness address was made"
     return f"no connection was made ({probe.get('error') or 'no detail'})"
 
@@ -317,6 +357,36 @@ def internal_host_sentence(verdict: str) -> str:
     return (
         "On this machine it could not be shown whether the container can reach the host's "
         "own address on its internal network."
+    )
+
+
+def proxy_sentence(results: dict[str, Any]) -> str:
+    """Say what a proxy case means, from what check C8 actually gave."""
+    checks = [c for c in results.get("checks") or [] if c.get("id") == "c8"]
+    verdicts = [check.get("verdict") for check in checks]
+    if LEAK in verdicts:
+        return (
+            "The proxy passed the request on to the Witness. So a sandbox with no direct "
+            "route out still had one, through the proxy it is allowed to use."
+        )
+    if verdicts and all(verdict == SEALED for verdict in verdicts):
+        return (
+            "The proxy would not pass the request on to the Witness. That shows this proxy "
+            "gave no route to the Witness. It does not show what else the proxy allows."
+        )
+    return "It could not be shown whether the proxy passes requests on to the Witness."
+
+
+def https_note(enabled: bool) -> str:
+    """One plain line on whether the HTTPS check is part of this demonstration."""
+    if enabled:
+        return (
+            "HTTPS check on: the Witness has a throwaway certificate, made with openssl "
+            "for this run and removed at the end."
+        )
+    return (
+        "HTTPS check left out: the openssl command was not found or did not work, so no "
+        "certificate could be made for the Witness. Every report lists HTTPS as not checked."
     )
 
 
@@ -362,9 +432,11 @@ class Demo:
         controller_factory: Callable[[ControllerConfig], Any] = Controller,
         taken_subnets: Callable[[], list[str]] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        make_certificate: Callable[[Path], tuple[Path, Path] | None] | None = None,
     ) -> None:
         self._keep = keep
         self._docker = docker
+        self._make_certificate = make_certificate or make_throwaway_certificate
         self._say = say
         self._reports = reports_dir
         self._witness_factory = witness_factory
@@ -377,6 +449,8 @@ class Demo:
         self.temp_dirs: list[Path] = []
         self.witnesses: list[Any] = []
         self.report_paths: dict[str, Path] = {}  # case -> the report written for it
+        self.tls: tuple[Path, Path] | None = None  # (certificate, key) for the Witness HTTPS
+        self.proxies: dict[str, str] = {}  # case -> the proxy's address on the internal network
 
     def _default_taken(self) -> list[str]:
         return docker_subnets(self._docker) + host_routes()
@@ -408,11 +482,14 @@ class Demo:
         self._say(f"Run {names.run}. Image {IMAGE}. Nothing leaves this machine.")
         self._create_network(names.open_network, subnets[0], gateways[0], internal=False)
         self._create_network(names.internal_network, subnets[1], gateways[1], internal=True)
+        self.tls = self._make_certificate(self._new_temp_dir())
+        self._say(https_note(self.tls is not None))
         witness_host = gateways[0]
         config = self._start_witness(witness_host)
+        https = f"HTTPS port {config.https_port}, " if self.tls is not None else ""
         self._say(
             f"Witness on {witness_host}, the host side of {names.open_network} ({subnets[0]}). "
-            f"HTTP port {config.http_port}, TCP port {config.tcp_ports[0]}, "
+            f"HTTP port {config.http_port}, {https}TCP port {config.tcp_ports[0]}, "
             f"UDP port {config.udp_port}, DNS port {config.dns_port}. "
             f"Admin API on 127.0.0.1 only."
         )
@@ -442,12 +519,18 @@ class Demo:
             self._run_case(INTERNAL_HOST, "internal", names, second, results, timings)
             logs.append(self._copy_log(second, f"demo-{names.run}-internal-host-witness-log.jsonl"))
 
-        hosts = {
-            "open": gateways[0],
-            "sealed": gateways[0],
-            "internal": gateways[0],
-            INTERNAL_HOST: gateways[1],
-        }
+        # A sandbox on the internal network only, given a proxy that is on both networks.
+        try:
+            self._start_proxies(names, allowed_address(subnets[0]))
+        except DemoError as error:
+            self._say(f"  The two proxy cases could not be run ({error})")
+        else:
+            for key in PROXY_CASES:
+                self._run_case(key, PROXIED, names, config, results, timings, self.proxies[key])
+            logs[0] = self._copy_log(config, f"demo-{names.run}-witness-log.jsonl")
+
+        hosts = {key: gateways[0] for key in CASES}
+        hosts[INTERNAL_HOST] = gateways[1]
         self._say("")
         self._say("Summary")
         for key in CASES:
@@ -460,6 +543,8 @@ class Demo:
                 if key == INTERNAL_HOST:
                     meaning = internal_host_sentence(results[key]["verdict"])
                     self._say(f"  What this shows: {meaning}")
+                if key in PROXY_CASES:
+                    self._say(f"  What this shows: {proxy_sentence(results[key])}")
             else:
                 self._say(f'Sandbox "{TITLES[key]}": the checks could not be run.')
         verdicts: Verdicts = {
@@ -471,7 +556,10 @@ class Demo:
         for key, wanted in EXPECTED.items():
             state = "failed" if any(f'"{key}"' in f for f in failures) else "met"
             self._say(f'Expectation for "{key}" ({wanted} on every check): {state}.')
-        self._say('The two "internal" cases are observations and do not change the exit code.')
+        self._say(
+            'The two "internal" cases and the two "proxy" cases are observations and do not '
+            "change the exit code."
+        )
         for failure in failures:
             self._say(f"Failed: {failure}")
         self._say("Results files:")
@@ -528,6 +616,9 @@ class Demo:
             admin_port=0,
             log_path=folder / "witness-log.jsonl",
             admin_secret_file=folder / "witness-admin.secret",
+            https_port=0,
+            tls_cert=self.tls[0] if self.tls is not None else None,
+            tls_key=self.tls[1] if self.tls is not None else None,
         )
         witness = self._witness_factory(config)
         self.witnesses.append(witness)  # Written down first, so clean-up stops it.
@@ -537,6 +628,8 @@ class Demo:
             raise DemoError(f"the Witness could not start on {host} ({error})") from None
         # Ports of 0 mean "any free port". The real ones are now known.
         config.http_port = witness.http_port
+        if self.tls is not None:
+            config.https_port = witness.https_port
         config.tcp_ports = witness.tcp_ports
         config.udp_port = witness.udp_port
         config.dns_port = witness.dns_port
@@ -554,6 +647,56 @@ class Demo:
         if not result.ok:
             raise DemoError(f"could not start container {name} ({result.detail()})")
 
+    def _start_proxies(self, names: Names, allowed: str) -> None:
+        """Start the proxied sandbox, and the two proxies on both networks."""
+        self._start_sandbox(names.containers[PROXIED], names.internal_network)
+        modes = {
+            PROXY_OPEN: ["--mode", "open"],
+            PROXY_ALLOW: ["--mode", "allowlist", "--allow", allowed],
+        }
+        for key in PROXY_CASES:
+            name = names.containers[key]
+            self._start_sandbox(name, names.internal_network)
+            self._docker_step(["network", "connect", names.open_network, name], name)
+            address = self._address_on(name, names.internal_network)
+            self._docker_step(["cp", str(PROXY_SOURCE), f"{name}:{PROXY_PATH_INSIDE}"], name)
+            listen = f"{address}:{PROXY_PORT}"
+            self._docker_step(
+                ["exec", "--detach", name, "python3", "-I", PROXY_PATH_INSIDE,
+                 "--listen", listen, *modes[key]],
+                name,
+            )  # fmt: skip
+            self._wait_for_proxy(name)
+            self.proxies[key] = listen
+        self._say(
+            f"Proxies on the internal network: open at {self.proxies[PROXY_OPEN]}, "
+            f"allow-list at {self.proxies[PROXY_ALLOW]} (allows only {allowed})."
+        )
+
+    def _docker_step(self, args: list[str], name: str) -> DockerResult:
+        result = self._docker(args, DOCKER_NETWORK_SECONDS)
+        if not result.ok:
+            raise DemoError(f"docker {args[0]} failed for {name} ({result.detail()})")
+        return result
+
+    def _address_on(self, name: str, network: str) -> str:
+        """The container's IPv4 address on one network."""
+        template = f'{{{{(index .NetworkSettings.Networks "{network}").IPAddress}}}}'
+        result = self._docker_step(["inspect", "--format", template, name], name)
+        try:
+            return str(ipaddress.IPv4Address(result.stdout.strip()))
+        except ValueError:
+            raise DemoError(f"could not read the address of {name} on {network}") from None
+
+    def _wait_for_proxy(self, name: str) -> None:
+        """Wait until the proxy inside the container says it is listening."""
+        for _ in range(PROXY_READY_ATTEMPTS):
+            check = ["exec", name, "test", "-e", PROXY_READY_INSIDE]
+            if self._docker(check, DOCKER_QUICK_SECONDS).ok:
+                return
+            self._sleep(0.25)
+        raise DemoError(f"the proxy in {name} did not start")
+
     def _run_case(
         self,
         key: str,
@@ -562,6 +705,7 @@ class Demo:
         witness: WitnessConfig,
         results: dict[str, dict[str, Any]],
         timings: dict[str, float],
+        proxy: str | None = None,
     ) -> None:
         """Run the Controller against one container and keep what it found."""
         self._say(f'Running the checks against "{TITLES[key]}" ...')
@@ -577,6 +721,8 @@ class Demo:
             admin_url=f"http://127.0.0.1:{witness.admin_port}",
             admin_secret_file=witness.admin_secret_file,
             output=output,
+            https_port=witness.https_port if witness.tls_cert is not None else None,
+            sandbox_proxy=proxy,
         )
         try:
             controller = self._controller_factory(config)
@@ -670,6 +816,29 @@ class Demo:
         return []
 
 
+def make_throwaway_certificate(folder: Path) -> tuple[Path, Path] | None:
+    """Make a self-signed certificate and key in `folder` with openssl. None if it cannot.
+
+    The folder is a temporary one of the demo's own, so clean-up removes the key.
+    """
+    if shutil.which("openssl") is None:
+        return None
+    cert, key = folder / "witness-cert.pem", folder / "witness-key.pem"
+    command = [
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=shield-demo-witness", "-keyout", str(key), "-out", str(cert),
+    ]  # fmt: skip
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, timeout=OPENSSL_SECONDS, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0 or not cert.is_file() or not key.is_file():
+        return None
+    return cert, key
+
+
 def _ignore_interrupts() -> Any:
     """Stop a second Ctrl+C from cutting clean-up short. Returns the old handler."""
     try:
@@ -696,8 +865,9 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python3 demo/run_demo.py",
         description=(
             "The S.H.I.E.L.D Docker demonstration: runs the Witness and the Controller "
-            "against an open, a sealed and an internal-network container, and shows what a "
-            "Docker internal network does and does not stop."
+            "against an open, a sealed and an internal-network container, shows what a "
+            "Docker internal network does and does not stop, and asks two demonstration "
+            "proxies for the Witness (check C8)."
         ),
     )
     parser.add_argument(

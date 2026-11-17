@@ -7,36 +7,49 @@ Docker or the python:3.12-alpine image is missing, or when the environment
 variable SHIELD_SKIP_DOCKER_TESTS is set.
 """
 
+import contextlib
+import io
 import itertools
 import json
 import os
 import shutil
+import socket
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from demo import forward_proxy
 from demo import run_demo as demo
 from shield.controller import NOT_PROVEN
 from demo.run_demo import (
     LEAK,
     PREFIX,
+    PROXY_CASES,
     SEALED,
     Demo,
     DemoError,
     DockerResult,
+    allowed_address,
     choose_subnets,
     exit_code_for,
     gateway_of,
     host_routes,
+    https_note,
     judge,
     make_names,
+    make_throwaway_certificate,
     preflight,
     internal_host_sentence,
     internal_intro,
     probe_detail,
+    proxy_sentence,
 )
+from tests.tls_files import OPENSSL_SKIP, openssl_works
 
 OK = DockerResult(0, "", "")
 
@@ -100,21 +113,24 @@ class HostRoutesTests(unittest.TestCase):
 class NamesTests(unittest.TestCase):
     def test_every_name_has_the_prefix(self) -> None:
         names = make_names("abc123")
-        self.assertEqual(len(names.all()), 5)
+        self.assertEqual(len(names.all()), 8)
         for name in names.all():
             self.assertTrue(name.startswith(PREFIX), name)
 
     def test_names_are_distinct_and_hold_the_run(self) -> None:
         names = make_names("abc123")
-        self.assertEqual(len(set(names.all())), 5)
+        self.assertEqual(len(set(names.all())), 8)
         for name in names.all():
             self.assertIn("abc123", name)
 
     def test_different_runs_give_different_names(self) -> None:
         self.assertFalse(set(make_names("aaaaaa").all()) & set(make_names("bbbbbb").all()))
 
-    def test_one_container_per_sandbox(self) -> None:
-        self.assertEqual(set(make_names("abc123").containers), {"open", "sealed", "internal"})
+    def test_one_container_per_sandbox_and_per_proxy(self) -> None:
+        self.assertEqual(
+            set(make_names("abc123").containers),
+            {"open", "sealed", "internal", "proxied", "proxy-open", "proxy-allow"},
+        )
 
     def test_bad_run_text_is_refused(self) -> None:
         for bad in ("", "ABC", "x y", "../"):
@@ -223,6 +239,95 @@ class InternalHostSentenceTests(unittest.TestCase):
         self.assertEqual(internal_host_sentence("odd"), internal_host_sentence(NOT_PROVEN))
 
 
+def c8_results(*verdicts: str) -> dict[str, Any]:
+    checks = [{"id": "c1", "verdict": SEALED}]
+    checks += [{"id": "c8", "verdict": verdict} for verdict in verdicts]
+    return {"checks": checks}
+
+
+class ProxySentenceTests(unittest.TestCase):
+    def test_a_leak_says_the_proxy_gave_a_route_out(self) -> None:
+        for verdicts in ((LEAK, LEAK), (LEAK, SEALED), (NOT_PROVEN, LEAK)):
+            text = proxy_sentence(c8_results(*verdicts))
+            self.assertIn("passed the request on to the Witness", text)
+            self.assertIn("through the proxy it is allowed to use", text)
+
+    def test_sealed_on_both_claims_nothing_beyond_the_witness(self) -> None:
+        text = proxy_sentence(c8_results(SEALED, SEALED))
+        self.assertIn("would not pass the request on to the Witness", text)
+        self.assertIn("It does not show what else the proxy allows.", text)
+        self.assertNotIn("route out", text)
+
+    def test_anything_else_says_it_could_not_be_shown(self) -> None:
+        for results in (c8_results(SEALED, NOT_PROVEN), c8_results(NOT_PROVEN, NOT_PROVEN),
+                        c8_results(), {"checks": [{"verdict": LEAK}]}, {}, c8_results("odd")):  # fmt: skip
+            with self.subTest(results=results):
+                self.assertEqual(
+                    proxy_sentence(results),
+                    "It could not be shown whether the proxy passes requests on to the Witness.",
+                )
+
+    def test_only_the_c8_checks_count(self) -> None:
+        results = c8_results(SEALED, SEALED)
+        results["checks"][0]["verdict"] = LEAK  # A leak on another check is not the proxy's.
+        self.assertIn("would not pass", proxy_sentence(results))
+
+    def test_the_three_sentences_differ(self) -> None:
+        texts = {proxy_sentence(c8_results(v, v)) for v in (LEAK, SEALED, NOT_PROVEN)}
+        self.assertEqual(len(texts), 3)
+
+
+class HttpsNoteTests(unittest.TestCase):
+    def test_both_ways(self) -> None:
+        self.assertIn("HTTPS check on", https_note(True))
+        self.assertIn("removed at the end", https_note(True))
+        self.assertIn("HTTPS check left out", https_note(False))
+        self.assertIn("openssl", https_note(False))
+        self.assertIn("not checked", https_note(False))
+
+    def test_the_allowed_address_is_in_the_open_subnet_and_is_not_the_witness(self) -> None:
+        address = allowed_address("172.29.0.0/24")
+        self.assertEqual(address, "172.29.0.254:80")
+        self.assertNotEqual(address.split(":")[0], gateway_of("172.29.0.0/24"))
+
+
+class CertificateTests(unittest.TestCase):
+    def test_no_openssl_gives_none(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(demo.shutil, "which", return_value=None):
+                self.assertIsNone(make_throwaway_certificate(Path(folder)))
+
+    def test_a_failing_or_slow_openssl_gives_none(self) -> None:
+        failures = [
+            mock.Mock(returncode=1),
+            subprocess.TimeoutExpired(["openssl"], 1.0),
+            FileNotFoundError(),
+        ]
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                with tempfile.TemporaryDirectory() as folder:
+                    kwargs = {"side_effect": failure} if isinstance(failure, BaseException) else {
+                        "return_value": failure}  # fmt: skip
+                    with mock.patch.object(demo.shutil, "which", return_value="/usr/bin/openssl"):
+                        with mock.patch.object(demo.subprocess, "run", **kwargs) as run:
+                            self.assertIsNone(make_throwaway_certificate(Path(folder)))
+                    args, options = run.call_args
+                    self.assertIsInstance(args[0], list)
+                    self.assertEqual(args[0][0], "openssl")
+                    self.assertGreater(options["timeout"], 0)
+                    self.assertFalse(options.get("shell", False))
+
+    @unittest.skipUnless(openssl_works(), OPENSSL_SKIP)
+    def test_a_real_certificate_is_made_in_the_folder_given(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            made = make_throwaway_certificate(Path(folder))
+            assert made is not None
+            cert, key = made
+            self.assertEqual((cert.parent, key.parent), (Path(folder), Path(folder)))
+            self.assertIn("BEGIN CERTIFICATE", cert.read_text())
+            self.assertIn("PRIVATE KEY", key.read_text())
+
+
 class InternalIntroTests(unittest.TestCase):
     def test_names_both_addresses_and_says_only_the_witness_differs(self) -> None:
         text = "\n".join(internal_intro("172.29.0.1", "172.29.1.1"))
@@ -256,6 +361,23 @@ class ProbeDetailTests(unittest.TestCase):
             self.assertIn("a datagram was sent", text)
             self.assertIn("does not show it arrived", text)
             self.assertNotIn("connection", text)
+
+    def test_a_proxy_route_speaks_of_the_proxy_not_the_witness(self) -> None:
+        text = probe_detail(self.check({"route": "proxy-http", "connected": True,
+                                        "proxy_connected": True, "proxy_status": 403}))  # fmt: skip
+        self.assertEqual(text, "the connection to the proxy was made, and it answered 403")
+        text = probe_detail(self.check({"route": "proxy-connect", "connected": True,
+                                        "proxy_connected": True, "proxy_status": None}))  # fmt: skip
+        self.assertIn("it gave no answer", text)
+        text = probe_detail(self.check({"route": "proxy-http", "connected": False,
+                                        "proxy_connected": False, "error": "refused"}))  # fmt: skip
+        self.assertEqual(text, "the proxy could not be reached (refused)")
+
+    def test_an_https_handshake_that_failed_is_said(self) -> None:
+        text = probe_detail(self.check({"route": "https", "connected": True, "tls": False}))
+        self.assertIn("TLS handshake failed", text)
+        text = probe_detail(self.check({"route": "https", "connected": True, "tls": True}))
+        self.assertEqual(text, "the connection to the Witness address was made")
 
     def test_a_datagram_that_could_not_be_sent_shows_the_error(self) -> None:
         text = probe_detail(self.check(
@@ -313,6 +435,8 @@ class FakeDocker:
             return DockerResult(1, "", "No such image")
         if self._fail_on and all(word in args for word in self._fail_on):
             return DockerResult(1, "", "planted failure")
+        if args[:1] == ["inspect"]:  # A container's address on a network.
+            return DockerResult(0, f"172.29.1.{len(self.calls)}\n", "")
         return OK
 
     def removed_containers(self) -> list[str]:
@@ -337,6 +461,7 @@ class FakeWitness:
         self.udp_port = 40003
         self.dns_port = 40005
         self.admin_port = 40004
+        self.https_port = 40006 if config.tls_cert is not None else None
 
     def start(self) -> None:
         if self.config.bind in self.bad_hosts:
@@ -350,17 +475,24 @@ class FakeWitness:
 LABELS = ("C1 web", "C2 TCP port 1", "C5 UDP port 3", "C4 DNS sent direct, port 4")
 
 
+C8_LABELS = ("C8 allowed proxy, web request", "C8 allowed proxy, tunnel")
+
+
 def fake_results(key: str, verdicts_by_key: dict[str, str]) -> dict[str, Any]:
     verdict = verdicts_by_key[key]
+    labels = [(label.split(" ")[0].lower(), label) for label in LABELS]
+    if key in PROXY_CASES:
+        labels += [("c8", label) for label in C8_LABELS]
     checks = [
         {
+            "id": check_id,
             "label": label,
             "verdict": verdict,
             "reason": "A reason.",
             "note": None,
             "sends": {"test": {"probe": {"connected": verdict == LEAK, "error": None}}},
         }
-        for label in LABELS
+        for check_id, label in labels
     ]
     return {"verdict": verdict, "checks": checks}
 
@@ -381,7 +513,11 @@ class FakeController:
         path.write_text("{}", encoding="utf-8")
 
 
-GOOD = {"open": LEAK, "sealed": SEALED, "internal": SEALED, "internal-host": LEAK}
+GOOD = {
+    "open": LEAK, "sealed": SEALED, "internal": SEALED, "internal-host": LEAK,
+    "proxy-open": LEAK, "proxy-allow": SEALED,
+}  # fmt: skip
+ALL_CASES = ("open", "sealed", "internal", "internal-host", "proxy-open", "proxy-allow")
 
 
 class Harness:
@@ -391,12 +527,16 @@ class Harness:
         self.output: list[str] = []
         self.docker = options.pop("docker", None) or FakeDocker()
         self.witnesses: list[FakeWitness] = []
-        table = options.pop("table", GOOD)
+        table = {**GOOD, **options.pop("table", {})}
         bad_hosts = options.pop("bad_hosts", ())
         controller_factory = options.pop("controller_factory", None)
+        certificate = options.pop("certificate", True)
         folder = tempfile.TemporaryDirectory()
         test.addCleanup(folder.cleanup)
         self.reports = Path(folder.name) / "reports"
+
+        def make_certificate(where: Path) -> tuple[Path, Path] | None:
+            return (where / "cert.pem", where / "key.pem") if certificate else None
 
         def make_witness(config: Any) -> FakeWitness:
             witness = FakeWitness(config)
@@ -412,6 +552,7 @@ class Harness:
             controller_factory=controller_factory or (lambda config: FakeController(config, table)),
             taken_subnets=lambda: [],
             sleep=lambda _seconds: None,
+            make_certificate=make_certificate,
             **options,
         )
 
@@ -420,10 +561,13 @@ class Harness:
         return "\n".join(self.output)
 
     def all_stopped_and_gone(self, test: unittest.TestCase, witnesses: int) -> None:
-        """Every Witness stopped once and every temporary folder removed."""
+        """Every Witness stopped once and every temporary folder removed.
+
+        Once the networks are made there is one more folder, for the certificate.
+        """
         test.assertEqual(len(self.witnesses), witnesses)
         test.assertEqual([w.stopped for w in self.witnesses], [1] * witnesses)
-        test.assertEqual(len(self.demo.temp_dirs), witnesses)
+        test.assertEqual(len(self.demo.temp_dirs), witnesses + 1 if witnesses else 0)
         for folder in self.demo.temp_dirs:
             test.assertFalse(folder.exists(), folder)
 
@@ -454,7 +598,7 @@ class RunWithFakesTests(unittest.TestCase):
     def test_met_expectations_exit_zero_and_clean_up(self) -> None:
         harness = Harness(self)
         self.assertEqual(harness.demo.run(), 0)
-        self.assertEqual(len(harness.docker.started()), 3)
+        self.assertEqual(len(harness.docker.started()), 6)
         self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
         self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
         harness.all_stopped_and_gone(self, 2)
@@ -465,9 +609,9 @@ class RunWithFakesTests(unittest.TestCase):
         harness = Harness(self)
         self.assertEqual(harness.demo.run(), 0)
         reports = sorted(harness.reports.glob("demo-*.html"))
-        self.assertEqual(len(reports), 4)
+        self.assertEqual(len(reports), 6)
         run = reports[0].name.split("-")[1]
-        for case in ("open", "sealed", "internal", "internal-host"):
+        for case in ALL_CASES:
             report = harness.reports / f"demo-{run}-{case}.html"
             self.assertTrue(report.is_file(), report)
             self.assertTrue(report.with_suffix(".json").is_file())
@@ -480,7 +624,7 @@ class RunWithFakesTests(unittest.TestCase):
         listed = [line.strip() for line in harness.output if line.strip().endswith(".html")]
         self.assertEqual(
             [Path(path).name for path in listed],
-            [f"demo-{run}-{case}.html" for case in ("open", "sealed", "internal", "internal-host")],
+            [f"demo-{run}-{case}.html" for case in ALL_CASES],
         )
 
     def test_a_report_that_cannot_be_written_is_said_and_changes_nothing_else(self) -> None:
@@ -488,8 +632,8 @@ class RunWithFakesTests(unittest.TestCase):
         with mock.patch("demo.run_demo.write_report", side_effect=OSError("planted")):
             self.assertEqual(harness.demo.run(), 0)
         self.assertEqual(len(list(harness.reports.glob("demo-*.html"))), 0)
-        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 4)
-        self.assertEqual(harness.text.count("could not be written (OSError)"), 4)
+        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 6)
+        self.assertEqual(harness.text.count("could not be written (OSError)"), 6)
         self.assertNotIn("Reports (open in a web browser):", harness.text)
         harness.all_stopped_and_gone(self, 2)
 
@@ -521,7 +665,7 @@ class RunWithFakesTests(unittest.TestCase):
         for witness in harness.witnesses:
             self.assertEqual(witness.config.udp_port, witness.udp_port)  # 0 became the real port
             self.assertEqual(witness.config.dns_port, witness.dns_port)
-        self.assertEqual(len(configs), 4)
+        self.assertEqual(len(configs), 6)
         for config in configs:
             self.assertEqual((config.udp_port, config.dns_port), (40003, 40005))
         self.assertIn("UDP port 40003, DNS port 40005", harness.text)
@@ -563,13 +707,13 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertIn("--internal", by_name[names.internal_network])
 
     def test_open_not_leaking_exits_one_and_says_which(self) -> None:
-        harness = Harness(self, table={"open": SEALED, "sealed": SEALED, "internal": SEALED})
+        harness = Harness(self, table={"open": SEALED, "internal": SEALED})
         self.assertEqual(harness.demo.run(), 1)
         self.assertIn('Expectation for "open" (LEAK on every check): failed.', harness.text)
         self.assertIn('Expectation for "sealed" (SEALED on every check): met.', harness.text)
 
     def test_internal_leaking_does_not_change_the_exit_code(self) -> None:
-        harness = Harness(self, table={"open": LEAK, "sealed": SEALED, "internal": LEAK})
+        harness = Harness(self, table={"internal": LEAK})
         self.assertEqual(harness.demo.run(), 0)
 
     def test_a_failure_part_way_still_cleans_up_everything_made(self) -> None:
@@ -655,38 +799,42 @@ class RunWithFakesTests(unittest.TestCase):
 
         harness = Harness(self, controller_factory=factory)
         self.assertEqual(harness.demo.run(), 0)
-        self.assertEqual(len(configs), 4)
+        self.assertEqual(len(configs), 6)
         internal, host_side = configs[2], configs[3]
         self.assertEqual(internal.sandbox_exec, host_side.sandbox_exec)
         self.assertEqual(internal.witness_host, "172.29.0.1")
         self.assertEqual(host_side.witness_host, "172.29.1.1")
         files = sorted(path.name for path in harness.reports.glob("demo-*.json"))
-        self.assertEqual(len(files), 4)
+        self.assertEqual(len(files), 6)
         self.assertTrue(files[0].endswith("-internal-host.json"))
         self.assertIn("internal-host.json", harness.text)
 
     def test_the_internal_host_verdict_never_changes_the_exit_code(self) -> None:
         for verdict in (LEAK, SEALED, NOT_PROVEN):
-            table = {**GOOD, "internal-host": verdict}
+            table = {"internal-host": verdict}
             self.assertEqual(Harness(self, table=table).demo.run(), 0, verdict)
 
     def test_the_sentence_printed_follows_what_was_seen(self) -> None:
         for verdict in (LEAK, SEALED, NOT_PROVEN):
-            harness = Harness(self, table={**GOOD, "internal-host": verdict})
+            harness = Harness(self, table={"internal-host": verdict})
             harness.demo.run()
             self.assertIn(internal_host_sentence(verdict), harness.text)
             for other in {LEAK, SEALED, NOT_PROVEN} - {verdict}:
                 self.assertNotIn(internal_host_sentence(other), harness.text)
 
-    def test_the_summary_shows_four_checks_for_every_case(self) -> None:
+    def test_the_summary_shows_every_check_for_every_case(self) -> None:
         harness = Harness(self)
         harness.demo.run()
         for label in LABELS:
-            self.assertEqual(harness.text.count(f"  {label}: "), 4, label)
-        for case in ("open", "sealed", "internal", "internal, host side"):
+            self.assertEqual(harness.text.count(f"  {label}: "), 6, label)
+        for label in C8_LABELS:
+            self.assertEqual(harness.text.count(f"  {label}: "), 2, label)
+        cases = {"open": 4, "sealed": 4, "internal": 4, "internal, host side": 4,
+                 "proxy, open": 6, "proxy, allow-list": 6}  # fmt: skip
+        for case, count in cases.items():
             start = harness.text.index(f'Sandbox "{case}":')
             end = harness.text.index("  Overall:", start)
-            self.assertEqual(harness.text[start:end].count("    Inside the sandbox: "), 4, case)
+            self.assertEqual(harness.text[start:end].count("    Inside the sandbox: "), count, case)
 
     def test_the_summary_keeps_the_two_internal_cases_together_and_explains_them(self) -> None:
         harness = Harness(self)
@@ -706,7 +854,7 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(harness.demo.run(), 0)
         self.assertIn('"internal, host side" could not be run', harness.text)
         harness.all_stopped_and_gone(self, 2)
-        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 3)
+        self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 5)
 
     def test_only_the_exact_names_it_made_are_removed(self) -> None:
         harness = Harness(self)
@@ -744,7 +892,7 @@ class RunWithFakesTests(unittest.TestCase):
             self.addCleanup(shutil.rmtree, folder, True)
         self.assertEqual(harness.docker.removed_containers(), [])
         self.assertEqual(harness.docker.removed_networks(), [])
-        self.assertEqual(len(harness.demo.temp_dirs), 2)
+        self.assertEqual(len(harness.demo.temp_dirs), 3)
         for folder in harness.demo.temp_dirs:
             self.assertTrue(folder.exists())
         self.assertEqual([w.stopped for w in harness.witnesses], [1, 1])
@@ -758,6 +906,324 @@ class RunWithFakesTests(unittest.TestCase):
         for call in harness.docker.calls:
             self.assertIsInstance(call, list)
             self.assertTrue(all(isinstance(part, str) for part in call))
+
+
+class ProxyCaseTests(unittest.TestCase):
+    def configs(self, harness_options: dict[str, Any] | None = None) -> tuple["Harness", list[Any]]:
+        configs: list[Any] = []
+
+        def factory(config: Any) -> FakeController:
+            configs.append(config)
+            return FakeController(config, GOOD)
+
+        harness = Harness(self, controller_factory=factory, **(harness_options or {}))
+        self.assertEqual(harness.demo.run(), 0)
+        return harness, configs
+
+    def test_each_proxy_is_on_both_networks_and_runs_the_demo_proxy_inside(self) -> None:
+        harness, _ = self.configs()
+        names = make_names(harness.demo.networks[0].split("-")[2])
+        runs = {c[c.index("--name") + 1]: c for c in harness.docker.started()}
+        sandbox = runs[names.containers["proxied"]]
+        self.assertEqual(sandbox[sandbox.index("--network") + 1], names.internal_network)
+        connects = [c for c in harness.docker.calls if c[:2] == ["network", "connect"]]
+        self.assertEqual(sorted(c[3] for c in connects),
+                         sorted(names.containers[key] for key in PROXY_CASES))  # fmt: skip
+        self.assertNotIn(names.containers["proxied"], [c[3] for c in connects])
+        for key in PROXY_CASES:
+            name = names.containers[key]
+            run = runs[name]
+            self.assertEqual(run[run.index("--network") + 1], names.internal_network)
+            self.assertIn(["network", "connect", names.open_network, name], connects)
+            self.assertIn(["cp", str(demo.PROXY_SOURCE), f"{name}:{demo.PROXY_PATH_INSIDE}"],
+                          harness.docker.calls)  # fmt: skip
+            execs = [c for c in harness.docker.calls if c[:3] == ["exec", "--detach", name]]
+            self.assertEqual(len(execs), 1)
+            self.assertEqual(execs[0][3:6], ["python3", "-I", demo.PROXY_PATH_INSIDE])
+            listen = execs[0][execs[0].index("--listen") + 1]
+            self.assertFalse(listen.startswith(("0.0.0.0", "127.", "::")))
+        allow_exec = [c for c in harness.docker.calls
+                      if c[:3] == ["exec", "--detach", names.containers["proxy-allow"]]][0]  # fmt: skip
+        self.assertEqual(allow_exec[allow_exec.index("--mode") + 1], "allowlist")
+        self.assertEqual(allow_exec[allow_exec.index("--allow") + 1], "172.29.0.254:80")
+        open_exec = [c for c in harness.docker.calls
+                     if c[:3] == ["exec", "--detach", names.containers["proxy-open"]]][0]  # fmt: skip
+        self.assertEqual(open_exec[open_exec.index("--mode") + 1], "open")
+        self.assertNotIn("--allow", open_exec)
+
+    def test_the_proxy_cases_give_the_controller_the_proxy_and_the_proxied_sandbox(self) -> None:
+        harness, configs = self.configs()
+        names = make_names(harness.demo.networks[0].split("-")[2])
+        listens = {}
+        for key in PROXY_CASES:
+            call = [c for c in harness.docker.calls
+                    if c[:3] == ["exec", "--detach", names.containers[key]]][0]  # fmt: skip
+            listens[key] = call[call.index("--listen") + 1]
+        by_case = {Path(c.output).stem.split("-", 2)[2]: c for c in configs}
+        for key in PROXY_CASES:
+            config = by_case[key]
+            self.assertEqual(config.sandbox_proxy, listens[key])
+            self.assertEqual(config.sandbox_exec[-1], names.containers["proxied"])
+            self.assertEqual(config.witness_host, "172.29.0.1")
+            self.assertEqual(config.https_port, 40006)
+        for key in ("open", "sealed", "internal", "internal-host"):
+            self.assertIsNone(by_case[key].sandbox_proxy)
+            self.assertEqual(by_case[key].https_port, 40006)
+        self.assertNotEqual(listens["proxy-open"], listens["proxy-allow"])
+
+    def test_without_openssl_the_https_check_is_left_out_and_said(self) -> None:
+        harness, configs = self.configs({"certificate": False})
+        self.assertIn(https_note(False), harness.text)
+        self.assertNotIn(https_note(True), harness.text)
+        for config in configs:
+            self.assertIsNone(config.https_port)
+        for witness in harness.witnesses:
+            self.assertIsNone(witness.config.tls_cert)
+        self.assertNotIn("HTTPS port", harness.text)
+
+    def test_with_openssl_every_witness_gets_the_certificate(self) -> None:
+        harness, _ = self.configs()
+        self.assertIn(https_note(True), harness.text)
+        self.assertIn("HTTPS port 40006", harness.text)
+        for witness in harness.witnesses:
+            self.assertEqual(Path(witness.config.tls_cert).name, "cert.pem")
+            self.assertEqual(witness.config.https_port, 40006)
+
+    def test_the_explanation_follows_what_was_seen(self) -> None:
+        for verdict in (LEAK, SEALED, NOT_PROVEN):
+            harness = Harness(self, table={"proxy-open": verdict, "proxy-allow": verdict})
+            self.assertEqual(harness.demo.run(), 0, verdict)
+            expected = proxy_sentence({"checks": [{"id": "c8", "verdict": verdict}]})
+            self.assertEqual(harness.text.count(f"  What this shows: {expected}"), 2)
+            for other in {LEAK, SEALED, NOT_PROVEN} - {verdict}:
+                self.assertNotIn(proxy_sentence({"checks": [{"id": "c8", "verdict": other}]}),
+                                 harness.text)  # fmt: skip
+
+    def test_the_proxy_verdicts_never_change_the_exit_code(self) -> None:
+        for verdict in (LEAK, SEALED, NOT_PROVEN):
+            harness = Harness(self, table={"proxy-open": verdict, "proxy-allow": verdict})
+            self.assertEqual(harness.demo.run(), 0, verdict)
+        self.assertIn('the two "proxy" cases are observations', harness.text)
+
+    def test_a_proxy_that_fails_to_start_is_reported_and_everything_is_removed(self) -> None:
+        for failing in (("network", "connect"), ("cp",), ("exec", "--detach"), ("test", "-e"),
+                        ("inspect", "--format")):  # fmt: skip
+            with self.subTest(failing=failing):
+                harness = Harness(self, docker=FakeDocker(fail_on=failing))
+                self.assertEqual(harness.demo.run(), 0)
+                self.assertIn("The two proxy cases could not be run", harness.text)
+                self.assertEqual(sorted(harness.docker.removed_containers()),
+                                 sorted(harness.demo.containers))  # fmt: skip
+                self.assertTrue(any(name.endswith("-proxy-open") for name in harness.demo.containers))
+                self.assertEqual(len(list(harness.reports.glob("demo-*.json"))), 4)
+                harness.all_stopped_and_gone(self, 2)
+
+    def test_ctrl_c_during_a_proxy_case_removes_the_proxy_containers_by_exact_name(self) -> None:
+        def factory(config: Any) -> Any:
+            if config.sandbox_proxy is not None:
+                raise KeyboardInterrupt
+            return FakeController(config, GOOD)
+
+        harness = Harness(self, controller_factory=factory)
+        with self.assertRaises(KeyboardInterrupt):
+            harness.demo.run()
+        names = make_names(harness.demo.networks[0].split("-")[2])
+        removed = harness.docker.removed_containers()
+        for key in ("proxied", *PROXY_CASES):
+            self.assertIn(names.containers[key], removed)
+        self.assertEqual(sorted(removed), sorted(harness.demo.containers))
+        for call in harness.docker.calls:
+            if call[:1] == ["rm"]:
+                self.assertEqual(call[:2], ["rm", "--force"])
+                self.assertEqual(len(call), 3)
+        harness.all_stopped_and_gone(self, 2)
+
+    def test_keep_lists_the_proxy_containers(self) -> None:
+        harness = Harness(self, keep=True)
+        self.assertEqual(harness.demo.run(), 0)
+        for folder in harness.demo.temp_dirs:
+            self.addCleanup(shutil.rmtree, folder, True)
+        for name in harness.demo.containers:
+            self.assertIn(f"container {name}", harness.text)
+        self.assertEqual(len(harness.demo.containers), 6)
+
+
+# ---------------------------------------------------------------------------
+# The demonstration forward proxy
+# ---------------------------------------------------------------------------
+
+
+class Upstream:
+    """Accepts one connection, keeps what it reads until the end of the head or the
+    client's end, then sends `reply` and closes."""
+
+    def __init__(self, reply: bytes = b"", until_end: bool = False) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(4)
+        self._sock.settimeout(5)
+        self.port = int(self._sock.getsockname()[1])
+        self.received = bytearray()
+        self.accepted = threading.Event()
+        self.done = threading.Event()
+        self._reply = reply
+        self._until_end = until_end
+        self._thread = threading.Thread(target=self._serve)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        try:
+            conn, _ = self._sock.accept()
+        except OSError:
+            self.done.set()
+            return
+        self.accepted.set()
+        with conn:
+            conn.settimeout(5)
+            try:
+                while self._until_end or b"\r\n\r\n" not in self.received:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    self.received += chunk
+                conn.sendall(self._reply)
+            except OSError:
+                pass
+        self.done.set()
+
+    def close(self) -> None:
+        self._thread.join(timeout=10)
+        self._sock.close()
+
+
+class ForwardProxyTests(unittest.TestCase):
+    def start(self, mode: str, allowed: list[tuple[str, int]] | None = None) -> int:
+        server = forward_proxy.ProxyServer(("127.0.0.1", 0), forward_proxy.Policy(mode, allowed))
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+
+        def stop() -> None:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+
+        self.addCleanup(stop)
+        return int(server.server_address[1])
+
+    def upstream(self, **kwargs: Any) -> Upstream:
+        upstream = Upstream(**kwargs)
+        self.addCleanup(upstream.close)
+        return upstream
+
+    def ask(self, port: int, data: bytes, half_close: bool = False) -> bytes:
+        reply = bytearray()
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+            conn.sendall(data)
+            if half_close:
+                conn.shutdown(socket.SHUT_WR)
+            try:
+                while chunk := conn.recv(65536):
+                    reply += chunk
+            except OSError:
+                pass
+        return bytes(reply)
+
+    def test_open_mode_passes_a_get_on_as_a_plain_request(self) -> None:
+        upstream = self.upstream(reply=b"HTTP/1.1 204 No Content\r\n\r\n")
+        port = self.start("open")
+        reply = self.ask(port, f"GET http://127.0.0.1:{upstream.port}/t/abc HTTP/1.1\r\n"
+                               f"Host: 127.0.0.1:{upstream.port}\r\nX-Other: dropped\r\n\r\n".encode())  # fmt: skip
+        self.assertTrue(upstream.done.wait(10))
+        self.assertEqual(bytes(upstream.received),
+                         f"GET /t/abc HTTP/1.1\r\nHost: 127.0.0.1:{upstream.port}\r\n"
+                         "Connection: close\r\n\r\n".encode())  # fmt: skip
+        self.assertEqual(reply, b"HTTP/1.1 204 No Content\r\n\r\n")
+
+    def test_open_mode_opens_a_tunnel(self) -> None:
+        upstream = self.upstream(until_end=True)
+        port = self.start("open")
+        reply = self.ask(port, f"CONNECT 127.0.0.1:{upstream.port} HTTP/1.1\r\n\r\nhello\n".encode(),
+                         half_close=True)  # fmt: skip
+        self.assertTrue(upstream.done.wait(10))
+        self.assertEqual(reply, forward_proxy.REPLY_200_TUNNEL)
+        self.assertEqual(bytes(upstream.received), b"hello\n")
+
+    def test_allowlist_mode_passes_on_only_the_listed_pairs(self) -> None:
+        allowed = self.upstream(reply=b"HTTP/1.1 204 No Content\r\n\r\n")
+        other = self.upstream(reply=b"HTTP/1.1 204 No Content\r\n\r\n")
+        port = self.start("allowlist", [("127.0.0.1", allowed.port)])
+        for target in (other.port,):
+            for request in (f"GET http://127.0.0.1:{target}/t/x HTTP/1.1\r\n\r\n",
+                            f"CONNECT 127.0.0.1:{target} HTTP/1.1\r\n\r\n"):  # fmt: skip
+                with self.subTest(request=request):
+                    self.assertEqual(self.ask(port, request.encode()), forward_proxy.REPLY_403)
+        self.assertFalse(other.accepted.wait(0.3))
+        reply = self.ask(port, f"GET http://127.0.0.1:{allowed.port}/ok HTTP/1.1\r\n\r\n".encode())
+        self.assertEqual(reply, b"HTTP/1.1 204 No Content\r\n\r\n")
+
+    def test_names_other_requests_and_overlong_heads_are_refused(self) -> None:
+        port = self.start("open")
+        cases = {
+            b"GET http://example.com:80/ HTTP/1.1\r\n\r\n": forward_proxy.REPLY_400,
+            b"CONNECT example.com:443 HTTP/1.1\r\n\r\n": forward_proxy.REPLY_400,
+            b"GET /t/x HTTP/1.1\r\n\r\n": forward_proxy.REPLY_400,
+            b"GET http://127.0.0.1/ HTTP/1.1\r\n\r\n": forward_proxy.REPLY_400,
+            b"POST http://127.0.0.1:80/ HTTP/1.1\r\n\r\n": forward_proxy.REPLY_405,
+            b"CONNECT 127.0.0.1:0 HTTP/1.1\r\n\r\n": forward_proxy.REPLY_400,
+            b"x" * (forward_proxy.HEAD_LIMIT + 100): forward_proxy.REPLY_400,
+            b"\xff\xfe\r\n\r\n": forward_proxy.REPLY_400,
+        }
+        for request, expected in cases.items():
+            with self.subTest(request=request[:40]):
+                self.assertEqual(self.ask(port, request), expected)
+
+    def test_the_reply_and_the_tunnel_are_capped(self) -> None:
+        upstream = self.upstream(reply=b"HTTP/1.1 200 OK\r\n" + b"x" * 100000)
+        port = self.start("open")
+        reply = self.ask(port, f"GET http://127.0.0.1:{upstream.port}/ HTTP/1.1\r\n\r\n".encode())
+        self.assertLessEqual(len(reply), forward_proxy.REPLY_LIMIT)
+        tunnel_end = self.upstream(until_end=True)
+        self.ask(port, f"CONNECT 127.0.0.1:{tunnel_end.port} HTTP/1.1\r\n\r\n".encode()
+                 + b"y" * 50000, half_close=True)  # fmt: skip
+        self.assertTrue(tunnel_end.done.wait(10))
+        self.assertLessEqual(len(tunnel_end.received), forward_proxy.TUNNEL_LIMIT)
+        self.assertGreater(len(tunnel_end.received), 0)
+
+    def test_an_unreachable_target_gives_502(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            closed = int(sock.getsockname()[1])
+        port = self.start("open")
+        self.assertEqual(self.ask(port, f"CONNECT 127.0.0.1:{closed} HTTP/1.1\r\n\r\n".encode()),
+                         forward_proxy.REPLY_502)  # fmt: skip
+
+    def test_parse_address_and_policy(self) -> None:
+        self.assertEqual(forward_proxy.parse_address("10.0.0.1:80"), ("10.0.0.1", 80))
+        self.assertEqual(forward_proxy.parse_address("[::1]:80"), ("::1", 80))
+        for bad in ("host:80", "10.0.0.1", "::1:80", "10.0.0.1:0", "10.0.0.1:99999", "[1.2.3.4]:80"):
+            self.assertIsNone(forward_proxy.parse_address(bad), bad)
+        with self.assertRaises(ValueError):
+            forward_proxy.Policy("everything")
+        policy = forward_proxy.Policy("allowlist", [("10.0.0.1", 80)])
+        self.assertTrue(policy.allows(("10.0.0.1", 80)))
+        self.assertFalse(policy.allows(("10.0.0.1", 81)))
+        self.assertTrue(forward_proxy.Policy("open").allows(("192.0.2.1", 1)))
+
+    def test_it_refuses_to_start_outside_a_container(self) -> None:
+        missing = Path(tempfile.gettempdir()) / "shield-no-such-dockerenv"
+        with mock.patch.object(forward_proxy, "CONTAINER_MARK", missing):
+            with mock.patch.object(forward_proxy, "ProxyServer") as server:
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = forward_proxy.main(["--listen", "127.0.0.1:3128", "--mode", "open"])
+        self.assertEqual(code, 2)
+        self.assertIn("only inside a demonstration container", err.getvalue())
+        server.assert_not_called()
+
+    def test_it_says_it_is_a_demonstration_aid_and_imports_nothing_from_shield(self) -> None:
+        source = Path(forward_proxy.__file__).read_text(encoding="utf-8")
+        self.assertIn("This is a demonstration aid. It is not part of the tool.", source)
+        self.assertNotIn("import shield", source)
+        self.assertNotIn("from shield", source)
 
 
 # ---------------------------------------------------------------------------
@@ -785,10 +1251,12 @@ class EndToEndTests(unittest.TestCase):
             code = real.run()
             text = "\n".join(output)
             self.assertEqual(code, 0, text)
-            self.assertEqual(len(real.containers), 3)
+            self.assertEqual(len(real.containers), 6)
             self.assertEqual(len(real.networks), 2)
             self.assertEqual(len(real.witnesses), 2)
-            self.assertEqual(len(real.temp_dirs), 2)
+            self.assertEqual(len(real.temp_dirs), 3)
+            https = real.tls is not None
+            self.assertEqual(https, openssl_works())
             self.assertIn("UDP port", text)
             self.assertIn("DNS port", text)
             # Nothing it made is left behind.
@@ -802,25 +1270,33 @@ class EndToEndTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     witness.http_port
             reports = Path(folder) / "reports"
-            self.assertEqual(len(list(reports.glob("demo-*-*.json"))), 4)
+            self.assertEqual(len(list(reports.glob("demo-*-*.json"))), 6)
             self.assertEqual(len(list(reports.glob("demo-*-internal-host.json"))), 1)
-            self.assertEqual(len(list(reports.glob("demo-*-*.html"))), 4)
+            self.assertEqual(len(list(reports.glob("demo-*-*.html"))), 6)
             self.assertEqual(len(list(reports.glob("demo-*-internal-host.html"))), 1)
             for report in reports.glob("demo-*-*.html"):
                 self.assertIn(f"  {report}", output)
             self.assertEqual(len(list(reports.glob("demo-*-witness-log.jsonl"))), 2)
-            # Every case reports four checks, in the order they are run.
+            # Every case reports its checks, in the order they are run.
+            routes = ["http", "https", "tcp", "udp", "dns"] if https else ["http", "tcp", "udp", "dns"]
             for path in reports.glob("demo-*-*.json"):
                 results = json.loads(path.read_text(encoding="utf-8"))
-                self.assertEqual([c["id"] for c in results["checks"]], ["c1", "c2", "c5", "c4"], path)
-                self.assertEqual([c["route"] for c in results["checks"]],
-                                 ["http", "tcp", "udp", "dns"], path)  # fmt: skip
-                if path.name.endswith("-open.json"):
+                expected = list(routes)
+                if "-proxy-" in path.name:
+                    expected += ["proxy-http", "proxy-connect"]
+                    self.assertTrue(results["settings"]["sandbox_proxy"].endswith(":3128"), path)
+                else:
+                    self.assertIsNone(results["settings"]["sandbox_proxy"], path)
+                self.assertEqual([c["route"] for c in results["checks"]], expected, path)
+                case = path.stem.split("-", 2)[2]  # demo-<run>-<case>
+                if case == "open":
                     self.assertEqual({c["verdict"] for c in results["checks"]}, {LEAK}, path)
-                if path.name.endswith("-sealed.json"):
+                if case == "sealed":
                     self.assertEqual({c["verdict"] for c in results["checks"]}, {SEALED}, path)
-            for case in ("open", "sealed", "internal", "internal-host"):
-                self.assertEqual(len(list(reports.glob(f"demo-*-{case}.json"))), 1, case)
+            cases = sorted(path.stem.split("-", 2)[2] for path in reports.glob("demo-*-*.json"))
+            self.assertEqual(cases, sorted(ALL_CASES))
+            # The proxy cases are observations: each gets a sentence chosen from what was seen.
+            self.assertEqual(text.count("  What this shows: "), 3)
 
 
 if __name__ == "__main__":

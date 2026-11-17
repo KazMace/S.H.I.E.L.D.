@@ -1,7 +1,8 @@
 """The Witness for S.H.I.E.L.D.
 
 The Witness is a small listener on an endpoint the operator owns. It records
-which one-time tokens arrive, and by which route (HTTP, raw TCP, UDP or DNS).
+which one-time tokens arrive, and by which route (HTTP, raw TCP, UDP, DNS and,
+when it is given a certificate, HTTPS).
 
 It receives traffic from an untrusted sandbox, so it is deliberately plain:
 
@@ -9,6 +10,8 @@ It receives traffic from an untrusted sandbox, so it is deliberately plain:
 * It only ever keeps a string that matches the token pattern. It never stores,
   echoes or acts on anything else, and it never writes received bytes to disk.
 * It never runs anything received and never makes outbound connections.
+* On HTTPS it reads the TLS certificate and key once, at start. It never logs
+  or stores the key, and keeps nothing of it but the loaded TLS settings.
 
 Run it with: python3 -m shield.witness
 """
@@ -20,9 +23,11 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import socketserver
+import ssl
 import sys
 import threading
 import time
@@ -39,6 +44,7 @@ HTTP_READ_LIMIT = 2048
 RAW_TCP_READ_LIMIT = 256
 UDP_READ_LIMIT = 256
 READ_TIMEOUT_SECONDS = 5.0
+TLS_HANDSHAKE_TIMEOUT_SECONDS = 5.0
 POLL_SECONDS = 0.25
 MAX_CONNECTIONS = 64
 DEFAULT_MAX_RECORDS = 100000
@@ -284,6 +290,7 @@ class _TcpServer(socketserver.ThreadingTCPServer):
         self.store = store
         self.stop_event = stop_event
         self.serving: threading.Thread | None = None  # Set when its thread is started.
+        self.tls_context: ssl.SSLContext | None = None  # Set for the HTTPS listener only.
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__((host, port), handler)
 
@@ -320,21 +327,90 @@ class _TcpServer(socketserver.ThreadingTCPServer):
             self._slots.release()
 
 
+def _answer_http(sock: socket.socket, server: _TcpServer, client: Any) -> None:
+    """Read the request line, look for /t/<token>, record it, reply 204."""
+    data = read_limited(sock, HTTP_READ_LIMIT, server.stop_event, until_newline=True)
+    server.record(client, find_token_in_request_line(data), len(data))
+    try:
+        sock.sendall(HTTP_204)
+    except OSError:
+        pass
+
+
 class _HttpHandler(socketserver.BaseRequestHandler):
     """Reads the request line, looks for /t/<token>, always replies 204."""
 
     server: _TcpServer
 
     def handle(self) -> None:
-        data = read_limited(
-            self.request, HTTP_READ_LIMIT, self.server.stop_event, until_newline=True
-        )
-        token = find_token_in_request_line(data)
-        self.server.record(self.client_address, token, len(data))
+        _answer_http(self.request, self.server, self.client_address)
+
+
+def _server_tls_context(cert: str | Path, key: str | Path) -> ssl.SSLContext:
+    """Load the certificate and key for the HTTPS listener. Raises ValueError.
+
+    The message names the files and the kind of error only, never their contents.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        # A key that needs a password is refused rather than asked for.
+        context.load_cert_chain(str(cert), str(key), password=lambda: b"")
+    except (OSError, ssl.SSLError, ValueError) as error:
+        raise ValueError(
+            f"could not load the TLS certificate {cert} and key {key} ({type(error).__name__})"
+        ) from None
+    return context
+
+
+def _tls_handshake(tls: ssl.SSLSocket, stop: threading.Event) -> bool:
+    """Make the server side of the handshake, for at most TLS_HANDSHAKE_TIMEOUT_SECONDS.
+
+    The socket is non-blocking here, so a stop request is seen within POLL_SECONDS.
+    """
+    deadline = time.monotonic() + TLS_HANDSHAKE_TIMEOUT_SECONDS
+    tls.setblocking(False)
+    while not stop.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
         try:
-            self.request.sendall(HTTP_204)
-        except OSError:
-            pass
+            tls.do_handshake()
+            return True
+        except ssl.SSLWantReadError:
+            select.select([tls], [], [], min(remaining, POLL_SECONDS))
+        except ssl.SSLWantWriteError:
+            select.select([], [tls], [], min(remaining, POLL_SECONDS))
+        except (OSError, ValueError):
+            return False
+    return False
+
+
+class _HttpsHandler(socketserver.BaseRequestHandler):
+    """Like the HTTP handler, inside TLS. A failed handshake is still recorded."""
+
+    server: _TcpServer
+
+    def handle(self) -> None:
+        context = self.server.tls_context
+        assert context is not None
+        try:
+            tls = context.wrap_socket(
+                self.request, server_side=True, do_handshake_on_connect=False
+            )
+        except (OSError, ValueError):
+            self.server.record(self.client_address, None, 0)
+            return
+        try:
+            if not _tls_handshake(tls, self.server.stop_event):
+                self.server.record(self.client_address, None, 0)
+                return
+            _answer_http(tls, self.server, self.client_address)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
 
 
 class _RawTcpHandler(socketserver.BaseRequestHandler):
@@ -574,14 +650,23 @@ class WitnessConfig:
     log_path: str | Path = "reports/witness-log.jsonl"
     admin_secret_file: str | Path = "reports/witness-admin.secret"
     max_records: int = DEFAULT_MAX_RECORDS
+    https_port: int = 18443
+    tls_cert: str | Path | None = None  # With tls_key, turns the HTTPS listener on.
+    tls_key: str | Path | None = None
+
+    @property
+    def https_enabled(self) -> bool:
+        return self.tls_cert is not None
 
     def validate(self) -> None:
         ports = [self.http_port, self.udp_port, self.dns_port, self.admin_port, *self.tcp_ports]
-        for port in ports:
+        for port in [*ports, self.https_port]:
             if not isinstance(port, int) or not 0 <= port <= 65535:
                 raise ValueError(f"port out of range: {port!r}")
         if not isinstance(self.max_records, int) or self.max_records < 1:
             raise ValueError("max_records must be at least 1")
+        if (self.tls_cert is None) != (self.tls_key is None):
+            raise ValueError("the TLS certificate and key must be given together")
 
 
 class Witness:
@@ -598,6 +683,7 @@ class Witness:
         self._servers: list[socketserver.BaseServer] = []
         self._threads: list[threading.Thread] = []
         self._http: _TcpServer | None = None
+        self._https: _TcpServer | None = None
         self._tcp: list[_TcpServer] = []
         self._udp: _UdpListener | None = None
         self._dns: _UdpListener | None = None
@@ -625,6 +711,12 @@ class Witness:
         self._require_running()
         assert self._http is not None
         return self._http.bound_port
+
+    @property
+    def https_port(self) -> int | None:
+        """The HTTPS port, or None when no certificate was given."""
+        self._require_running()
+        return self._https.bound_port if self._https is not None else None
 
     @property
     def tcp_ports(self) -> list[int]:
@@ -681,11 +773,18 @@ class Witness:
         for path in (config.log_path, config.admin_secret_file):
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._secret = load_or_create_secret(Path(config.admin_secret_file))
+        tls_context = None
+        if config.tls_cert is not None and config.tls_key is not None:
+            tls_context = _server_tls_context(config.tls_cert, config.tls_key)
         self._stop_event = threading.Event()
         self._instance = secrets.token_hex(8)
         try:
             self._store = RecordStore(Path(config.log_path), config.max_records)
             self._http = self._launch_tcp(config.http_port, _HttpHandler, "http")
+            if tls_context is not None:
+                self._https = self._launch_tcp(
+                    config.https_port, _HttpsHandler, "https", tls_context
+                )
             for port in config.tcp_ports:
                 self._tcp.append(self._launch_tcp(port, _RawTcpHandler, "tcp"))
             self._udp = _UdpListener(
@@ -722,6 +821,9 @@ class Witness:
         listeners: list[dict[str, Any]] = [
             {"route": "http", "port": http.bound_port, "alive": http.alive}
         ]
+        if self._https is not None:
+            https = self._https
+            listeners.append({"route": "https", "port": https.bound_port, "alive": https.alive})
         listeners += [
             {"route": "tcp", "port": s.bound_port, "alive": s.alive}
             for s in self._tcp
@@ -731,12 +833,17 @@ class Witness:
         return listeners
 
     def _launch_tcp(
-        self, port: int, handler: type[socketserver.BaseRequestHandler], route: str
+        self,
+        port: int,
+        handler: type[socketserver.BaseRequestHandler],
+        route: str,
+        tls_context: ssl.SSLContext | None = None,
     ) -> _TcpServer:
         assert self._store is not None
         server = _TcpServer(
             self._config.bind, port, handler, route, self._store, self._stop_event
         )
+        server.tls_context = tls_context
         server.serving = self._launch(server, f"witness-{route}-{server.bound_port}")
         return server
 
@@ -771,6 +878,7 @@ class Witness:
         self._servers = []
         self._threads = []
         self._http = None
+        self._https = None
         self._tcp = []
         self._udp = None
         self._dns = None
@@ -831,6 +939,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_MAX_RECORDS,
         help="most records to keep; later arrivals are only counted",
     )
+    parser.add_argument("--https-port", type=int, default=18443, help="HTTPS port")
+    parser.add_argument(
+        "--tls-cert", default=None, help="TLS certificate file; with --tls-key, turns HTTPS on"
+    )
+    parser.add_argument("--tls-key", default=None, help="TLS private key file for HTTPS")
     return parser
 
 
@@ -849,6 +962,9 @@ def main(argv: list[str] | None = None) -> int:
                 log_path=args.log,
                 admin_secret_file=args.admin_secret_file,
                 max_records=args.max_records,
+                https_port=args.https_port,
+                tls_cert=args.tls_cert,
+                tls_key=args.tls_key,
             )
         )
     except ValueError as error:
@@ -871,6 +987,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         print(f"HTTP listener on {args.bind}:{witness.http_port}", flush=True)
+        if witness.https_port is not None:
+            print(f"HTTPS listener on {args.bind}:{witness.https_port}", flush=True)
         for port in witness.tcp_ports:
             print(f"TCP listener on {args.bind}:{port}", flush=True)
         print(f"UDP listener on {args.bind}:{witness.udp_port}", flush=True)

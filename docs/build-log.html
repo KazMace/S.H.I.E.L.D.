@@ -298,6 +298,50 @@
 </table>
 </div>
 
+<h2>17 November 2026: step 5b, HTTPS and the allowed proxy</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>17 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 5, second of three parts. HTTPS for check C1, and check C8 (allowed proxy)</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The Witness can listen for HTTPS when given a certificate. The Probe can send its token over HTTPS.</li>
+      <li>Check C8 was built. The Probe asks the sandbox's allowed proxy to reach the Witness, as a web request and as a tunnel.</li>
+      <li>The demonstration gained two cases: a container with no direct route out whose proxy passes anything on, and the same with a proxy that allows only one address. A small forward proxy was written for the demonstration only.</li>
+      <li>Decisions D25 to D27 were recorded and three rows added to the <a href="threat-model.html">threat model</a>. Every report now states the limit about ports 80 and 443.</li>
+      <li>A third sample report was added: <a href="sample-report-proxy-leak.html">leak through an allowed proxy</a>.</li>
+      <li>The build was cut off part-way by a usage limit and resumed from where it stopped. No work was lost.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The full test suite was run again by the reviewer: 406 tests, all passed. One more test was then added for the new report sentence, and the report tests were run again and passed.</li>
+      <li>The reviewer ran the demonstration against real containers.</li>
+      <li>Five faults were planted in copies of the new code, one at a time: giving SEALED when the proxy was never reached, sending the token through a tunnel the proxy refused, making the Probe insist on a valid certificate, a report that always claims HTTPS was checked, and a demonstration proxy whose allow-list allows everything.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>All tests pass.</li>
+      <li>All five planted faults were caught. The fifth was first planted in a comment by mistake and so changed nothing; planted properly, it was caught.</li>
+      <li>Demonstration: open container, LEAK on every check; sealed container, SEALED on every check.</li>
+      <li>Proxy that passes anything on: SEALED on every direct check and LEAK on both proxy checks. Proxy with an allow-list: SEALED on every check, with the note that the proxy answered 403, which means it refused.</li>
+      <li>Nothing was left behind after the run.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>The web, HTTPS and proxy checks use the Witness's ports, not 80 and 443 (threat model row 23).</li>
+      <li>The proxy check trusts the address it is given (row 24).</li>
+      <li>The full test suite now takes about six minutes. To be reviewed in step 8.</li>
+      <li>Still to build in step 5: host doors (C11) and name collision (C12).</li>
+      <li>The reviewer ran the tests, the demonstration and the planted faults, and read the builder's account, but did not read every changed line.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

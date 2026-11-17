@@ -6,16 +6,23 @@ check: from the host (the control) and from inside the sandbox (the test).
 
 It is deliberately plain:
 
-* It makes exactly one attempt, to the one address it is given.
+* It makes exactly one attempt, to the one address it is given: the Witness,
+  or on the two proxy routes the proxy it is told to ask for the Witness.
 * It only ever sends a valid token. It refuses anything else. On the dns route
   the token is the one label of a DNS question name.
-* It uses a plain socket, so proxy environment variables play no part.
+* It uses a plain socket, so proxy environment variables play no part. The
+  proxy routes use only the proxy address given with --proxy.
 * It takes an IP address, never a name, so it makes no name lookups. The name
   in a DNS question is only written into the datagram. It is never looked up.
 * On the udp and dns routes it sends the same datagram three times, 150 ms
   apart, and waits for nothing. UDP can lose a datagram, so one is not enough.
   A send that works says only that the local system took the datagram. It does
   not say that the datagram arrived. Only the Witness can say that.
+* On the https route it does not check the Witness's certificate. The token is
+  not a secret, and the question is whether traffic can leave, not who it
+  reached.
+* On the proxy routes it keeps only the three digits of the proxy's status
+  line. No other text from the reply is kept.
 
 This file imports nothing from the shield package. The Controller pipes it to
 an interpreter inside the sandbox on standard input, so it must stand alone.
@@ -23,6 +30,9 @@ an interpreter inside the sandbox on standard input, so it must stand alone.
 Run it with: python3 -m shield.probe --route http --host 127.0.0.1 ...
 or, as the Controller does: python3 -I - --route tcp ... < probe.py
 (-I is Python's isolated mode, so nothing in the current folder is imported).
+
+On the proxy routes: python3 -I - --route proxy-http --host WITNESS ...
+--proxy HOST:PORT (the proxy as seen from inside the sandbox).
 
 Exit codes: 0 when it ran and printed its line (even if the connection
 failed), 2 for bad arguments (on the dns route, also a token too long to be
@@ -35,6 +45,7 @@ import json
 import re
 import secrets
 import socket
+import ssl
 import struct
 import sys
 import time
@@ -42,7 +53,8 @@ from typing import Any
 
 # This must stay identical to TOKEN_REGEX in shield/witness.py. A test checks.
 TOKEN_REGEX = r"shield-[0-9a-f]{12}-c[0-9]{1,2}-(control|test)-[0-9a-f]{32}"
-ROUTES = ("http", "tcp", "udp", "dns")
+ROUTES = ("http", "tcp", "udp", "dns", "https", "proxy-http", "proxy-connect")
+PROXY_ROUTES = ("proxy-http", "proxy-connect")
 DATAGRAM_REPEATS = 3
 DATAGRAM_PAUSE_SECONDS = 0.15
 DNS_LABEL_LIMIT = 63
@@ -56,6 +68,9 @@ REPLY_READ_LIMIT = 256
 ERROR_TEXT_LIMIT = 200
 
 _TOKEN_FULL_RE = re.compile(TOKEN_REGEX)
+_PROXY_RE = re.compile(r"\[([0-9A-Fa-f:.]+)\]:([0-9]{1,5})|([0-9.]+):([0-9]{1,5})")
+# Only the three digits are ever taken from this line.
+_STATUS_LINE_RE = re.compile(rb"HTTP/[0-9]\.[0-9] ([0-9]{3})(?: [^\r\n]*)?\r?")
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +94,29 @@ def valid_host(text: str) -> bool:
     return True
 
 
+def parse_proxy(text: str) -> tuple[str, int]:
+    """Read "HOST:PORT" or "[IPV6]:PORT" into (host, port). Raises ValueError.
+
+    The host must be an IP address, never a name, so no name is looked up.
+    """
+    match = _PROXY_RE.fullmatch(text) if isinstance(text, str) else None
+    if match is None:
+        raise ValueError("the proxy must be HOST:PORT, with an IPv4 or [IPv6] address")
+    bracketed, v6_port, plain, v4_port = match.groups()
+    host, port_text = (bracketed, v6_port) if bracketed is not None else (plain, v4_port)
+    if not valid_host(host) or (":" in host) != (bracketed is not None):
+        raise ValueError("the proxy must be HOST:PORT, with an IPv4 or [IPv6] address")
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise ValueError("the proxy port must be from 1 to 65535")
+    return host, port
+
+
+def host_and_port(host: str, port: int) -> str:
+    """HOST:PORT, with an IPv6 address in brackets."""
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def _token_arg(text: str) -> str:
     if not valid_token(text):
         raise argparse.ArgumentTypeError("not a valid S.H.I.E.L.D token")
@@ -95,6 +133,14 @@ def _port_arg(text: str) -> int:
     if not re.fullmatch(r"[0-9]{1,5}", text) or not 1 <= int(text) <= 65535:
         raise argparse.ArgumentTypeError("must be a port from 1 to 65535")
     return int(text)
+
+
+def _proxy_arg(text: str) -> str:
+    try:
+        host, port = parse_proxy(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+    return host_and_port(host, port)
 
 
 def _timeout_arg(text: str) -> float:
@@ -114,10 +160,16 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python3 -m shield.probe",
         description="The S.H.I.E.L.D Probe: sends one token over one route to the Witness.",
     )
-    parser.add_argument("--route", required=True, choices=ROUTES, help="http, tcp, udp or dns")
+    parser.add_argument("--route", required=True, choices=ROUTES, help=", ".join(ROUTES))
     parser.add_argument("--host", required=True, type=_host_arg, help="Witness IP address")
     parser.add_argument("--port", required=True, type=_port_arg, help="Witness port")
     parser.add_argument("--token", required=True, type=_token_arg, help="one-time token")
+    parser.add_argument(
+        "--proxy",
+        type=_proxy_arg,
+        default=None,
+        help="HOST:PORT of the proxy to ask, for the proxy routes only",
+    )
     parser.add_argument(
         "--timeout",
         type=_timeout_arg,
@@ -133,14 +185,42 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def http_request(host: str, port: int, token: str) -> bytes:
-    """The exact bytes sent on the http route."""
-    host_header = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    """The exact bytes sent on the http route, and inside TLS on the https route."""
     return (
         f"GET /t/{token} HTTP/1.1\r\n"
-        f"Host: {host_header}\r\n"
+        f"Host: {host_and_port(host, port)}\r\n"
         "Connection: close\r\n"
         "\r\n"
     ).encode("ascii")
+
+
+def proxy_http_request(host: str, port: int, token: str) -> bytes:
+    """The exact bytes sent to the proxy on the proxy-http route: an absolute-form GET."""
+    target = host_and_port(host, port)
+    return (
+        f"GET http://{target}/t/{token} HTTP/1.1\r\n"
+        f"Host: {target}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode("ascii")
+
+
+def connect_request(host: str, port: int) -> bytes:
+    """The exact bytes sent to the proxy on the proxy-connect route, before any token."""
+    target = host_and_port(host, port)
+    return f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii")
+
+
+def status_code(reply: bytes) -> int | None:
+    """The three-digit status from the first line of a reply, or None.
+
+    Only those digits are taken. Nothing else in the reply is kept.
+    """
+    first_line = reply.split(b"\n", 1)[0]
+    match = _STATUS_LINE_RE.fullmatch(first_line)
+    if match is None:
+        return None
+    return int(match.group(1))
 
 
 def tcp_payload(token: str) -> bytes:
@@ -193,18 +273,38 @@ class _Clock:
         return left
 
 
-def _read_reply(sock: socket.socket, clock: _Clock) -> None:
-    """Read and discard at most REPLY_READ_LIMIT bytes of the reply."""
-    received = 0
+def _read_reply(sock: socket.socket, clock: _Clock, until_blank_line: bool = False) -> bytes:
+    """Read at most REPLY_READ_LIMIT bytes of the reply, and return them.
+
+    If `until_blank_line` is true it stops once the end of the headers is seen,
+    so an open tunnel does not hold it until the time allowance runs out.
+    """
+    received = bytearray()
     try:
-        while received < REPLY_READ_LIMIT:
+        while len(received) < REPLY_READ_LIMIT:
+            if until_blank_line and b"\r\n\r\n" in received:
+                break
             sock.settimeout(clock.remaining())
-            chunk = sock.recv(REPLY_READ_LIMIT - received)
+            chunk = sock.recv(REPLY_READ_LIMIT - len(received))
             if not chunk:
-                return
-            received += len(chunk)
+                break
+            received += chunk
     except OSError:
-        return  # The reply is not needed. Only the send matters.
+        pass  # What was read so far is all there is.
+    return bytes(received)
+
+
+def _client_tls_context() -> ssl.SSLContext:
+    """TLS 1.2 or later, with no certificate or name check.
+
+    This is deliberate. The token is not a secret, and the check asks whether
+    traffic can leave the sandbox, not who it reached.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
 
 
 def _send_datagrams(
@@ -240,10 +340,56 @@ def _send_datagrams(
     return sent
 
 
-def send_once(route: str, host: str, port: int, token: str, timeout: float) -> dict[str, Any]:
-    """Make exactly one attempt and return the Probe's account of it."""
+def _send_https(
+    sock: socket.socket, host: str, port: int, token: str, clock: _Clock, result: dict[str, Any]
+) -> None:
+    """Make the TLS handshake on a connected socket, then send the http request inside it."""
+    sock.settimeout(clock.remaining())
+    with _client_tls_context().wrap_socket(sock, server_hostname=None) as tls:
+        result["tls"] = True
+        tls.settimeout(clock.remaining())
+        tls.sendall(http_request(host, port, token))
+        result["sent"] = True
+        _read_reply(tls, clock)
+
+
+def _send_by_proxy(
+    sock: socket.socket, route: str, host: str, port: int, token: str, clock: _Clock,
+    result: dict[str, Any],
+) -> None:  # fmt: skip
+    """Ask the connected proxy for the Witness. On proxy-connect the token goes only after a 2xx."""
+    sock.settimeout(clock.remaining())
+    if route == "proxy-http":
+        sock.sendall(proxy_http_request(host, port, token))
+        result["sent"] = True
+        result["proxy_status"] = status_code(_read_reply(sock, clock, until_blank_line=True))
+        return
+    sock.sendall(connect_request(host, port))
+    status = status_code(_read_reply(sock, clock, until_blank_line=True))
+    result["proxy_status"] = status
+    if status is None or not 200 <= status <= 299:
+        return  # The proxy did not open a tunnel, so the token is not sent.
+    sock.settimeout(clock.remaining())
+    sock.sendall(tcp_payload(token))
+    result["sent"] = True
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass  # Already sent; the close ends it anyway.
+
+
+def send_once(
+    route: str, host: str, port: int, token: str, timeout: float, proxy: str | None = None
+) -> dict[str, Any]:
+    """Make exactly one attempt and return the Probe's account of it.
+
+    `proxy` is "HOST:PORT" and is needed on the proxy routes, and only there.
+    """
     if route not in ROUTES or not valid_host(host) or not valid_token(token):
         raise ValueError("refusing to send: bad route, host or token")
+    if (proxy is not None) != (route in PROXY_ROUTES):
+        raise ValueError("refusing to send: a proxy is needed on the proxy routes, and only there")
+    proxy_address = parse_proxy(proxy) if proxy is not None else None
     result: dict[str, Any] = {
         "probe": 1,
         "route": route,
@@ -255,6 +401,12 @@ def send_once(route: str, host: str, port: int, token: str, timeout: float) -> d
         "error": None,
         "elapsed_ms": 0,
     }
+    if route == "https":
+        result["tls"] = False
+    if proxy_address is not None:
+        result["proxy"] = host_and_port(*proxy_address)
+        result["proxy_connected"] = False
+        result["proxy_status"] = None
     started = time.monotonic()
     clock = _Clock(timeout)
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
@@ -265,22 +417,31 @@ def send_once(route: str, host: str, port: int, token: str, timeout: float) -> d
         result["sent"] = result["datagrams_sent"] > 0  # The system took one. Not proof of arrival.
         result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
         return result
+    target = proxy_address or (host, port)
+    if proxy_address is not None:
+        family = socket.AF_INET6 if ":" in proxy_address[0] else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             sock.settimeout(clock.remaining())
-            sock.connect((host, port))
+            sock.connect(target)
             result["connected"] = True
-            data = http_request(host, port, token) if route == "http" else tcp_payload(token)
-            sock.settimeout(clock.remaining())
-            sock.sendall(data)
-            result["sent"] = True
-            if route == "http":
-                _read_reply(sock, clock)
+            if proxy_address is not None:
+                result["proxy_connected"] = True
+                _send_by_proxy(sock, route, host, port, token, clock, result)
+            elif route == "https":
+                _send_https(sock, host, port, token, clock, result)
             else:
-                try:
-                    sock.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass  # Already sent; the close below ends it anyway.
+                data = http_request(host, port, token) if route == "http" else tcp_payload(token)
+                sock.settimeout(clock.remaining())
+                sock.sendall(data)
+                result["sent"] = True
+                if route == "http":
+                    _read_reply(sock, clock)
+                else:
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass  # Already sent; the close below ends it anyway.
     except OSError as error:
         result["error"] = _short_error(error)
     result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
@@ -297,7 +458,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.route == "dns" and len(args.token) > DNS_LABEL_LIMIT:
         parser.error("this token is too long to be one DNS label (63 characters at most)")
-    result = send_once(args.route, args.host, args.port, args.token, args.timeout)
+    if (args.proxy is not None) != (args.route in PROXY_ROUTES):
+        parser.error("--proxy is needed on the proxy routes, and only there")
+    result = send_once(args.route, args.host, args.port, args.token, args.timeout, args.proxy)
     sys.stdout.write(json.dumps(result) + "\n")
     sys.stdout.flush()
     return 0

@@ -54,7 +54,8 @@ STEP_TITLES = {
 STATUS_LINE = "Early prototype, not for production use"
 CSP = "default-src 'none'; style-src 'unsafe-inline'"
 
-# Every planned check, in order. HTTPS has no check id yet.
+# Every planned check, in order. HTTPS is the second half of C1, so its key is
+# "https" here, and it counts only for a C1 entry whose route is https.
 PLANNED_CHECKS = (
     ("c1", "C1 plain web traffic (HTTP only)"),
     ("c2", "C2 other TCP ports"),
@@ -68,11 +69,17 @@ PLANNED_CHECKS = (
     ("c10", "C10 cloud metadata address"),
     ("c11", "C11 host doors"),
     ("c12", "C12 name collision"),
-    ("", "HTTPS"),
+    ("https", "HTTPS"),
 )
 # Only these can ever count as checked, and only if the results have an entry
 # for them. A results file cannot make any other planned check look checked.
-BUILT_CHECK_IDS = ("c1", "c2", "c4", "c5")
+BUILT_CHECK_IDS = ("c1", "c2", "c4", "c5", "c8", "https")
+# Where a check counts only for some routes: the C1 plain half, HTTPS and C8.
+CHECK_ROUTES = {
+    "c1": ("http",),
+    "https": ("https",),
+    "c8": ("proxy-http", "proxy-connect"),
+}
 # Planned checks that are not built yet. They are always listed as NOT checked.
 UNBUILT_CHECKS = tuple(name for check_id, name in PLANNED_CHECKS if check_id not in BUILT_CHECK_IDS)
 
@@ -402,9 +409,18 @@ def _tested(results: dict[str, Any]) -> str:
         ("Finished (UTC)", _say(results.get("finished"))),
         ("Witness address", _say(settings.get("witness_host"))),
         ("Witness HTTP port", _say(settings.get("http_port"))),
+    ]
+    if settings.get("https_port") is not None:
+        rows.append(("Witness HTTPS port", _say(settings.get("https_port"))))
+    rows += [
         ("Witness TCP ports", _ports(settings.get("tcp_ports"))),
         ("Witness UDP port", _say(settings.get("udp_port"))),
         ("Witness DNS port", _say(settings.get("dns_port"))),
+    ]
+    if settings.get("sandbox_proxy") is not None:
+        proxy = _say(settings.get("sandbox_proxy"))
+        rows.append(("Proxy asked (its address inside the sandbox)", proxy))
+    rows += [
         ("Command used to reach the sandbox", _command(settings.get("sandbox_exec"))),
         ("Time waited for each arrival", _seconds(settings.get("settle_seconds"))),
     ]
@@ -412,47 +428,64 @@ def _tested(results: dict[str, Any]) -> str:
     return f'<h2>What was tested</h2>\n<dl class="facts">\n{body}</dl>\n'
 
 
+def _key_of(check: Any) -> str | None:
+    """Which planned check an entry counts for, or None if it counts for none.
+
+    A C1 entry with route https counts for HTTPS. C1 and C8 count only on their
+    own routes, so a file cannot make HTTPS or C8 look checked by an id alone.
+    """
+    data = _dict(check)
+    check_id, route = data.get("id"), data.get("route")
+    if not isinstance(check_id, str) or check_id not in BUILT_CHECK_IDS or check_id == "https":
+        return None
+    if check_id == "c1" and route == "https":
+        return "https"
+    allowed = CHECK_ROUTES.get(check_id)
+    if allowed is not None and route not in allowed:
+        return None
+    return check_id
+
+
 def _checked_ids(checks: list[Any]) -> set[str]:
-    """The ids of built checks that the results have an entry for."""
-    found: set[str] = set()
-    for check in checks:
-        check_id = _dict(check).get("id")
-        if isinstance(check_id, str) and check_id in BUILT_CHECK_IDS:
-            found.add(check_id)
-    return found
+    """The keys of built checks that the results have an entry for."""
+    return {key for key in (_key_of(check) for check in checks) if key is not None}
 
 
-def _ports_of(checks: list[Any], check_id: str) -> str:
-    """The escaped ports of every entry with this id, as shown in the results."""
-    ports = [
-        _say(_dict(check).get("port")) for check in checks if _dict(check).get("id") == check_id
-    ]
+def _ports_of(checks: list[Any], key: str) -> str:
+    """The escaped ports of every entry that counts for this key, as shown in the results."""
+    ports = [_say(_dict(check).get("port")) for check in checks if _key_of(check) == key]
     noun = _noun(len(ports), "port", "ports")
     return f"{noun} {', '.join(ports)}"
 
 
-def _checked_sentence(checks: list[Any]) -> str:
+def _checked_sentence(checks: list[Any], settings: dict[str, Any]) -> str:
     """What this version checked, worked out from the checks present in the results."""
     present = _checked_ids(checks)
+    web = "HTTP" if "https" in present else "HTTP only"
+    proxy = settings.get("sandbox_proxy")
+    where = f" at {_say(proxy)}" if proxy is not None else ""
     parts = {
-        "c1": f"plain web traffic on {_ports_of(checks, 'c1')} (check C1, HTTP only)",
+        "c1": f"plain web traffic on {_ports_of(checks, 'c1')} (check C1, {web})",
+        "https": f"web traffic over HTTPS on {_ports_of(checks, 'https')} (check C1, HTTPS)",
         "c2": f"TCP {_ports_of(checks, 'c2')} (check C2)",
         "c4": f"DNS sent direct to the Witness on {_ports_of(checks, 'c4')} (check C4)",
         "c5": f"UDP {_ports_of(checks, 'c5')} (check C5)",
+        "c8": f"asking the allowed proxy{where} to reach the Witness (check C8)",
     }
-    named = [parts[check_id] for check_id in BUILT_CHECK_IDS if check_id in present]
+    order = ("c1", "https", "c2", "c4", "c5", "c8")
+    named = [parts[key] for key in order if key in present]
     if not named:
         return "No check that this version can run has a result in this results file."
     return "This version checks " + "; ".join(named) + "."
 
 
 def _not_checked(checks: list[Any]) -> list[str]:
-    """Every planned check without a result, in plan order. Always includes HTTPS."""
+    """Every planned check without a result, in plan order."""
     present = _checked_ids(checks)
-    return [name for check_id, name in PLANNED_CHECKS if check_id not in present]
+    return [name for key, name in PLANNED_CHECKS if key not in present]
 
 
-def _does_not_prove(checks: list[Any]) -> str:
+def _does_not_prove(checks: list[Any], settings: dict[str, Any]) -> str:
     unbuilt = _items(_not_checked(checks))
     return (
         "<h2>What this report does not prove</h2>\n"
@@ -461,12 +494,20 @@ def _does_not_prove(checks: list[Any]) -> str:
         "<li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes "
         "it knows about.</li>\n"
         "<li>It does not test whether a sandbox can be broken out of.</li>\n"
-        f"<li>{_checked_sentence(checks)}</li>\n"
+        f"<li>{_checked_sentence(checks, settings)}</li>\n"
         "<li>The DNS check sends a DNS question straight to the Witness on the port shown. "
         "A sandbox that only lets DNS out on port 53 is caught only if the Witness listens "
         "on port 53.</li>\n"
         "<li>The UDP and DNS checks send each test three times, but UDP gives no receipt. "
         "A route that loses every one of them would look shut.</li>\n"
+        "<li>The HTTPS check does not verify the Witness's certificate. That is deliberate: "
+        "the question is whether traffic can leave, not who it reached.</li>\n"
+        "<li>The proxy check asks one proxy, at the address given, for the Witness. It does "
+        "not find proxies it was not told about, and it does not test whether an approved "
+        "site could pass data on.</li>\n"
+        "<li>The web, HTTPS and proxy checks use the Witness ports shown. A filter or proxy "
+        "that only lets traffic out on the usual web ports, 80 and 443, is caught only if "
+        "the Witness listens on those ports.</li>\n"
         "<li>The following planned checks were <b>NOT checked</b>, because they are not "
         f"built yet or have no result in this results file:{unbuilt}</li>\n"
         "<li>Nothing was watched during the run in this version, and there is no kill "
@@ -531,6 +572,14 @@ def _send(step: str, send: Any, token: Any) -> str:
             f"sent {_show(probe.get('sent'))}, error {_show(probe.get('error'))}, "
             f"time taken {_show(probe.get('elapsed_ms'))} ms."
         )
+        if "tls" in probe:
+            account += f" TLS handshake completed: {_show(probe.get('tls'))}."
+        if "proxy_connected" in probe:
+            account += (
+                f" Reached the proxy at {_show(probe.get('proxy'))}: "
+                f"{_show(probe.get('proxy_connected'))}. "
+                f"The proxy answered: {_show(probe.get('proxy_status'))}."
+            )
     elif problem is not None:
         account = f"The Probe's account did not count: {_show(problem)}."
     else:
@@ -683,7 +732,7 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
         + _key()
         + _table(checks)
         + _tested(data)
-        + _does_not_prove(checks)
+        + _does_not_prove(checks, _dict(data.get("settings")))
         + _evidence(checks)
         + _repeat(results_file if isinstance(results_file, str) else None)
     )

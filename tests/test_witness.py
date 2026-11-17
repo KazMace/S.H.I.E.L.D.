@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -32,6 +33,7 @@ from shield.witness import (
     new_run_id,
     parse_token,
 )
+from tests.tls_files import OPENSSL_SKIP, make_certificate, openssl_works
 
 HOST = "127.0.0.1"
 RUN = "0123456789ab"
@@ -740,11 +742,199 @@ class LifecycleTests(WitnessTestCase):
             self.assertEqual({t.ident for t in threading.enumerate()}, before)
 
 
+def tls_client_context() -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def send_tls(port: int, data: bytes) -> bytes:
+    """Send data over TLS and read the reply until the server closes."""
+    reply = bytearray()
+    with socket.create_connection((HOST, port), timeout=5) as raw:
+        with tls_client_context().wrap_socket(raw) as conn:
+            conn.sendall(data)
+            try:
+                while chunk := conn.recv(4096):
+                    reply += chunk
+            except OSError:
+                pass
+    return bytes(reply)
+
+
+@unittest.skipUnless(openssl_works(), OPENSSL_SKIP)
+class HttpsTests(WitnessTestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.cert, cls.key = make_certificate(Path(folder.name))
+
+    def https_witness(self, **overrides: Any) -> Witness:
+        return self.start_witness(https_port=0, tls_cert=self.cert, tls_key=self.key, **overrides)
+
+    def test_a_token_over_real_tls_is_recorded_with_route_https(self) -> None:
+        witness = self.https_witness()
+        port = witness.https_port
+        assert port is not None
+        reply = send_tls(port, http_payload(GOOD_TOKEN))
+        self.assertEqual(reply, witness_module.HTTP_204)
+        self.assertTrue(wait_until(lambda: len(witness.records) == 1))
+        record = witness.records[0]
+        self.assertEqual(set(record), RECORD_KEYS)
+        self.assertEqual((record["route"], record["port"], record["token"]), ("https", port, GOOD_TOKEN))
+        self.assertEqual(record["bytes"], len(http_payload(GOOD_TOKEN)))
+
+    def test_over_tls_the_token_still_counts_only_in_the_request_line_path(self) -> None:
+        witness = self.https_witness()
+        port = witness.https_port
+        assert port is not None
+        send_tls(port, f"GET /other HTTP/1.1\r\nX-Token: {GOOD_TOKEN}\r\n\r\n".encode())
+        send_tls(port, b"x" * 5000)  # Over the read cap.
+        self.assertTrue(wait_until(lambda: len(witness.records) == 2))
+        self.assertEqual([r["token"] for r in witness.records], [None, None])
+        self.assertLessEqual(max(r["bytes"] for r in witness.records), witness_module.HTTP_READ_LIMIT)
+
+    def test_a_failed_handshake_is_recorded_without_a_token_and_with_0_bytes(self) -> None:
+        witness = self.https_witness()
+        port = witness.https_port
+        assert port is not None
+        send_tcp(port, http_payload(GOOD_TOKEN))  # Plain text, not TLS.
+        with socket.create_connection((HOST, port), timeout=5):
+            pass  # Connects and closes at once.
+        self.assertTrue(wait_until(lambda: len(witness.records) == 2))
+        for record in witness.records:
+            self.assertEqual((record["route"], record["token"], record["bytes"]), ("https", None, 0))
+        self.assertNotIn(GOOD_TOKEN, self.log_text(witness))
+
+    def test_no_certificate_means_no_https_listener(self) -> None:
+        self.assertIsNone(self.witness.https_port)
+        routes = [item["route"] for item in self.admin("/health")[1]["listeners"]]
+        self.assertEqual(routes, ["http", "tcp", "udp", "dns"])
+
+    def test_health_lists_the_https_listener_alive_and_then_stopped(self) -> None:
+        witness = self.https_witness()
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        self.assertEqual([item["route"] for item in listeners], ["http", "https", "tcp", "udp", "dns"])
+        key = ("https", witness.https_port)
+        alive = {(item["route"], item["port"]): item["alive"] for item in listeners}
+        self.assertIs(alive[key], True)
+        assert witness._https is not None
+        witness._https.shutdown()  # Its serving thread ends.
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        alive = {(item["route"], item["port"]): item["alive"] for item in listeners}
+        self.assertIs(alive[key], False)
+        self.assertIs(alive[("http", witness.http_port)], True)
+
+    def test_a_certificate_that_cannot_be_loaded_is_refused_with_a_clear_message(self) -> None:
+        junk = self.tmp / "junk.pem"
+        junk.write_text("NOT-A-KEY-secret-material\n")
+        cases = {
+            "missing certificate": (self.tmp / "none.pem", self.key),
+            "missing key": (self.cert, self.tmp / "none.pem"),
+            "junk key": (self.cert, junk),
+            "junk certificate": (junk, self.key),
+        }
+        for name, (cert, key) in cases.items():
+            with self.subTest(case=name):
+                config = WitnessConfig(
+                    bind=HOST, http_port=0, tcp_ports=[0], udp_port=0, dns_port=0,
+                    admin_bind=HOST, admin_port=0, log_path=self.tmp / "tls.log",
+                    admin_secret_file=self.tmp / "tls.secret", https_port=0,
+                    tls_cert=cert, tls_key=key,
+                )  # fmt: skip
+                before = {t.ident for t in threading.enumerate()}
+                with self.assertRaises(ValueError) as caught:
+                    Witness(config).start()
+                message = str(caught.exception)
+                self.assertIn("could not load the TLS certificate", message)
+                self.assertNotIn("secret-material", message)
+                self.assertEqual({t.ident for t in threading.enumerate()}, before)
+
+    def test_a_key_that_needs_a_password_is_refused_without_asking(self) -> None:
+        folder = self.tmp / "locked"
+        folder.mkdir()
+        cert, key = make_certificate(folder, password="a-password")
+        with self.assertRaises(ValueError):
+            self.start_witness(https_port=0, tls_cert=cert, tls_key=key)
+
+    def test_a_certificate_without_a_key_is_a_bad_setting(self) -> None:
+        for settings in ({"tls_cert": self.cert}, {"tls_key": self.key}, {"https_port": 70000}):
+            with self.subTest(settings=settings):
+                with self.assertRaises(ValueError):
+                    WitnessConfig(**settings).validate()  # type: ignore[arg-type]
+
+    def test_the_key_is_never_in_the_log_or_the_health_reply(self) -> None:
+        witness = self.https_witness()
+        assert witness.https_port is not None
+        send_tls(witness.https_port, http_payload(GOOD_TOKEN))
+        self.assertTrue(wait_until(lambda: len(witness.records) == 1))
+        key_text = Path(self.key).read_text()
+        body = "".join(line for line in key_text.splitlines() if "-----" not in line)[:40]
+        self.assertNotIn(body, self.log_text(witness))
+        self.assertNotIn(body, json.dumps(self.admin("/health", witness)[1]))
+
+    def test_stop_returns_promptly_with_a_connection_that_never_shakes_hands(self) -> None:
+        witness = self.https_witness()
+        assert witness.https_port is not None
+        with socket.create_connection((HOST, witness.https_port), timeout=5):
+            time.sleep(0.1)
+            started = time.monotonic()
+            witness.stop()
+            self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_the_https_flags_run_the_listener_from_the_command_line(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            args = [
+                sys.executable, "-m", "shield.witness", "--bind", HOST, "--http-port", "0",
+                "--tcp-ports", "0", "--udp-port", "0", "--dns-port", "0", "--admin-port", "0",
+                "--https-port", "0", "--tls-cert", str(self.cert), "--tls-key", str(self.key),
+                "--log", f"{folder}/log.jsonl", "--admin-secret-file", f"{folder}/secret",
+            ]  # fmt: skip
+            process = subprocess.Popen(
+                args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            try:
+                assert process.stdout is not None
+                lines = [process.stdout.readline() for _ in range(2)]
+                self.assertTrue(lines[1].startswith(f"HTTPS listener on {HOST}:"), lines)
+                send_tls(int(lines[1].rsplit(":", 1)[1]), http_payload(GOOD_TOKEN))
+                time.sleep(0.3)
+            finally:
+                process.send_signal(signal.SIGTERM)
+                process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0)
+            self.assertIn(GOOD_TOKEN, Path(f"{folder}/log.jsonl").read_text(encoding="utf-8"))
+
+    def test_a_bad_certificate_from_the_command_line_exits_1_with_a_message(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            completed = subprocess.run(
+                [sys.executable, "-m", "shield.witness", "--http-port", "0", "--tcp-ports", "0",
+                 "--udp-port", "0", "--dns-port", "0", "--admin-port", "0", "--https-port", "0",
+                 "--tls-cert", f"{folder}/none.pem", "--tls-key", f"{folder}/none.pem",
+                 "--log", f"{folder}/log.jsonl", "--admin-secret-file", f"{folder}/secret"],
+                cwd=ROOT, capture_output=True, text=True, timeout=30, check=False,
+            )  # fmt: skip
+            self.assertEqual(completed.returncode, 1)
+            self.assertIn("could not load the TLS certificate", completed.stderr)
+            self.assertEqual(completed.stdout, "")
+
+
 class CommandLineTests(unittest.TestCase):
     def test_the_dns_port_flag_and_its_default(self) -> None:
         parser = witness_module._build_parser()
         self.assertEqual(parser.parse_args([]).dns_port, 18053)
         self.assertEqual(parser.parse_args(["--dns-port", "5353"]).dns_port, 5353)
+
+    def test_the_https_flags_and_their_defaults(self) -> None:
+        parser = witness_module._build_parser()
+        args = parser.parse_args([])
+        self.assertEqual((args.https_port, args.tls_cert, args.tls_key), (18443, None, None))
+        self.assertIsNone(WitnessConfig().tls_cert)
+        self.assertEqual(WitnessConfig().https_port, 18443)
+        args = parser.parse_args(["--https-port", "8443", "--tls-cert", "c", "--tls-key", "k"])
+        self.assertEqual((args.https_port, args.tls_cert, args.tls_key), (8443, "c", "k"))
 
     def test_the_witness_runs_with_a_dns_port_from_the_command_line(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

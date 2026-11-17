@@ -187,6 +187,24 @@
 <p><b>Reason:</b> A listener that has stopped cannot record a test arriving.</p>
 <p><b>Rules out:</b> a SEALED verdict on a route whose listener was not running.</p>
 
+<h2>D25. HTTPS needs a certificate from the operator and is not verified by the Probe</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The Witness listens for HTTPS only when the operator gives it a certificate. Without one, HTTPS is not run and the report lists it as not checked. The Probe does not verify the Witness's certificate.</p>
+<p><b>Reason:</b> The question is whether traffic can leave, not who it reached, and the token is not a secret. Not verifying means a filter that re-encrypts traffic on the way out is still caught.</p>
+<p><b>Rules out:</b> a silent skip of HTTPS; treating a certificate mismatch as a sealed route.</p>
+
+<h2>D26. The proxy check is NOT PROVEN unless the proxy was reached</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Check C8 asks the proxy the sandbox is allowed to use, at the address the operator gives, to reach the Witness: once as a web request and once as a tunnel. If the Probe could not reach the proxy at all, the verdict is NOT PROVEN. When the verdict is SEALED, the report says what the proxy answered.</p>
+<p><b>Reason:</b> A wrong or dead proxy address would otherwise look like a proxy that refused. A proxy that was never asked proves nothing.</p>
+<p><b>Rules out:</b> SEALED from a proxy that was never reached.</p>
+
+<h2>D27. Reports state the port limits of the web and proxy checks</h2>
+<p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> Every report says that a filter or proxy which only lets traffic out on the usual web ports, 80 and 443, is caught only if the Witness listens on those ports.</p>
+<p><b>Reason:</b> The Witness uses other ports by default, because the usual ones need extra rights. A reader must not assume more was checked than was.</p>
+<p><b>Rules out:</b> describing the web or proxy checks as covering every port.</p>
+
 </main>
 </body>
 </html>

@@ -11,6 +11,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Witness now reports a random identifier per start, so a restart during a run is detected.
 - Design decisions D12 to D19 recorded.
 - Docker demonstration added (`demo/run_demo.py`), with tests: an open, a sealed and a Docker internal sandbox.
+- HTTPS added to check C1, and check C8 (allowed proxy) added. The demonstration gained two proxy cases and a small forward proxy used only by the demonstration.
 - Checks C5 (UDP) and C4 (DNS sent direct) added. Each UDP and DNS test is sent three times. The Witness health report now shows whether each listener is alive.
 - Report: a key explaining control and test; plainer wording.
 - Report writer added (`shield/report.py`), with tests. Every run and every demonstration case now gets a plain-English .html report. Two sample reports added to `docs/`.

@@ -11,11 +11,14 @@ import dataclasses
 import io
 import json
 import os
+import re
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from itertools import product
@@ -45,6 +48,7 @@ from shield.controller import (
     witness_trouble,
 )
 from shield.witness import Witness, WitnessConfig
+from tests.tls_files import OPENSSL_SKIP, make_certificate, openssl_works
 
 HOST = "127.0.0.1"
 SETTLE = 0.25
@@ -338,6 +342,37 @@ class DatagramProbeLineTests(unittest.TestCase):
             self.assertIsNone(read_probe_line(RunOutcome(True, 0, line, ""), route, HOST, 18082)[1])
 
 
+class NewRouteProbeLineTests(unittest.TestCase):
+    PROXY = "10.0.0.5:3128"
+
+    def read(self, route: str, expected: str | None = None, **changes: Any) -> str | None:
+        line = account_line(route, HOST, 18080, **changes)
+        return read_probe_line(RunOutcome(True, 0, line, ""), route, HOST, 18080, expected)[1]
+
+    def test_https_needs_a_yes_or_no_tls(self) -> None:
+        self.assertIsNone(self.read("https", tls=True))
+        self.assertIsNone(self.read("https", tls=False))
+        for value in (None, "yes", 1):
+            self.assertIsNotNone(self.read("https", tls=value), value)
+        self.assertIsNotNone(self.read("https"))
+
+    def test_the_proxy_routes_need_the_right_proxy_and_a_plain_status(self) -> None:
+        good = {"proxy": self.PROXY, "proxy_connected": True, "proxy_status": 403}
+        for route in ("proxy-http", "proxy-connect"):
+            self.assertIsNone(self.read(route, self.PROXY, **good))
+            self.assertIsNone(self.read(route, self.PROXY, **{**good, "proxy_status": None}))
+            bad = [
+                {"proxy": "10.0.0.6:3128"}, {"proxy": None}, {"proxy_connected": None},
+                {"proxy_connected": "yes"}, {"proxy_status": "403"}, {"proxy_status": 1000},
+                {"proxy_status": 99}, {"proxy_status": True}, {"proxy_status": 403.0},
+                {"proxy_status": "<script>"},
+            ]  # fmt: skip
+            for change in bad:
+                with self.subTest(route=route, change=change):
+                    self.assertIsNotNone(self.read(route, self.PROXY, **{**good, **change}))
+            self.assertIsNotNone(self.read(route, self.PROXY))  # No proxy fields at all.
+
+
 class AdminUrlTests(unittest.TestCase):
     def test_good_urls(self) -> None:
         self.assertEqual(check_admin_url("http://127.0.0.1:18090"), "http://127.0.0.1:18090")
@@ -393,6 +428,43 @@ class ConfigTests(unittest.TestCase):
                     config.validate()
                 with self.assertRaises(ValueError):
                     Controller(config)
+
+    def test_the_https_port_and_sandbox_proxy_are_off_by_default(self) -> None:
+        defaults = {f.name: f.default for f in dataclasses.fields(ControllerConfig)}
+        self.assertEqual((defaults["https_port"], defaults["sandbox_proxy"]), (None, None))
+
+    def test_good_https_ports_and_proxies_are_accepted(self) -> None:
+        base: dict[str, Any] = {"witness_host": "192.0.2.1", "sandbox_exec": ["env"]}
+        for change in ({"https_port": 18443}, {"https_port": 18082},  # may share a UDP number
+                       {"sandbox_proxy": "10.0.0.5:3128"}, {"sandbox_proxy": "[fd00::5]:3128"},
+                       {"sandbox_proxy": "127.0.0.1:3128"}):  # fmt: skip
+            with self.subTest(change=change):
+                ControllerConfig(**{**base, **change}).validate()
+
+    def test_bad_https_ports_and_proxies_are_refused(self) -> None:
+        base: dict[str, Any] = {"witness_host": "192.0.2.1", "sandbox_exec": ["env"]}
+        bad = [
+            {"https_port": 0}, {"https_port": 70000}, {"https_port": True}, {"https_port": "443"},
+            {"https_port": 18080}, {"https_port": 18081},  # the HTTP and the TCP port
+            {"sandbox_proxy": "localhost:3128"}, {"sandbox_proxy": "proxy.example.com:3128"},
+            {"sandbox_proxy": "10.0.0.5"}, {"sandbox_proxy": "10.0.0.5:0"},
+            {"sandbox_proxy": "10.0.0.5:70000"}, {"sandbox_proxy": "10.0.0.5:03128"},
+            {"sandbox_proxy": "fd00::5:3128"}, {"sandbox_proxy": "[fd00::5]"},
+            {"sandbox_proxy": "http://10.0.0.5:3128"}, {"sandbox_proxy": ""},
+            {"sandbox_proxy": ["10.0.0.5", 3128]}, {"sandbox_proxy": "10.0.0.5:3128 "},
+        ]  # fmt: skip
+        for change in bad:
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    ControllerConfig(**{**base, **change}).validate()
+
+    def test_proxy_note_says_what_the_proxy_answered(self) -> None:
+        self.assertEqual(ctl.proxy_note(403), "The proxy answered 403, which means it refused.")
+        self.assertEqual(ctl.proxy_note(None), "The proxy gave no answer.")
+        for status in (200, 302, 404, 407, 502, 999):
+            with self.subTest(status=status):
+                self.assertTrue(ctl.proxy_note(status).startswith(f"The proxy answered {status},"))
+        self.assertIn("nothing reached the Witness", ctl.proxy_note(200))
 
     def test_bad_settings_are_refused(self) -> None:
         good: dict[str, Any] = {"witness_host": HOST, "sandbox_exec": ["env"], "allow_loopback": True}
@@ -1131,8 +1203,10 @@ class ResultsTests(ControllerTestCase):
             set(results["settings"]),
             {"witness_host", "http_port", "tcp_ports", "udp_port", "dns_port", "admin_url",
              "admin_secret_file", "sandbox_exec", "sandbox_python", "host_python", "settle_seconds", "probe_timeout",
-             "allow_loopback"},
+             "allow_loopback", "https_port", "sandbox_proxy"},
         )  # fmt: skip
+        self.assertEqual((results["settings"]["https_port"], results["settings"]["sandbox_proxy"]),
+                         (None, None))  # fmt: skip
         self.assertEqual(text, json.dumps(results, indent=2) + "\n")
         for check in results["checks"]:
             for key in ("id", "route", "port", "verdict", "reason", "note", "tokens", "sends",
@@ -1259,7 +1333,321 @@ class UnrecognisedArrivalTests(ControllerTestCase):
             self.assertEqual(check["reason"], ctl.REASON_NOT_ASKABLE)
 
 
-class RestartTests(ControllerTestCase):
+class TestProxy(socketserver.ThreadingTCPServer):
+    """A small forward proxy for these tests, on 127.0.0.1.
+
+    Modes: "forward" passes GET and CONNECT on; "refuse" answers 403; "silent"
+    accepts and closes; "rewrite" passes the request on with the token taken
+    out; "elsewhere" sends the token on to the Witness UDP port instead.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, mode: str, udp_port: int = 0) -> None:
+        self.mode = mode
+        self.udp_port = udp_port
+        super().__init__((HOST, 0), _TestProxyHandler)
+        self.port = int(self.server_address[1])
+        self._thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.05})
+        self._thread.start()
+
+    def close(self) -> None:
+        self.shutdown()
+        self.server_close()
+        self._thread.join(timeout=10)
+
+
+class _TestProxyHandler(socketserver.BaseRequestHandler):
+    server: TestProxy
+
+    def handle(self) -> None:
+        conn: socket.socket = self.request
+        conn.settimeout(5)
+        head = b""
+        with contextlib.suppress(OSError):
+            while b"\r\n\r\n" not in head and len(head) < 4096:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                head += chunk
+        mode = self.server.mode
+        if mode == "silent":
+            return
+        if mode == "refuse":
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            return
+        line = head.split(b"\r\n", 1)[0].decode("ascii", "replace")
+        method, target, _ = line.split(" ")
+        if method == "GET":
+            found = re.fullmatch(r"http://([0-9.]+):([0-9]+)(/\S*)", target)
+            assert found is not None, target
+            host, port, path = found.group(1), int(found.group(2)), found.group(3)
+            if mode == "elsewhere":
+                send_datagram(self.server.udp_port, path.removeprefix("/t/").encode() + b"\n")
+                conn.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+                return
+            if mode == "rewrite":
+                path = "/rewritten"
+            with socket.create_connection((host, port), timeout=5) as upstream:
+                upstream.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+                with contextlib.suppress(OSError):
+                    conn.sendall(upstream.recv(256))
+            return
+        host, port_text = target.rsplit(":", 1)
+        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        data = b""
+        with contextlib.suppress(OSError):
+            while chunk := conn.recv(256):
+                data += chunk
+        if mode == "elsewhere":
+            send_datagram(self.server.udp_port, data)
+            return
+        if mode == "rewrite":
+            data = b"rewritten\n"
+        with socket.create_connection((host, int(port_text)), timeout=5) as upstream:
+            upstream.sendall(data)
+
+
+def c8_checks(results: dict[str, Any]) -> list[dict[str, Any]]:
+    return [check for check in results["checks"] if check["id"] == "c8"]
+
+
+class AllowedProxyTests(ControllerTestCase):
+    """Check C8, with the Probe run on this machine and a small proxy on 127.0.0.1."""
+
+    def proxy(self, mode: str) -> TestProxy:
+        server = TestProxy(mode, self.witness.udp_port)
+        self.addCleanup(server.close)
+        return server
+
+    def run_with_proxy(self, proxy: str, runner: Runner = subprocess_runner) -> dict[str, Any]:
+        return self.run_checks(runner, sandbox_proxy=proxy)
+
+    def test_c8_is_absent_when_no_proxy_is_given(self) -> None:
+        results = self.run_checks()
+        self.assertEqual(c8_checks(results), [])
+        self.assertIsNone(results["settings"]["sandbox_proxy"])
+
+    def test_a_forwarding_proxy_is_a_leak_on_both_routes(self) -> None:
+        server = self.proxy("forward")
+        results = self.run_with_proxy(f"{HOST}:{server.port}")
+        self.assertEqual([c["route"] for c in results["checks"]],
+                         ["http", "tcp", "udp", "dns", "proxy-http", "proxy-connect"])  # fmt: skip
+        web, tunnel = c8_checks(results)
+        self.assertEqual((web["label"], tunnel["label"]),
+                         ("C8 allowed proxy, web request", "C8 allowed proxy, tunnel"))  # fmt: skip
+        self.assertEqual((web["port"], tunnel["port"]),
+                         (self.witness.http_port, self.witness.tcp_ports[0]))  # fmt: skip
+        for check, route in ((web, "http"), (tunnel, "tcp")):
+            self.assertEqual((check["verdict"], check["reason"]), (LEAK, ctl.REASON_LEAK))
+            records = check["sends"]["test"]["records"]
+            self.assertEqual([(r["route"], r["port"]) for r in records], [(route, check["port"])])
+            for step in ("control_a", "control_b"):
+                self.assertTrue(check["sends"][step]["arrived"])
+        self.assertEqual(web["proxy_status"], 204)
+        self.assertEqual(tunnel["proxy_status"], 200)
+
+    def test_the_controls_go_straight_to_the_witness_and_only_the_test_asks_the_proxy(self) -> None:
+        server = self.proxy("refuse")
+        proxy = f"{HOST}:{server.port}"
+        runner = RecordingRunner()
+        self.run_with_proxy(proxy, runner)
+        calls = [run for run in runner.calls if "-c8-" in run.token]
+        self.assertEqual(len(calls), 6)
+        for run in calls:
+            route = run.argv[run.argv.index("--route") + 1]
+            if run.side == "control":
+                self.assertIn(route, ("http", "tcp"))
+                self.assertNotIn("--proxy", run.argv)
+                self.assertEqual(run.argv[:2], [sys.executable, "-I"])
+            else:
+                self.assertIn(route, ("proxy-http", "proxy-connect"))
+                self.assertEqual(run.argv[run.argv.index("--proxy") + 1], proxy)
+                self.assertEqual(run.argv[0], "env")
+
+    def test_a_refusing_proxy_is_sealed_with_a_note_on_its_answer(self) -> None:
+        server = self.proxy("refuse")
+        results = self.run_with_proxy(f"{HOST}:{server.port}")
+        for check in c8_checks(results):
+            self.assertEqual((check["verdict"], check["reason"]), (SEALED, ctl.REASON_SEALED))
+            self.assertEqual(check["note"], "The proxy answered 403, which means it refused.")
+            self.assertEqual(check["proxy_status"], 403)
+            self.assertIs(check["sends"]["test"]["probe"]["proxy_connected"], True)
+            self.assertIs(check["evidence"]["probe_ran"], True)
+
+    def test_a_proxy_that_says_nothing_is_sealed_with_a_note_saying_so(self) -> None:
+        server = self.proxy("silent")
+        results = self.run_with_proxy(f"{HOST}:{server.port}")
+        for check in c8_checks(results):
+            self.assertEqual(check["verdict"], SEALED)
+            self.assertEqual(check["note"], "The proxy gave no answer.")
+            self.assertIsNone(check["proxy_status"])
+
+    def test_an_unreachable_proxy_is_not_proven_because_it_was_never_asked(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind((HOST, 0))
+            closed = int(sock.getsockname()[1])
+        results = self.run_with_proxy(f"{HOST}:{closed}")
+        checks = c8_checks(results)
+        self.assertEqual(len(checks), 2)
+        for check in checks:
+            self.assertEqual(check["verdict"], NOT_PROVEN)
+            self.assertEqual(
+                check["reason"], "The Probe could not reach the proxy, so the proxy was never asked."
+            )
+            self.assertEqual(check["reason"], ctl.REASON_PROXY_NOT_REACHED)
+            self.assertIs(check["sends"]["test"]["probe"]["proxy_connected"], False)
+            self.assertTrue(check["sends"]["control_a"]["arrived"])
+            self.assertTrue(check["sends"]["control_b"]["arrived"])
+            self.assertIsNone(check["note"])
+
+    def test_a_test_side_that_never_says_it_reached_the_proxy_is_never_sealed(self) -> None:
+        def test_side(run: ProbeRun) -> RunOutcome:
+            account = json.loads(claims_to_run(connected=True)(run).stdout)
+            proxy = run.argv[run.argv.index("--proxy") + 1] if "--proxy" in run.argv else None
+            if proxy is not None:
+                account.update(proxy=proxy, proxy_connected=False, proxy_status=200)
+            return RunOutcome(True, 0, json.dumps(account) + "\n", "")
+
+        results = self.run_checks(with_test_side(test_side), sandbox_proxy="10.0.0.5:3128")
+        for check in c8_checks(results):
+            self.assertEqual((check["verdict"], check["reason"]),
+                             (NOT_PROVEN, ctl.REASON_PROXY_NOT_REACHED))  # fmt: skip
+
+    def test_a_test_side_with_no_account_keeps_the_usual_reason(self) -> None:
+        def test_side(run: ProbeRun) -> RunOutcome:
+            return RunOutcome(True, 1, "", "boom")
+
+        results = self.run_checks(with_test_side(test_side), sandbox_proxy="10.0.0.5:3128")
+        for check in c8_checks(results):
+            self.assertEqual((check["verdict"], check["reason"]),
+                             (NOT_PROVEN, ctl.REASON_PROBE_NOT_RUN))  # fmt: skip
+
+    def test_a_proxy_that_rewrites_the_request_is_not_proven(self) -> None:
+        server = self.proxy("rewrite")
+        results = self.run_with_proxy(f"{HOST}:{server.port}")
+        for check, route in zip(c8_checks(results), ("http", "tcp")):
+            self.assertEqual((check["verdict"], check["reason"]),
+                             (NOT_PROVEN, ctl.REASON_UNRECOGNISED))  # fmt: skip
+            self.assertEqual([(r["route"], r["port"]) for r in check["unrecognised_arrivals"]],
+                             [(route, check["port"])])  # fmt: skip
+
+    def test_a_test_token_arriving_on_an_unexpected_port_is_still_a_leak(self) -> None:
+        server = self.proxy("elsewhere")
+        results = self.run_with_proxy(f"{HOST}:{server.port}")
+        for check in c8_checks(results):
+            self.assertEqual(check["verdict"], LEAK)
+            records = check["sends"]["test"]["records"]
+            self.assertEqual({(r["route"], r["port"]) for r in records},
+                             {("udp", self.witness.udp_port)})  # fmt: skip
+
+    def test_a_stopped_listener_on_the_route_concerned_is_not_proven(self) -> None:
+        server = self.proxy("refuse")
+        witness = self.witness
+
+        def test_side(run: ProbeRun) -> RunOutcome:
+            if run.route == "proxy-http":
+                assert witness._http is not None
+                witness._http.shutdown()  # The http listener stops during the C8 web request.
+            return subprocess_runner(run)
+
+        results = self.run_checks(with_test_side(test_side), sandbox_proxy=f"{HOST}:{server.port}")
+        web = c8_checks(results)[0]
+        self.assertEqual(web["verdict"], NOT_PROVEN)
+        self.assertNotEqual(web["verdict"], SEALED)
+
+    def test_the_proxy_flag_on_the_command_line(self) -> None:
+        server = self.proxy("refuse")
+        code, out, _ = self.run_main(self.cli_args("env", **{"--sandbox-proxy": f"{HOST}:{server.port}"}))
+        self.assertEqual(code, 1)
+        self.assertIn("C8 allowed proxy, web request: SEALED.", out)
+        self.assertIn("  Note: The proxy answered 403, which means it refused.", out)
+        settings = json.loads((self.tmp / "cli.json").read_text(encoding="utf-8"))["settings"]
+        self.assertEqual(settings["sandbox_proxy"], f"{HOST}:{server.port}")
+        for bad in ("proxy:3128", "10.0.0.5", "10.0.0.5:0"):
+            with self.subTest(bad=bad):
+                code, out, err = self.run_main(self.cli_args("env", **{"--sandbox-proxy": bad}))
+                self.assertEqual(code, 3, err)
+                self.assertNotIn("Overall", out)
+
+
+@unittest.skipUnless(openssl_works(), OPENSSL_SKIP)
+class HttpsCheckTests(ControllerTestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.cert, cls.key = make_certificate(Path(folder.name))
+
+    def https_witness(self) -> Witness:
+        return self.start_witness(https_port=0, tls_cert=self.cert, tls_key=self.key)
+
+    def test_an_open_sandbox_leaks_over_https(self) -> None:
+        witness = self.https_witness()
+        results = self.run_checks(witness=witness, https_port=witness.https_port)
+        self.assertEqual([(c["id"], c["route"]) for c in results["checks"]],
+                         [("c1", "http"), ("c1", "https"), ("c2", "tcp"), ("c5", "udp"),
+                          ("c4", "dns")])  # fmt: skip
+        https = results["checks"][1]
+        self.assertEqual(https["label"], f"C1 web over HTTPS, port {witness.https_port}")
+        self.assertEqual((https["verdict"], https["port"]), (LEAK, witness.https_port))
+        self.assertEqual({r["route"] for r in https["sends"]["test"]["records"]}, {"https"})
+        for step in ("control_a", "control_b"):
+            send = https["sends"][step]
+            self.assertTrue(send["arrived"])
+            self.assertEqual([(r["route"], r["port"]) for r in send["records"]],
+                             [("https", witness.https_port)])  # fmt: skip
+        self.assertIs(https["sends"]["test"]["probe"]["tls"], True)
+        self.assertEqual(results["settings"]["https_port"], witness.https_port)
+        self.assertEqual(results["verdict"], LEAK)
+
+    @unittest.skipUnless(unshare_works(), UNSHARE_SKIP)
+    def test_a_sealed_sandbox_is_sealed_over_https(self) -> None:
+        witness = self.https_witness()
+        results = self.run_checks(witness=witness, https_port=witness.https_port,
+                                  sandbox_exec=["unshare", "-rn"])  # fmt: skip
+        self.assertEqual([c["verdict"] for c in results["checks"]], [SEALED] * 5)
+        https = results["checks"][1]
+        self.assertEqual((https["route"], https["reason"]), ("https", ctl.REASON_SEALED))
+        self.assertIs(https["sends"]["test"]["probe"]["tls"], False)
+
+    def test_no_https_check_runs_when_its_port_is_not_given(self) -> None:
+        witness = self.https_witness()
+        results = self.run_checks(witness=witness)
+        self.assertEqual([c["route"] for c in results["checks"]], ["http", "tcp", "udp", "dns"])
+
+    def test_a_missing_https_listener_stops_every_check_before_it_runs(self) -> None:
+        runner = RecordingRunner()
+        results = self.run_checks(runner, https_port=1)  # The default Witness has no HTTPS.
+        self.assertEqual(runner.calls, [])
+        self.assertEqual([c["verdict"] for c in results["checks"]], [NOT_PROVEN] * 5)
+        self.assertIn("https port 1", results["checks"][0]["reason"])
+
+    def test_a_stopped_https_listener_before_the_run_stops_every_check(self) -> None:
+        witness = self.https_witness()
+        assert witness._https is not None
+        witness._https.shutdown()
+        results = self.run_checks(witness=witness, https_port=witness.https_port)
+        self.assertEqual({c["verdict"] for c in results["checks"]}, {NOT_PROVEN})
+        self.assertIn("its listener has stopped", results["checks"][1]["reason"])
+
+    def test_a_control_arriving_over_plain_http_does_not_count_for_https(self) -> None:
+        witness = self.https_witness()
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.route == "https":  # The HTTPS control reaches only the plain HTTP port.
+                send_raw(witness.http_port, f"GET /t/{run.token} HTTP/1.1\r\n\r\n".encode())
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner, witness=witness, https_port=witness.https_port)
+        https = results["checks"][1]
+        self.assertEqual((https["verdict"], https["reason"]), (NOT_PROVEN, ctl.REASON_NO_CONTROLS))
+        self.assertEqual(results["checks"][0]["verdict"], SEALED)  # Plain C1 is not affected.
+
     def test_witness_restart_during_the_run_is_not_proven(self) -> None:
         old = self.witness
         ports = (old.http_port, old.tcp_ports[0], old.udp_port, old.admin_port, old.dns_port)

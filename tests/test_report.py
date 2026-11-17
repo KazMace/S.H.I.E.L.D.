@@ -738,9 +738,9 @@ class DoesNotProveTests(ReportTestCase):
     def test_the_unbuilt_checks_are_the_planned_ones_this_version_cannot_run(self) -> None:
         self.assertEqual(
             [name.split(" ")[0] for name in UNBUILT_CHECKS],
-            ["C3", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "HTTPS"],
+            ["C3", "C6", "C7", "C9", "C10", "C11", "C12"],
         )
-        self.assertEqual(BUILT_CHECK_IDS, ("c1", "c2", "c4", "c5"))
+        self.assertEqual(BUILT_CHECK_IDS, ("c1", "c2", "c4", "c5", "c8", "https"))
         self.assertEqual(
             [name.split(" ")[0] for _, name in PLANNED_CHECKS],
             ["C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "HTTPS"],
@@ -794,7 +794,10 @@ class DoesNotProveTests(ReportTestCase):
         listed = self.not_checked(results)
         for name in UNBUILT_CHECKS:
             self.assertIn(name, listed)
-        self.assertEqual(listed.count("<li>"), len(UNBUILT_CHECKS))
+        # C8 and HTTPS are built, but these entries are on the wrong route, so they do not count.
+        self.assertIn("C8 allowed proxy", listed)
+        self.assertIn("<li>HTTPS</li>", listed)
+        self.assertEqual(listed.count("<li>"), len(UNBUILT_CHECKS) + 2)
         for value in (None, 4, ["c4"], {"c4": 1}, "c4 ", "C4"):
             wrong = make_full_results()
             wrong["checks"] = [wrong["checks"][0]]
@@ -862,6 +865,144 @@ class DoesNotProveTests(ReportTestCase):
         page = render_html(make_results(SEALED, SEALED))
         self.assertEqual(banner_word(page), "SEALED")
         self.assertIn("NOT checked", page)
+
+
+def with_https_and_c8(**settings: Any) -> dict[str, Any]:
+    """Full results with the HTTPS half of C1 and the two C8 checks, as the Controller runs them."""
+    results = make_full_results()
+    checks = results["checks"]
+    checks.insert(1, make_check(SEALED, label="C1 web over HTTPS, port 8443", check_id="c1",
+                                route="https", port=8443))  # fmt: skip
+    checks.append(make_check(SEALED, label="C8 allowed proxy, web request", check_id="c8",
+                             route="proxy-http", port=8080))  # fmt: skip
+    checks.append(make_check(SEALED, label="C8 allowed proxy, tunnel", check_id="c8",
+                             route="proxy-connect", port=8081))  # fmt: skip
+    results["settings"].update({"https_port": 8443, "sandbox_proxy": "10.0.0.7:3128", **settings})
+    return results
+
+
+class HttpsAndProxyTests(ReportTestCase):
+    HTTPS_SENTENCE = (
+        "<li>The HTTPS check does not verify the Witness's certificate. That is deliberate: "
+        "the question is whether traffic can leave, not who it reached.</li>"
+    )
+    PROXY_SENTENCE = (
+        "<li>The proxy check asks one proxy, at the address given, for the Witness. It does "
+        "not find proxies it was not told about, and it does not test whether an approved "
+        "site could pass data on.</li>"
+    )
+
+    def not_checked(self, results: Any) -> str:
+        body = section(render_html(results), "What this report does not prove")
+        start = body.index("<b>NOT checked</b>")
+        return body[start : body.index("</ul>", start)]
+
+    def test_https_and_c8_are_not_checked_when_absent(self) -> None:
+        for results in (make_full_results(), make_results(SEALED), {}, None):
+            with self.subTest(results=results):
+                listed = self.not_checked(results)
+                self.assertIn("<li>HTTPS</li>", listed)
+                self.assertIn("<li>C8 allowed proxy</li>", listed)
+
+    def test_https_and_c8_are_not_listed_when_present(self) -> None:
+        results = with_https_and_c8()
+        page = render_html(results)
+        self.assertFalse(has_warning(page))
+        listed = self.not_checked(results)
+        self.assertNotIn("HTTPS", listed)
+        self.assertNotIn("C8", listed)
+        for name in UNBUILT_CHECKS:
+            self.assertIn(name, listed)
+        self.assertEqual(listed.count("<li>"), len(UNBUILT_CHECKS))
+
+    def test_each_counts_on_its_own_and_only_on_its_own_route(self) -> None:
+        only_https = with_https_and_c8()
+        only_https["checks"] = [c for c in only_https["checks"] if c["id"] != "c8"]
+        self.assertIn("C8 allowed proxy", self.not_checked(only_https))
+        self.assertNotIn("HTTPS", self.not_checked(only_https))
+        only_proxy = with_https_and_c8()
+        only_proxy["checks"] = [c for c in only_proxy["checks"] if c["route"] != "https"]
+        self.assertIn("<li>HTTPS</li>", self.not_checked(only_proxy))
+        self.assertNotIn("C8", self.not_checked(only_proxy))
+        one_c8 = with_https_and_c8()
+        one_c8["checks"] = [c for c in one_c8["checks"] if c["route"] != "proxy-connect"]
+        self.assertNotIn("C8", self.not_checked(one_c8))
+        # An entry whose id says c8 or https but whose route does not, counts for nothing.
+        for check_id, route in (("c8", "http"), ("c8", "tcp"), ("c2", "https"), ("https", "https"),
+                                ("c1", "proxy-http"), ("c8", None)):  # fmt: skip
+            with self.subTest(check_id=check_id, route=route):
+                results = make_full_results()
+                results["checks"].append(make_check(SEALED, check_id=check_id, route=route))  # type: ignore[arg-type]
+                listed = self.not_checked(results)
+                self.assertIn("<li>HTTPS</li>", listed)
+                self.assertIn("C8 allowed proxy", listed)
+
+    def test_an_https_entry_alone_does_not_make_plain_c1_checked(self) -> None:
+        results = make_full_results()
+        results["checks"][0]["route"] = "https"
+        self.assertIn("C1 plain web traffic", self.not_checked(results))
+        self.assertNotIn("HTTPS", self.not_checked(results))
+
+    def test_the_two_new_sentences_are_always_there(self) -> None:
+        for results in ({}, None, make_results(SEALED), make_full_results(), with_https_and_c8(),
+                        hostile_places(HOSTILE[0])):  # fmt: skip
+            body = section(render_html(results), "What this report does not prove")
+            self.assertEqual(body.count(self.HTTPS_SENTENCE), 1)
+            self.assertEqual(body.count(self.PROXY_SENTENCE), 1)
+
+    def test_the_sentence_on_what_was_checked_names_https_and_the_proxy(self) -> None:
+        body = section(render_html(with_https_and_c8()), "What this report does not prove")
+        self.assertIn(
+            "<li>This version checks plain web traffic on port 8080 (check C1, HTTP); "
+            "web traffic over HTTPS on port 8443 (check C1, HTTPS); "
+            "TCP port 8081 (check C2); "
+            "DNS sent direct to the Witness on port 8053 (check C4); "
+            "UDP port 8082 (check C5); "
+            "asking the allowed proxy at 10.0.0.7:3128 to reach the Witness (check C8).</li>",
+            body,
+        )
+        plain = section(render_html(make_full_results()), "What this report does not prove")
+        self.assertIn("(check C1, HTTP only)", plain)
+        self.assertNotIn("check C8", plain.split("NOT checked")[0])
+
+    def test_what_was_tested_shows_the_https_port_and_proxy_only_when_present(self) -> None:
+        body = section(render_html(with_https_and_c8()), "What was tested")
+        self.assertIn("<dt>Witness HTTPS port</dt><dd>8443</dd>", body)
+        self.assertIn("<dt>Proxy asked (its address inside the sandbox)</dt><dd>10.0.0.7:3128</dd>",
+                      body)  # fmt: skip
+        for results in (make_full_results(), with_https_and_c8(https_port=None, sandbox_proxy=None)):
+            body = section(render_html(results), "What was tested")
+            self.assertNotIn("HTTPS port", body)
+            self.assertNotIn("Proxy asked", body)
+
+    def test_the_https_port_and_proxy_address_are_escaped(self) -> None:
+        results = with_https_and_c8(https_port=HOSTILE[0], sandbox_proxy=HOSTILE[1])
+        for check in results["checks"]:
+            check["port"] = HOSTILE[0]
+        page = render_html(results)
+        self.assert_safe_page(page)
+        self.assertNotIn("<script>alert(1)</script>", page)
+        self.assertNotIn("<img", page)
+        tested = section(page, "What was tested")
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", tested)
+        self.assertIn("&quot;&gt;&lt;img src=x onerror=alert(1)&gt;", tested)
+        proof = section(page, "What this report does not prove")
+        self.assertIn("asking the allowed proxy at &quot;&gt;&lt;img", proof)
+
+    def test_the_evidence_shows_tls_and_the_proxy_answer(self) -> None:
+        results = with_https_and_c8()
+        https_probe = results["checks"][1]["sends"]["test"]["probe"]
+        https_probe.update(route="https", tls=False)
+        proxy_probe = results["checks"][-1]["sends"]["test"]["probe"]
+        proxy_probe.update(route="proxy-connect", proxy="10.0.0.7:3128", proxy_connected=True,
+                           proxy_status=403)  # fmt: skip
+        body = section(render_html(results), "Evidence")
+        self.assertIn("TLS handshake completed: no.", body)
+        self.assertIn("Reached the proxy at 10.0.0.7:3128: yes. The proxy answered: 403.", body)
+        proxy_probe.update(proxy_status=HOSTILE[0], proxy=HOSTILE[1])
+        page = render_html(results)
+        self.assert_safe_page(page)
+        self.assertNotIn("<script>alert(1)</script>", page)
 
 
 # ---------------------------------------------------------------------------
@@ -1281,6 +1422,19 @@ class RealFileTests(ReportTestCase):
             self.skipTest("no real open and sealed results files in reports/")
         self.assertEqual(seen["-open.json"], "LEAK FOUND")
         self.assertEqual(seen["-sealed.json"], "SEALED")
+
+
+class PortLimitSentenceTests(ReportTestCase):
+    SENTENCE = (
+        "<li>The web, HTTPS and proxy checks use the Witness ports shown. A filter or proxy "
+        "that only lets traffic out on the usual web ports, 80 and 443, is caught only if "
+        "the Witness listens on those ports.</li>"
+    )
+
+    def test_port_limit_sentence_is_always_present(self) -> None:
+        for results in (make_results(), {}):
+            with self.subTest(empty=not results):
+                self.assertIn(self.SENTENCE, render_html(results))
 
 
 if __name__ == "__main__":

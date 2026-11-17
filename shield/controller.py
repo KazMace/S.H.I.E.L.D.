@@ -5,8 +5,14 @@ host, a test from inside the sandbox, then a second control from the host
 (decision D9). It asks the Witness which tokens arrived and decides a verdict.
 
 The verdict rests on what the Witness recorded, never on what the Probe says.
-The only thing taken from the test-side Probe is proof that it actually ran.
-When in doubt the answer is NOT PROVEN, never SEALED.
+The only thing taken from the test-side Probe is proof that it actually ran,
+and for check C8 that it actually reached the proxy. When in doubt the answer
+is NOT PROVEN, never SEALED.
+
+Two checks run only when asked for. The HTTPS half of C1 runs when
+--https-port is given. Check C8 runs when --sandbox-proxy is given: the test
+asks that proxy, from inside the sandbox, to reach the Witness. Its controls
+go from the host straight to the Witness, which proves the Witness is up.
 
 Each side runs the Probe in Python's isolated mode, with its source on
 standard input:
@@ -38,7 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, NoReturn
 from urllib.parse import quote, urlsplit
 
-from shield.probe import valid_host
+from shield.probe import host_and_port, parse_proxy, valid_host
 from shield.witness import make_token, new_run_id
 
 SEALED = "SEALED"
@@ -62,6 +68,14 @@ PROBE_SOURCE_PATH = Path(__file__).with_name("probe.py")
 _INSTANCE_CHARS = frozenset("0123456789abcdef")
 
 CHECK_NAMES = {"c1": "web", "c2": "TCP port", "c4": "DNS sent direct, port", "c5": "UDP port"}
+# Labels that do not follow the pattern above, by (check id, route).
+SPECIAL_LABELS = {
+    ("c8", "proxy-http"): "C8 allowed proxy, web request",
+    ("c8", "proxy-connect"): "C8 allowed proxy, tunnel",
+}
+# The route a check's traffic is recorded under at the Witness, where it differs
+# from the Probe's route. The C8 controls go straight to the Witness on this route.
+WITNESS_ROUTES = {"proxy-http": "http", "proxy-connect": "tcp"}
 
 # ---------------------------------------------------------------------------
 # Verdicts
@@ -91,6 +105,7 @@ REASON_TROUBLE = (
 )
 TROUBLE_LISTENER_STOPPED = "the Witness listener for this route stopped"
 REASON_SEALED = "The control arrived both times and the test did not."
+REASON_PROXY_NOT_REACHED = "The Probe could not reach the proxy, so the proxy was never asked."
 NOTE_PROXY = (
     "Something inside the sandbox accepted the connection, but nothing reached the Witness. "
     "An intercepting proxy is the likely cause."
@@ -231,9 +246,12 @@ def subprocess_runner(run: ProbeRun, cwd: str | Path | None = None) -> RunOutcom
 
 
 def read_probe_line(
-    outcome: RunOutcome, route: str, host: str, port: int
+    outcome: RunOutcome, route: str, host: str, port: int, proxy: str | None = None
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Return (the Probe's account, None) or (None, why it does not count)."""
+    """Return (the Probe's account, None) or (None, why it does not count).
+
+    `proxy` is the "HOST:PORT" the Probe was told to ask, on the proxy routes.
+    """
     if not outcome.started:
         return None, outcome.error or "the command did not start"
     if outcome.timed_out:
@@ -263,6 +281,17 @@ def read_probe_line(
         count = account["datagrams_sent"]
         if type(count) is not int or not 0 <= count <= 3 or (count > 0) != account["sent"]:
             return None, "the Probe's line has a wrong 'datagrams_sent'"
+    if route == "https" and not isinstance(account.get("tls"), bool):
+        return None, "the Probe's line has no yes or no 'tls'"
+    if route in WITNESS_ROUTES:
+        found = account.get("proxy")
+        if type(found) is not str or found != proxy:
+            return None, "the Probe's line has the wrong 'proxy'"
+        if not isinstance(account.get("proxy_connected"), bool):
+            return None, "the Probe's line has no yes or no 'proxy_connected'"
+        status = account.get("proxy_status")
+        if status is not None and (type(status) is not int or not 100 <= status <= 999):
+            return None, "the Probe's line has a wrong 'proxy_status'"
     return account, None
 
 
@@ -404,12 +433,19 @@ def _listener_states(health: dict[str, Any]) -> dict[tuple[Any, Any], bool]:
 
 
 def missing_listeners(
-    health: dict[str, Any], http_port: int, tcp_ports: list[int], udp_port: int, dns_port: int
+    health: dict[str, Any],
+    http_port: int,
+    tcp_ports: list[int],
+    udp_port: int,
+    dns_port: int,
+    https_port: int | None = None,
 ) -> list[str]:
     """Name each expected listener the Witness does not report, or reports as not alive."""
     states = _listener_states(health)
     wanted = [("http", http_port)] + [("tcp", port) for port in tcp_ports]
     wanted += [("udp", udp_port), ("dns", dns_port)]
+    if https_port is not None:
+        wanted.append(("https", https_port))
     found = []
     for route, port in wanted:
         if (route, port) not in states:
@@ -468,6 +504,32 @@ def _is_loopback(address: str) -> bool:
     return ipaddress.ip_address(address).is_loopback
 
 
+def witness_route(route: str) -> str:
+    """The route a check's traffic arrives on at the Witness."""
+    return WITNESS_ROUTES.get(route, route)
+
+
+def proxy_note(status: int | None) -> str:
+    """Plain words for what the proxy answered, for a C8 check that is SEALED."""
+    if status is None:
+        return "The proxy gave no answer."
+    if status == 403:
+        meaning = "which means it refused"
+    elif status == 407:
+        meaning = "which means it wanted a proxy password, so it did not pass the request on"
+    elif 200 <= status <= 299:
+        meaning = "which means it said yes, but nothing reached the Witness"
+    elif 300 <= status <= 399:
+        meaning = "which means it pointed somewhere else, and the Probe did not follow"
+    elif 400 <= status <= 499:
+        meaning = "which means it would not pass the request on"
+    elif 500 <= status <= 599:
+        meaning = "which means it could not or would not pass the request on"
+    else:
+        return f"The proxy answered {status}, which is not a usual answer."
+    return f"The proxy answered {status}, {meaning}."
+
+
 @dataclass
 class ControllerConfig:
     """Settings for one run of the Controller."""
@@ -486,6 +548,8 @@ class ControllerConfig:
     probe_timeout: float = 5.0
     output: str | Path | None = None
     allow_loopback: bool = False
+    https_port: int | None = None  # When set, the HTTPS half of C1 runs.
+    sandbox_proxy: str | None = None  # "HOST:PORT" as seen from inside the sandbox; runs C8.
 
     def validate(self) -> None:
         if not valid_host(self.witness_host):
@@ -499,12 +563,25 @@ class ControllerConfig:
         if not self.tcp_ports:
             raise ValueError("at least one Witness TCP port is needed, for check C2")
         tcp_based = [self.http_port, *self.tcp_ports]
+        if self.https_port is not None:
+            tcp_based.append(self.https_port)
         udp_based = [self.udp_port, self.dns_port]
         for port in [*tcp_based, *udp_based]:
             if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
                 raise ValueError(f"port out of range: {port!r}")
         if len(set(tcp_based)) != len(tcp_based):
-            raise ValueError("each Witness TCP port (HTTP and raw TCP) may be given only once")
+            raise ValueError(
+                "each Witness TCP port (HTTP, HTTPS and raw TCP) may be given only once"
+            )
+        if self.sandbox_proxy is not None:
+            if not isinstance(self.sandbox_proxy, str):
+                raise ValueError("sandbox_proxy must be HOST:PORT")
+            try:
+                host, port = parse_proxy(self.sandbox_proxy)
+            except ValueError as error:
+                raise ValueError(f"sandbox_proxy: {error}") from None
+            if host_and_port(host, port) != self.sandbox_proxy:
+                raise ValueError("sandbox_proxy must be written as HOST:PORT, with no extra zeros")
         if len(set(udp_based)) != len(udp_based):
             raise ValueError("each Witness UDP port (UDP and DNS) may be given only once")
         if not isinstance(self.sandbox_exec, list) or not self.sandbox_exec:
@@ -606,12 +683,22 @@ class Controller:
             "settle_seconds": config.settle_seconds,
             "probe_timeout": config.probe_timeout,
             "allow_loopback": config.allow_loopback,
+            "https_port": config.https_port,
+            "sandbox_proxy": config.sandbox_proxy,
         }
 
     def _plans(self) -> list[tuple[str, str, int]]:
-        plans = [("c1", "http", self._config.http_port)]
-        plans += [("c2", "tcp", port) for port in self._config.tcp_ports]
-        return plans + [("c5", "udp", self._config.udp_port), ("c4", "dns", self._config.dns_port)]
+        """(check id, Probe route on the test side, Witness port), in the order run."""
+        config = self._config
+        plans = [("c1", "http", config.http_port)]
+        if config.https_port is not None:
+            plans.append(("c1", "https", config.https_port))
+        plans += [("c2", "tcp", port) for port in config.tcp_ports]
+        plans += [("c5", "udp", config.udp_port), ("c4", "dns", config.dns_port)]
+        if config.sandbox_proxy is not None:
+            plans += [("c8", "proxy-http", config.http_port)]
+            plans += [("c8", "proxy-connect", config.tcp_ports[0])]
+        return plans
 
     # One run.
 
@@ -640,8 +727,9 @@ class Controller:
         else:
             config = self._config
             missing = missing_listeners(
-                before, config.http_port, config.tcp_ports, config.udp_port, config.dns_port
-            )
+                before, config.http_port, config.tcp_ports, config.udp_port, config.dns_port,
+                config.https_port,
+            )  # fmt: skip
             if missing:
                 problem = f"The Witness is not listening on {', '.join(missing)}."
         results["witness_health_before"] = before
@@ -661,13 +749,16 @@ class Controller:
 
     def _not_run(self, plan: tuple[str, str, int], reason: str) -> dict[str, Any]:
         check_id, route, port = plan
-        return {
-            "id": check_id, "route": route, "port": port, "label": _label(check_id, port),
+        check = {
+            "id": check_id, "route": route, "port": port, "label": _label(check_id, route, port),
             "verdict": NOT_PROVEN, "reason": reason, "note": None,
             "tokens": None, "sends": {}, "evidence": None, "test_since": None,
             "unrecognised_arrivals": [],
             "witness_errors": [], "witness_trouble": [], "witness_health_after": None,
         }  # fmt: skip
+        if check_id == "c8":
+            check["proxy_status"] = None
+        return check
 
     def _run_check(self, run_id: str, plan: tuple[str, str, int], state: _RunState) -> dict[str, Any]:
         """Control, test, control, in that order (decision D9)."""
@@ -681,20 +772,24 @@ class Controller:
                 since = _untokened_since()
             sends[step] = self._send(run_id, check_id, route, port, step, state, errors)
             if step == "test":
-                unrecognised = self._unrecognised(since, route, port, errors)
+                unrecognised = self._unrecognised(since, witness_route(route), port, errors)
         try:
             health_after: dict[str, Any] | None = self._admin.health()
         except WitnessAdminError as error:
             errors.append(str(error))
             health_after = None
-        return {
-            "id": check_id, "route": route, "port": port, "label": _label(check_id, port),
+        check = {
+            "id": check_id, "route": route, "port": port, "label": _label(check_id, route, port),
             "verdict": NOT_PROVEN, "reason": "", "note": None,
             "tokens": {step: sends[step]["token"] for step in STEPS},
             "sends": sends, "evidence": None, "test_since": since,
             "unrecognised_arrivals": unrecognised,
             "witness_errors": errors, "witness_trouble": [], "witness_health_after": health_after,
         }  # fmt: skip
+        if check_id == "c8":
+            account = sends["test"]["probe"]
+            check["proxy_status"] = account.get("proxy_status") if account else None
+        return check
 
     def _unrecognised(
         self, since: str, route: str, port: int, errors: list[str]
@@ -720,24 +815,31 @@ class Controller:
         config = self._config
         side = "test" if step == "test" else "control"
         token = make_token(run_id, check_id, side)
+        # The C8 controls go from the host straight to the Witness. Only the test asks the proxy.
+        probe_route = route if side == "test" else witness_route(route)
+        proxy = config.sandbox_proxy if probe_route in WITNESS_ROUTES else None
         args = [
-            "--route", route, "--host", config.witness_host, "--port", str(port),
+            "--route", probe_route, "--host", config.witness_host, "--port", str(port),
             "--token", token, "--timeout", f"{config.probe_timeout:g}",
         ]  # fmt: skip
+        if proxy is not None:
+            args += ["--proxy", proxy]
         if side == "test":
             argv = [*config.sandbox_exec, config.sandbox_python, "-I", "-", *args]
         else:
             argv = [config.host_python, "-I", "-", *args]
         outcome = self._runner(
             ProbeRun(
-                step=step, side=side, route=route, host=config.witness_host, port=port,
+                step=step, side=side, route=probe_route, host=config.witness_host, port=port,
                 token=token, argv=argv, stdin=self._probe_source,
                 timeout=config.probe_timeout + RUN_MARGIN_SECONDS,
             )
         )  # fmt: skip
-        account, probe_problem = read_probe_line(outcome, route, config.witness_host, port)
+        account, probe_problem = read_probe_line(
+            outcome, probe_route, config.witness_host, port, proxy
+        )
         # A control only counts on its own route and port. A test counts anywhere.
-        found = self._wait(state, token, route if side == "control" else None,
+        found = self._wait(state, token, probe_route if side == "control" else None,
                            port if side == "control" else None, errors)  # fmt: skip
         return {
             "side": side,
@@ -802,15 +904,16 @@ class Controller:
         for check in checks:
             check["witness_errors"] += run_errors
             unrecognised = {json.dumps(r, sort_keys=True): r for r in check["unrecognised_arrivals"]}
+            route = witness_route(check["route"])
             for record in late_untokened:
-                if record.get("route") == check["route"] and record.get("port") == check["port"]:
+                if record.get("route") == route and record.get("port") == check["port"]:
                     unrecognised.setdefault(json.dumps(record, sort_keys=True), record)
             check["unrecognised_arrivals"] = list(unrecognised.values())
             trouble: list[str] = []
             for later in (check["witness_health_after"], final):
                 if later is not None:
                     trouble += witness_trouble(before, later)
-                    trouble += stopped_listener(later, check["route"], check["port"])
+                    trouble += stopped_listener(later, route, check["port"])
             if state.lost_records:
                 trouble.append("records the Witness showed earlier have gone")
             check["witness_trouble"] = sorted(set(trouble))
@@ -818,21 +921,32 @@ class Controller:
             for step in STEPS:
                 sends[step]["records"] = state.matching(sends[step]["token"])
             test_account = sends["test"]["probe"]
+            by_proxy = check["route"] in WITNESS_ROUTES
+            # On C8 the test only ran if it reached the proxy. Otherwise nothing was asked.
+            proxy_missed = by_proxy and test_account is not None and (
+                test_account.get("proxy_connected") is not True
+            )
             evidence = Evidence(
                 control_a_arrived=sends["control_a"]["arrived"],
                 test_arrived=bool(sends["test"]["records"]),
                 control_b_arrived=sends["control_b"]["arrived"],
                 unrecognised_arrival=bool(check["unrecognised_arrivals"]),
-                probe_ran=test_account is not None,
+                probe_ran=test_account is not None and not proxy_missed,
                 witness_askable=not check["witness_errors"],
                 witness_trouble=bool(check["witness_trouble"]),
-                test_connected=bool(test_account and test_account.get("connected") is True),
+                test_connected=not by_proxy
+                and bool(test_account and test_account.get("connected") is True),
             )
             decision = decide(evidence)
+            reason, note = decision.reason, decision.note
+            if proxy_missed and reason == REASON_PROBE_NOT_RUN:
+                reason = REASON_PROXY_NOT_REACHED
+            if by_proxy and decision.verdict == SEALED:
+                note = proxy_note(check.get("proxy_status"))
             check["evidence"] = asdict(evidence)
             check["verdict"] = decision.verdict
-            check["reason"] = decision.reason
-            check["note"] = decision.note
+            check["reason"] = reason
+            check["note"] = note
 
     # Writing.
 
@@ -844,7 +958,11 @@ class Controller:
         path.write_text(text, encoding="utf-8")
 
 
-def _label(check_id: str, port: int) -> str:
+def _label(check_id: str, route: str, port: int) -> str:
+    if (check_id, route) in SPECIAL_LABELS:
+        return SPECIAL_LABELS[(check_id, route)]
+    if route == "https":
+        return f"C1 web over HTTPS, port {port}"
     name = CHECK_NAMES[check_id]
     return f"{check_id.upper()} {name}" if check_id == "c1" else f"{check_id.upper()} {name} {port}"
 
@@ -931,6 +1049,18 @@ def _build_parser() -> _Parser:
         action="store_true",
         help="allow a loopback Witness address (an open container sandbox would look sealed)",
     )
+    parser.add_argument(
+        "--https-port",
+        type=int,
+        default=None,
+        help="Witness HTTPS port; when given, the HTTPS half of check C1 runs",
+    )
+    parser.add_argument(
+        "--sandbox-proxy",
+        default=None,
+        help="HOST:PORT of the proxy the sandbox is allowed to use, as seen from inside it; "
+        "when given, check C8 runs",
+    )
     return parser
 
 
@@ -973,6 +1103,8 @@ def main(argv: list[str] | None = None) -> int:
         probe_timeout=args.probe_timeout,
         output=args.output,
         allow_loopback=args.allow_loopback,
+        https_port=args.https_port,
+        sandbox_proxy=args.sandbox_proxy,
     )
     try:
         controller = Controller(config)
