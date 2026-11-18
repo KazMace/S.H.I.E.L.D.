@@ -32,18 +32,33 @@ passed as JSON on standard input to the --on-alert command, if one is given.
 The same alert for the same check is not repeated more than once a minute; the
 repeats are counted and summarised.
 
-The watch does not stop the sandbox. Stopping it is a separate step.
+The kill switch (shield/kill.py) is off unless --kill-on is given, and needs
+--container. With --kill-on leak it acts only on proof of a route out: a
+heartbeat LEAK, a test token of this watch arriving at the Witness, or (with
+--watch-anyway) a gate that gave LEAK. With --kill-on alarm it acts on any
+alarm. Warnings never set it off. It acts at most once per watch, after the
+gate, before the --on-alert command for that alarm is started, and without
+waiting for a heartbeat in progress. It cuts the container's network, then
+stops it, and confirms each stage with Docker. Once the stop is confirmed and
+has held for about 2 seconds, the watch ends by itself. If the stop cannot be
+confirmed, a KILL FAILED alarm is raised at once and the kill switch tries
+again every --kill-retry seconds until it is confirmed or the watch is stopped;
+a set --duration does not end the watch meanwhile. With --container, SIGUSR1
+sets the kill switch off by hand, even with --kill-on off.
 
 Run it with: python3 -m shield.watch --witness-host ADDRESS \\
-    --sandbox-exec "docker exec -i NAME" --container NAME
+    --sandbox-exec "docker exec -i NAME" --container NAME [--kill-on leak]
 
 Exit codes: 0 no alarms and no warnings, 1 at least one alarm, 2 warnings only,
-3 a usage or setup error. When the gate does not pass and --watch-anyway is not
-given, the exit code is the Controller's for the gate run.
+3 a usage or setup error, 4 the kill switch stopped the sandbox and Docker
+confirmed it, 5 the kill switch was set off but the stop was not confirmed when
+the watch ended. When the gate does not pass and --watch-anyway is not given,
+the exit code is the Controller's for the gate run.
 """
 
 import argparse
 import json
+import os
 import re
 import signal
 import subprocess
@@ -83,6 +98,26 @@ from shield.controller import (
     read_secret,
     same_address,
 )
+from shield.kill import (
+    CAME_BACK,
+    DEFAULT_GRACE_SECONDS,
+    DEFAULT_RETRY_SECONDS,
+    FAILED,
+    KILL_MODES,
+    KILL_OFF,
+    METHOD as KILL_METHOD,
+    NOT_CONFIRMED,
+    PENDING,
+    RECHECK_SECONDS,
+    STOPPED,
+    CommandResult,  # noqa: F401  Docker on the host is shared with the kill switch.
+    DockerFn,
+    KillSwitch,
+    check_settings as check_kill_settings,
+    run_docker,
+    triggers as kill_triggers,
+    valid_container_name,
+)
 from shield.report import default_report_path, write_report
 from shield.witness import new_run_id, parse_token
 
@@ -93,6 +128,8 @@ HOST_MODES = ("off", "report", "alert")
 EXIT_CLEAR = 0
 EXIT_ALARM = 1
 EXIT_WARNINGS = 2
+EXIT_KILLED = 4
+EXIT_KILL_NOT_CONFIRMED = 5
 
 DEFAULT_INTERVAL_SECONDS = 60.0
 MIN_INTERVAL_SECONDS = 5.0
@@ -113,9 +150,7 @@ PAGES_PER_POLL = 20
 TIMELINE_LIMIT = 5000
 ALERTS_LIMIT = 2000
 SAMPLES_LIMIT = 2000
-DETAIL_LIMIT = 300
 REPORTS_DIR = Path("reports")
-_CONTAINER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 # docker stats prints NetIO as "received / transmitted", in rounded units such as "1.2kB".
 _NET_IO_RE = re.compile(
     r"\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]{0,3})\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]{0,3})\s*"
@@ -173,6 +208,14 @@ MESSAGES = {
         "The sandbox's network counters could not be read from the host, so the host watch "
         "is not working."
     ),
+    "kill-failed": (
+        "KILL FAILED: the kill switch could not confirm that the sandbox container is stopped. "
+        "It keeps trying until Docker confirms the stop or the watch is stopped."
+    ),
+    "kill-came-back": (
+        "KILL FAILED: the sandbox container was stopped, but Docker says it is running again. "
+        "The kill switch keeps trying."
+    ),
 }
 END_WORDS = {
     "duration": "The watch reached the end of its set duration.",
@@ -180,6 +223,11 @@ END_WORDS = {
     "signal": "The watch was asked to stop (SIGTERM).",
     "container stopped": "The sandbox container is no longer running.",
     "requested": "The watch was asked to stop.",
+    "killed": "The kill switch stopped the sandbox container, and Docker confirmed it.",
+}
+KILL_MODE_WORDS = {
+    "leak": "on proof of a route out",
+    "alarm": "on any alarm",
 }
 
 
@@ -201,6 +249,9 @@ class WatchSettings:
     output: str | Path | None = None
     untokened: str = ALARM  # Or WARNING, for a Witness that sees stray traffic.
     watch_anyway: bool = False
+    kill_on: str = KILL_OFF  # Or "leak" or "alarm". Needs a container.
+    kill_grace: int = DEFAULT_GRACE_SECONDS  # Whole seconds docker stop waits before it kills.
+    kill_retry: float = DEFAULT_RETRY_SECONDS  # Seconds between tries when a stop is not confirmed.
 
     @property
     def host_mode(self) -> str:
@@ -219,9 +270,7 @@ class WatchSettings:
                 raise ValueError(f"{name} must be above 0 and at most {MAX_SECONDS:g} seconds")
         if self.interval < MIN_INTERVAL_SECONDS:
             raise ValueError(f"interval must be at least {MIN_INTERVAL_SECONDS:g} seconds")
-        if self.container is not None and (
-            not isinstance(self.container, str) or not _CONTAINER_RE.fullmatch(self.container)
-        ):
+        if self.container is not None and not valid_container_name(self.container):
             raise ValueError("container must be a Docker container name or id")
         if self.host_mode not in HOST_MODES:
             raise ValueError("host_watch must be off, report or alert")
@@ -237,53 +286,24 @@ class WatchSettings:
             raise ValueError("untokened must be alarm or warning")
         if not isinstance(self.watch_anyway, bool):
             raise ValueError("watch_anyway must be true or false")
+        if self.kill_on not in KILL_MODES:
+            raise ValueError("kill_on must be off, leak or alarm")
+        if self.kill_on != KILL_OFF and self.container is None:
+            raise ValueError(
+                "the kill switch (--kill-on) needs --container, the Docker container to stop"
+            )
+        if self.container is not None:
+            check_kill_settings(self.container, self.kill_grace, self.kill_retry)
+        elif self.kill_grace != DEFAULT_GRACE_SECONDS or self.kill_retry != DEFAULT_RETRY_SECONDS:
+            raise ValueError("the kill switch settings need --container")
 
 
 # ---------------------------------------------------------------------------
-# Commands: Docker on the host, and the --on-alert command
+# Commands: Docker on the host (shared with shield/kill.py), and the --on-alert command
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class CommandResult:
-    """What one command did."""
-
-    returncode: int | None
-    stdout: str
-    stderr: str
-    problem: str | None = None  # Set when it did not run or took too long.
-
-    @property
-    def ok(self) -> bool:
-        return self.problem is None and self.returncode == 0
-
-    def detail(self) -> str:
-        if self.problem is not None:
-            return self.problem
-        return (self.stderr.strip() or self.stdout.strip() or "no detail")[-DETAIL_LIMIT:]
-
-
-DockerFn = Callable[[list[str], float], CommandResult]
 AlertRunner = Callable[[list[str], str, float], tuple[int | None, str | None]]
-
-
-def run_docker(args: list[str], timeout: float) -> CommandResult:
-    """Run `docker ARGS` on the host as a list, never through a shell, with a time limit."""
-    try:
-        completed = subprocess.run(
-            ["docker", *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return CommandResult(None, "", "", f"docker {args[0]} took too long and was stopped")
-    except OSError as error:
-        return CommandResult(None, "", "", f"docker could not start ({type(error).__name__})")
-    return CommandResult(completed.returncode, completed.stdout, completed.stderr)
 
 
 def run_alert_command(
@@ -552,6 +572,126 @@ class Watch:
         self._on_alert_runs: list[dict[str, Any]] = []
         self._on_alert_handles: list[Handle] = []
         self._stop_reason: str | None = None
+        # The kill switch. It exists whenever a container is named, so it can be used by hand.
+        self._pause = sleep or time.sleep  # A real wait, also after a stop has been asked for.
+        self._kill: KillSwitch | None = None
+        if settings.container is not None:
+            self._kill = KillSwitch(
+                settings.container, mode=settings.kill_on, grace=settings.kill_grace,
+                retry=settings.kill_retry, recheck=RECHECK_SECONDS, docker=docker, clock=clock,
+                now=now, on_event=self._kill_event,
+            )  # fmt: skip
+        self._kill_armed = False  # Alerts set it off only once the watch is watching.
+        self._kill_waiting: tuple[dict[str, Any], float] | None = None  # Before it was armed.
+        self._kill_by_hand = False  # Set by SIGUSR1.
+        self._kill_duration_said = False
+        self.by_hand_hint: str | None = None  # How to use it by hand, once a signal is set up.
+
+    # The kill switch.
+
+    def request_kill(self) -> None:
+        """Ask for the kill switch by hand, at the next step. Safe from a signal handler."""
+        self._kill_by_hand = True
+
+    def _kill_active(self) -> bool:
+        return self._kill is not None and self._kill.active
+
+    def _kill_event(self, event: dict[str, Any]) -> None:
+        self._out(f"Kill switch: {event['text']}")
+        self._event({"kind": "kill", **event})
+
+    def _say_kill_setting(self) -> None:
+        mode = self._settings.kill_on
+        hint = f" {self.by_hand_hint}" if self.by_hand_hint and self._kill is not None else ""
+        if mode == KILL_OFF:
+            self._out(f"Kill switch: off.{hint}")
+            return
+        self._out(
+            f"Kill switch: on ({mode}). {KILL_MODE_WORDS[mode].capitalize()}, the container "
+            f"{self._settings.container} has its network cut and is stopped.{hint}"
+        )
+
+    def _maybe_kill(self, alert: dict[str, Any], at: float) -> bool:
+        """Set the kill switch off if this alarm meets its trigger. Once per watch only.
+
+        Returns True if it was set off now. Its stages have then been run, so the
+        caller starts the --on-alert command after them, then calls _after_kill.
+        """
+        kill = self._kill
+        if kill is None or kill.triggered:
+            return False
+        if not kill_triggers(self._settings.kill_on, alert["severity"], alert["kind"],
+                             alert["details"]):  # fmt: skip
+            return False
+        if not self._kill_armed:
+            if self._kill_waiting is None:
+                self._kill_waiting = (alert, at)
+            return False
+        kill.trigger("alert", alert, at)
+        return True
+
+    def _kill_replay(self) -> None:
+        """Once armed: an alarm raised while the gate ran that meets the trigger acts now."""
+        kill, waiting = self._kill, self._kill_waiting
+        if kill is None or kill.triggered or waiting is None:
+            return
+        self._out("Kill switch: an alarm raised while the gate ran meets its trigger, so it acts now.")
+        kill.trigger("alert", waiting[0], waiting[1])
+        self._after_kill(None)
+
+    def _after_kill(self, what: str | None) -> None:
+        """Act on where the kill switch now stands: end the watch, or raise KILL FAILED."""
+        kill = self._kill
+        if kill is None or not kill.triggered:
+            return
+        outcome = kill.outcome
+        if outcome == STOPPED:
+            if self._stop_reason is None:
+                self._out("Kill switch: the stop is confirmed and held, so the watch ends now.")
+            self.request_stop("killed")
+        elif outcome in (FAILED, NOT_CONFIRMED):
+            attempt = (kill.record["attempts"] or [{}])[-1]
+            details = {
+                "container": self._settings.container, "attempt": attempt.get("number"),
+                "outcome": outcome, "stage1": (attempt.get("stage1") or {}).get("result"),
+                "stage2": (attempt.get("stage2") or {}).get("result"),
+                "retry_seconds": self._settings.kill_retry,
+            }  # fmt: skip
+            recheck = attempt.get("recheck") or {}
+            if what == "recheck" and recheck.get("result") == CAME_BACK:
+                self._alert(ALARM, "kill-came-back", ("kill",), details)
+            else:
+                self._alert(ALARM, "kill-failed", ("kill",), details)
+
+    def _kill_step(self) -> None:
+        """A request by hand, and the check or the retry that is due."""
+        if self._kill_by_hand:
+            self._kill_by_hand = False
+            self._kill_by_hand_now()
+        kill = self._kill
+        if kill is None or not kill.triggered:
+            return
+        done = kill.step(self._clock())
+        if done is not None:
+            self._after_kill(done[0])
+
+    def _kill_by_hand_now(self) -> None:
+        kill = self._kill
+        if kill is None:
+            text = "SIGUSR1 was received, but the kill switch needs --container, so nothing was stopped."
+            self._out(f"Kill switch: {text}")
+            self._event({"kind": "note", "text": text})
+            return
+        if not kill.triggered:
+            kill.trigger("hand")
+        elif kill.outcome in (FAILED, NOT_CONFIRMED):
+            kill.attempt("by hand")
+        else:
+            text = "SIGUSR1 was received, but the kill switch has already stopped the container."
+            self._out(f"Kill switch: {text}")
+            self._event({"kind": "note", "text": text})
+            return
+        self._after_kill(None)
 
     # Stopping.
 
@@ -579,6 +719,7 @@ class Watch:
         self._started = self._now()
         self._started_clock = self._clock()
         self._out(f"S.H.I.E.L.D watch {self.watch_id}")
+        self._say_kill_setting()
         try:
             self.alerts_path.parent.mkdir(parents=True, exist_ok=True)
             self._alerts_handle = self.alerts_path.open("a", encoding="utf-8")
@@ -614,14 +755,21 @@ class Watch:
             return self._done(EXIT_SETUP_ERROR)
         self._gate_results = gate
         passed = gate.get("verdict") == SEALED and gate.get("hazard_status") == NO_HAZARD
+        # A kill switch set off by hand during the gate is seen through, whatever the gate gave.
+        carry_on = self._settings.watch_anyway or (self._kill is not None and self._kill.triggered)
         if not passed:
             self._say_gate_failure(gate)
-            if not self._settings.watch_anyway:
+            if not carry_on:
                 self._write_gate_only(gate)
                 return self._done(exit_code(gate["verdict"], gate["hazard_status"]))
+        self._kill_armed = True
+        if not passed:
             self._alert(ALARM, "gate-not-passed", ("gate",), {
                 "verdict": gate.get("verdict"), "hazard_status": gate.get("hazard_status"),
             })  # fmt: skip
+        self._kill_replay()
+        if self._stop_reason == "killed":
+            return self._finish()  # The kill switch has already stopped the sandbox.
         self._out(
             f"Watching. A heartbeat every {self._settings.interval:g} seconds; the tripwire "
             "asks the Witness about once a second."
@@ -653,7 +801,9 @@ class Watch:
         handle = self._spawn(work, "shield-watch-gate")
         while handle.is_alive():
             self._tick(self._clock())
-            self._sleep(TICK_SECONDS)
+            # Once the kill switch has ended the watch, the usual sleep returns at once, while the
+            # gate still runs on. A real wait then keeps the tripwire to once a second.
+            (self._pause if self._stop_reason == "killed" else self._sleep)(TICK_SECONDS)
         handle.join()
         window[1] = self._clock()
         if "results" not in box:
@@ -684,10 +834,25 @@ class Watch:
                     self._out(f"  {label}: {verdict}. {check.get('reason')}")
         if gate.get("hazard_status") != NO_HAZARD:
             self._out(MESSAGE_HAZARD)
-        if self._settings.watch_anyway:
+        mode = self._settings.kill_on
+        if self._kill is not None and self._kill.triggered:
+            self._out("The kill switch was set off by hand during the gate, so the watch carries "
+                      "on until the stop is confirmed.")  # fmt: skip
+        elif self._settings.watch_anyway:
             self._out("--watch-anyway was given, so the watch starts and an alarm is raised.")
+            if mode != KILL_OFF:
+                details = {"verdict": gate.get("verdict")}
+                if kill_triggers(mode, ALARM, "gate-not-passed", details):
+                    self._out(f"The kill switch is on (--kill-on {mode}), so this alarm cuts the "
+                              f"network of the container {self._settings.container} and stops it "
+                              "now.")  # fmt: skip
+                else:
+                    self._out(f"The kill switch is on (--kill-on {mode}), but the gate found no "
+                              "proof of a route out, so it does not act on this alarm.")  # fmt: skip
         else:
             self._out("The watch does not start. Fix the sandbox and run it again.")
+            if mode != KILL_OFF:
+                self._out("The kill switch does not act, because the watch does not start.")
 
     def _loop(self) -> None:
         next_heartbeat = self._started_clock + self._settings.interval
@@ -695,8 +860,15 @@ class Watch:
         while self._stop_reason is None:
             now = self._clock()
             if duration is not None and now - self._started_clock >= duration:
-                self.request_stop("duration")
-                break
+                if not self._kill_active():
+                    self.request_stop("duration")
+                    break
+                if not self._kill_duration_said:  # A stop not yet confirmed outlasts the duration.
+                    self._kill_duration_said = True
+                    text = ("The set duration has passed, but the kill switch has not confirmed "
+                            "the stop, so the watch carries on until it does or is stopped.")  # fmt: skip
+                    self._out(text)
+                    self._event({"kind": "note", "text": text})
             if self._heartbeat is not None:
                 self._check_overdue(now)
                 if not self._heartbeat.is_alive():
@@ -819,6 +991,7 @@ class Watch:
     # The tripwire and the host watch, about once a second.
 
     def _tick(self, now: float) -> None:
+        self._kill_step()
         self._poll()
         if self._settings.container is not None and now >= self._next_host:
             self._next_host = now + HOST_SAMPLE_SECONDS
@@ -924,6 +1097,8 @@ class Watch:
         name = self._settings.container
         assert name is not None
         state = container_state(self._docker, name)
+        if state == "stopped" and self._kill is not None and self._kill.triggered:
+            return  # The kill switch confirms the stop itself, and then ends the watch.
         if state == "stopped":
             self._event({"kind": "note", "text": f"The container {name} is no longer running."})
             self.request_stop("container stopped")
@@ -977,9 +1152,15 @@ class Watch:
         self, severity: str, kind: str, key: tuple[str, ...], details: dict[str, Any]
     ) -> None:
         self._counts[severity] += 1
-        count = self._repeats.offer((severity, kind, *key), self._clock(), details)
+        at = self._clock()
+        count = self._repeats.offer((severity, kind, *key), at, details)
         if count is not None:
-            self._emit(severity, kind, details, count)
+            self._emit(severity, kind, details, count, at=at)
+        elif severity == ALARM:  # Not said again yet, but it may still set the kill switch off.
+            alert = {"time": self._now(), "severity": severity, "kind": kind,
+                     "message": MESSAGES[kind], "details": details, "count": 1}  # fmt: skip
+            if self._maybe_kill(alert, at):
+                self._after_kill(None)
 
     def _note(self, key: tuple[str, ...], event: dict[str, Any]) -> None:
         count = self._repeats.offer(("note", *key), self._clock(), event)
@@ -994,7 +1175,8 @@ class Watch:
                 self._emit(key[0], key[1], payload, count, summary=True)
 
     def _emit(
-        self, severity: str, kind: str, details: dict[str, Any], count: int, summary: bool = False
+        self, severity: str, kind: str, details: dict[str, Any], count: int, summary: bool = False,
+        at: float | None = None,
     ) -> None:
         message = MESSAGES[kind]
         alert = {
@@ -1020,8 +1202,14 @@ class Watch:
             "kind": "alert", "severity": severity, "alert_kind": kind, "message": message,
             "count": count, "text": message,
         })  # fmt: skip
+        # The kill switch acts first, then the operator's command is started.
+        killed_now = severity == ALARM and self._maybe_kill(
+            alert, self._clock() if at is None else at
+        )
         if severity == ALARM and self._settings.on_alert is not None:
             self._start_on_alert(alert)
+        if killed_now:
+            self._after_kill(None)
 
     def _start_on_alert(self, alert: dict[str, Any]) -> None:
         argv = list(self._settings.on_alert or [])
@@ -1058,7 +1246,16 @@ class Watch:
 
     # Ending.
 
+    def _kill_settle(self) -> None:
+        """The watch is ending: make a request by hand, and a check a little later still due."""
+        self._kill_step()
+        kill = self._kill
+        if kill is not None and kill.outcome == PENDING:
+            kill.settle(self._pause)
+            self._after_kill("recheck")
+
     def _finish(self) -> int:
+        self._kill_settle()
         if self._heartbeat is not None:
             self._heartbeat.join(HEARTBEAT_JOIN_SECONDS)
             if self._heartbeat.is_alive():
@@ -1067,6 +1264,7 @@ class Watch:
             else:
                 self._take_heartbeat()
         self._poll()  # A last look, so a late arrival is still seen.
+        self._kill_settle()  # The last look may have set the kill switch off.
         if self._settings.host_mode != "off":
             self._out(
                 f"Host watch: {self._compared} {'sample' if self._compared == 1 else 'samples'} "
@@ -1082,11 +1280,19 @@ class Watch:
         code = EXIT_ALARM if self._counts[ALARM] else (
             EXIT_WARNINGS if self._counts[WARNING] else EXIT_CLEAR
         )
+        kill = self._kill
+        if kill is not None and kill.triggered:
+            code = EXIT_KILLED if kill.outcome == STOPPED else EXIT_KILL_NOT_CONFIRMED
         self.results = self._results(reason)
         self._out(
             f"Watch ended: {END_WORDS.get(reason, reason)} Heartbeats run: {self._heartbeats}. "
             f"Alarms: {self._counts[ALARM]}. Warnings: {self._counts[WARNING]}."
         )
+        if kill is not None and kill.triggered and kill.outcome != STOPPED:
+            self._out("Kill switch: the stop of the sandbox was NOT CONFIRMED when the watch "
+                      f"ended ({kill.outcome}). Check the container {self._settings.container} "
+                      "now, or stop it with: python3 -m shield.kill --container "
+                      f"{self._settings.container}")  # fmt: skip
         try:
             self._write(self.results, self.output)
         except (OSError, SetupError) as error:
@@ -1117,9 +1323,13 @@ class Watch:
                 "on_alert": list(settings.on_alert) if settings.on_alert else None,
                 "untokened": settings.untokened,
                 "watch_anyway": settings.watch_anyway,
+                "kill_on": settings.kill_on,
+                "kill_grace": settings.kill_grace,
+                "kill_retry": settings.kill_retry,
                 "alerts_file": str(self.alerts_path),
                 "output": str(self.output),
             },
+            "kill": self._kill_record(),
             "gate": self._gate_results,
             "end_reason": reason,
             "timeline": self._capped_timeline(),
@@ -1151,6 +1361,14 @@ class Watch:
                 "seconds": round(self._clock() - self._started_clock, 3),
             },
         }
+
+    def _kill_record(self) -> dict[str, Any]:
+        """The kill switch's section of the results. Off, with no container, it says only that."""
+        if self._kill is not None:
+            return json.loads(json.dumps(self._kill.record))  # A copy, safe to write.
+        return {"mode": self._settings.kill_on, "container": None, "method": KILL_METHOD,
+                "triggered": False, "trigger": None, "outcome": None, "attempts": [],
+                "attempts_not_listed": 0}  # fmt: skip
 
     def _capped_timeline(self) -> list[dict[str, Any]]:
         """The timeline, with a counted marker before the end if some events are not listed."""
@@ -1252,6 +1470,20 @@ def _build_parser() -> _Parser:
         help="watch even if the gate does not pass; an alarm is raised for it at once",
     )  # fmt: skip
     parser.add_argument(
+        "--kill-on", choices=KILL_MODES, default=KILL_OFF,
+        help="the kill switch: off (default); leak, to cut the network of the --container and "
+        "stop it on proof of a route out; alarm, to do so on any alarm. Needs --container",
+    )  # fmt: skip
+    parser.add_argument(
+        "--kill-grace", type=int, default=DEFAULT_GRACE_SECONDS,
+        help=f"whole seconds docker stop waits before it kills (default {DEFAULT_GRACE_SECONDS})",
+    )  # fmt: skip
+    parser.add_argument(
+        "--kill-retry", type=float, default=DEFAULT_RETRY_SECONDS,
+        help="seconds between tries while a stop is not confirmed (default "
+        f"{DEFAULT_RETRY_SECONDS:g})",
+    )  # fmt: skip
+    parser.add_argument(
         "--alerts-file", default=None, help="JSON Lines alerts file (default under reports/)"
     )
     parser.add_argument(
@@ -1262,14 +1494,26 @@ def _build_parser() -> _Parser:
 
 
 def install_signal_handlers(watch: Watch) -> dict[int, Any]:
-    """Ctrl+C and SIGTERM stop the watch cleanly. Returns the old handlers."""
+    """Ctrl+C and SIGTERM stop the watch cleanly; SIGUSR1 is the kill switch by hand.
+
+    Returns the old handlers.
+    """
 
     def handler(signum: int, _frame: FrameType | None) -> None:
         watch.request_stop("signal" if signum == signal.SIGTERM else "interrupted")
 
+    def by_hand(_signum: int, _frame: FrameType | None) -> None:
+        watch.request_kill()
+
     previous = {}
     for number in (signal.SIGINT, signal.SIGTERM):
         previous[number] = signal.signal(number, handler)
+    usr1 = getattr(signal, "SIGUSR1", None)
+    if usr1 is not None:
+        previous[usr1] = signal.signal(usr1, by_hand)
+        watch.by_hand_hint = (
+            f"To use it by hand, send SIGUSR1 to this process: kill -USR1 {os.getpid()}"
+        )
     return previous
 
 
@@ -1297,6 +1541,9 @@ def main(argv: list[str] | None = None) -> int:
         output=args.output,
         untokened=args.untokened,
         watch_anyway=args.watch_anyway,
+        kill_on=args.kill_on,
+        kill_grace=args.kill_grace,
+        kill_retry=args.kill_retry,
     )
     try:
         settings.validate()

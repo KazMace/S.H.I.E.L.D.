@@ -247,6 +247,30 @@
 <p><b>Reason:</b> Containers send small amounts of background traffic, so an alarm by default would be noisy. The report must still not let "no alarms" be read as "nothing seen".</p>
 <p><b>Rules out:</b> hiding host-watch notes behind a clean banner.</p>
 
+<h2>D35. The kill switch cuts the network, then stops the container, and checks each</h2>
+<p><b>Date:</b> 18 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> For a Docker container, the kill switch first disconnects the container from every network it is on, then stops it. After each stage it asks Docker what the container's state is. A stage counts as done only when Docker confirms it; a command that reports success is not proof. If Docker does not answer, the state is "not confirmed". Where a container has no network of its own to disconnect, the kill switch goes straight to stopping it. It acts only on the one container the operator named, and never removes the container, its networks or its files.</p>
+<p><b>Reason:</b> Cutting the network closes the route in the shortest time; stopping the container ends the run. A stopped sandbox that is kept can still be examined.</p>
+<p><b>Rules out:</b> reporting a stop that Docker did not confirm; deleting evidence; touching any other container.</p>
+
+<h2>D36. The kill switch is off unless asked for, with two trigger levels</h2>
+<p><b>Date:</b> 18 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> The operator turns the kill switch on when starting a watch. At the first level it acts only on proof of a route out: a LEAK heartbeat, or a test token from this run arriving at the Witness. At the second level it acts on any alarm. Warnings never trigger it. It acts once per watch, before any command the operator has set to run on an alarm, and does not wait for a heartbeat in progress.</p>
+<p><b>Reason:</b> Stopping a run is costly, and a false alarm should not do it unless the operator has chosen that. Proof of a leak is never a false alarm.</p>
+<p><b>Rules out:</b> stopping a sandbox the operator did not ask to have stopped; stopping on a warning.</p>
+
+<h2>D37. A kill that fails is an alarm, and is tried again</h2>
+<p><b>Date:</b> 18 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> If the stop cannot be confirmed, the watch raises a KILL FAILED alarm at once, keeps watching, and tries again every 10 seconds until Docker confirms the stop or the operator ends the watch. Every attempt is recorded. Once the stop is confirmed the kill switch checks again shortly after that the container has not come back. The report gives the time from the alert to the network cut and to the stop, and says plainly when a stop failed or was not confirmed.</p>
+<p><b>Reason:</b> This closes the open point in threat model row 10. A kill switch that fails quietly is worse than none, because the operator believes the sandbox is stopped.</p>
+<p><b>Rules out:</b> giving up after one attempt; a report that reads as stopped when it was not.</p>
+
+<h2>D38. The kill switch can be used by hand, with or without a watch</h2>
+<p><b>Date:</b> 18 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
+<p><b>Decision:</b> A separate command runs the same two stages on a named container and prints each result and time. It needs no watch to be running. During a watch, the operator can also trigger the kill switch with a signal, even when automatic triggering is off. A kill by hand is recorded as such.</p>
+<p><b>Reason:</b> The operator must be able to stop the sandbox when the watch itself has hung or was never started.</p>
+<p><b>Rules out:</b> a kill switch that depends on the watch working.</p>
+
 </main>
 </body>
 </html>

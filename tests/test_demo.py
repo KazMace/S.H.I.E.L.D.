@@ -32,6 +32,8 @@ from shield.watch import _now_text
 from demo.run_demo import (
     LEAK,
     MIDRUN,
+    MIDRUN_KILL_EXPECTATION,
+    KillOutcome,
     MidrunOutcome,
     PREFIX,
     PROXY_CASES,
@@ -49,6 +51,7 @@ from demo.run_demo import (
     judge,
     make_names,
     make_throwaway_certificate,
+    kill_outcome,
     midrun_lines,
     midrun_outcome,
     preflight,
@@ -645,17 +648,40 @@ class FakeWatch:
     `mode` "leak": a gate, a clean heartbeat, then, once the network is attached, a
     LEAK heartbeat with its alarm. "silent": no alarm at all. "early": an alarm
     before the network is attached.
+
+    `kill`, for an alarm with the kill switch on: "stopped" (the network cut and the
+    stop confirmed, then the watch ends by itself), "not confirmed" (the stop is not
+    confirmed, and the watch waits to be stopped), "no cut" (stopped, but the
+    network cut was not confirmed) or "none" (the kill switch never acts).
     """
 
     def __init__(self, attached: threading.Event, mode: str, settings: Any,
-                 observer: Any, out: Any) -> None:  # fmt: skip
+                 observer: Any, out: Any, kill: str = "stopped") -> None:  # fmt: skip
         self.attached = attached
         self.mode = mode
         self.settings = settings
         self.observer = observer
         self.out = out
+        self.kill = kill
         self.stopped = threading.Event()
         self.ran = False
+
+    def kill_switch(self) -> bool:
+        """Emit what the kill switch would. True if the watch then ends by itself."""
+        if self.settings.kill_on != "leak" or self.kill == "none":
+            return False
+        cut = "not confirmed" if self.kill == "no cut" else "confirmed"
+        outcome = "not confirmed" if self.kill == "not confirmed" else "stopped"
+        self.emit(kind="kill", step="triggered", by="alert", text="Triggered by the alarm.")
+        self.emit(kind="kill", step="stage1", result=cut, text="Stage 1, network cut.")
+        self.emit(kind="kill", step="stage2", result=outcome, text="Stage 2, stop.")
+        stopped = outcome == "stopped"
+        self.emit(kind="kill", step="result", outcome=outcome, network_cut=cut,
+                  seconds_to_network_cut=0.25 if cut == "confirmed" else None,
+                  seconds_to_stop=2.5 if stopped else None,
+                  seconds_from_arrival_to_stop=3.0 if stopped else None,
+                  text="The sandbox was stopped.")  # fmt: skip
+        return stopped
 
     def emit(self, **event: Any) -> None:
         self.observer({"time": _now_text(), **event})
@@ -675,22 +701,26 @@ class FakeWatch:
         while not attached and not self.stopped.is_set() and time.monotonic() < give_up:
             attached = self.attached.wait(0.01)
         self.stopped.wait(0.01)  # So nothing below shares a millisecond with the attaching.
+        ends_itself = False
         if attached and self.mode != "silent":
             started = _now_text()
             self.alarm("test-token")
+            ends_itself = self.kill_switch()
             self.emit(kind="heartbeat", number=2, started=started, verdict=LEAK, text="Two.")
         elif self.attached.is_set():
             for number in (2, 3):
                 self.emit(kind="heartbeat", number=number, started=_now_text(), verdict=SEALED,
                           text="Clean.")  # fmt: skip
-        self.stopped.wait(5.0)
+        if not ends_itself:
+            self.stopped.wait(5.0)
         output = Path(self.settings.output)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text("{}", encoding="utf-8")
         output.with_suffix(".html").write_text("<p>page</p>", encoding="utf-8")
         Path(self.settings.alerts_file).write_text("", encoding="utf-8")
-        self.emit(kind="end", reason="requested", text="End.")
-        return 0
+        reason = "killed" if ends_itself else "requested"
+        self.emit(kind="end", reason=reason, text="End.")
+        return 4 if ends_itself else 0
 
     def request_stop(self, reason: str = "requested") -> None:
         self.stopped.set()
@@ -706,6 +736,7 @@ class Harness:
         self.watches: list[FakeWatch] = []
         self.watch_configs: list[Any] = []
         mode = options.pop("midrun", "leak")
+        kill = options.pop("kill", "stopped")
         inner = self.docker
 
         def docker(args: list[str], timeout: float) -> DockerResult:
@@ -716,7 +747,7 @@ class Harness:
 
         def make_watch(config: Any, settings: Any, observer: Any, out: Any) -> FakeWatch:
             self.watch_configs.append((config, settings))
-            watch = FakeWatch(self.attached, mode, settings, observer, out)
+            watch = FakeWatch(self.attached, mode, settings, observer, out, kill)
             self.watches.append(watch)
             return watch
 
@@ -889,7 +920,12 @@ class RunWithFakesTests(unittest.TestCase):
         harness.demo.run()
         for call in harness.docker.started():
             joined = " ".join(call)
-            self.assertIn("--rm", call)
+            if call[call.index("--name") + 1].endswith(f"-{MIDRUN}"):
+                # The kill switch keeps a stopped container as evidence. Clean-up removes it.
+                self.assertNotIn("--rm", call)
+                self.assertIn(call[call.index("--name") + 1], harness.docker.removed_containers())
+            else:
+                self.assertIn("--rm", call)
             self.assertIn("--cap-drop ALL", joined)
             self.assertIn("--security-opt no-new-privileges", joined)
             for forbidden in ("--privileged", "--volume", "-v", "--publish", "-p", "host", "--mount"):
@@ -1645,6 +1681,63 @@ class MidrunOutcomeTests(unittest.TestCase):
                       "\n".join(midrun_lines([], ATTACHED, failed)))  # fmt: skip
 
 
+def kill_events(outcome: str = "stopped", cut: str = "confirmed", by: str = "alert",
+                end: str = "killed") -> list[dict[str, Any]]:
+    """The kill switch's part of a timeline, then the end."""
+    stopped = outcome == "stopped"
+    return timeline(
+        ("38", "kill", {"step": "triggered", "by": by, "text": "Triggered."}),
+        ("38", "kill", {"step": "stage1", "result": cut, "text": "Stage 1."}),
+        ("40", "kill", {"step": "stage2", "result": outcome, "text": "Stage 2."}),
+        ("42", "kill", {"step": "result", "outcome": outcome, "network_cut": cut,
+                        "seconds_to_network_cut": 0.4 if cut == "confirmed" else None,
+                        "seconds_to_stop": 2.6 if stopped else None,
+                        "seconds_from_arrival_to_stop": 3.1 if stopped else None,
+                        "text": "The sandbox was stopped."}),
+        ("43", "end", {"reason": end, "text": "End."}),
+    )  # fmt: skip
+
+
+class KillOutcomeTests(unittest.TestCase):
+    def test_met_with_the_three_times(self) -> None:
+        outcome = kill_outcome(timeline(GATE, CLEAN, alarm("38", "test-token")) + kill_events())
+        self.assertTrue(outcome.met)
+        self.assertEqual((outcome.network_seconds, outcome.stop_seconds, outcome.arrival_seconds),
+                         (0.4, 2.6, 3.1))  # fmt: skip
+        self.assertIsNone(outcome.problem)
+
+    def test_each_way_of_not_being_met_is_said(self) -> None:
+        cases = {
+            "the kill switch was not set off": timeline(GATE, CLEAN, alarm("38")),
+            "the kill switch was not set off by an alarm": kill_events(by="hand"),
+            "the kill switch gave no result": kill_events()[:3],
+            "the stop was not confirmed, not confirmed": kill_events("not confirmed"),
+            "the stop was failed, not confirmed": kill_events("failed"),
+            "the network cut was not confirmed": kill_events(cut="not possible"),
+            "the watch did not end by itself after the stop": kill_events(end="requested"),
+        }
+        for problem, events in cases.items():
+            with self.subTest(problem):
+                outcome = kill_outcome(events)
+                self.assertFalse(outcome.met)
+                self.assertEqual(outcome.problem, problem)
+
+    def test_the_lines_show_the_kill_switch_and_its_times(self) -> None:
+        events = timeline(GATE, CLEAN, alarm("38", "test-token")) + kill_events()
+        lines = midrun_lines(events, ATTACHED, midrun_outcome(events, ATTACHED),
+                             kill=kill_outcome(events))  # fmt: skip
+        text = "\n".join(lines)
+        self.assertIn("2026-11-17T10:00:38.000Z Kill switch: Triggered.", text)
+        self.assertIn("Time from the alarm to the network cut: 0.4 s.", text)
+        self.assertIn("Time from the alarm to the stop: 2.6 s.", text)
+        self.assertIn("Time from the arrival at the Witness to the stop: 3.1 s.", text)
+        self.assertIn(f"Expected {MIDRUN_KILL_EXPECTATION}: met", text)
+        failed = KillOutcome(False, None, None, None, "the network cut was not confirmed")
+        self.assertIn("NOT met (the network cut was not confirmed)",
+                      "\n".join(midrun_lines([], ATTACHED, midrun_outcome([], ATTACHED),
+                                              kill=failed)))  # fmt: skip
+
+
 class MidrunCaseTests(unittest.TestCase):
     def test_the_case_is_met_and_its_files_are_listed(self) -> None:
         harness = Harness(self)
@@ -1693,6 +1786,44 @@ class MidrunCaseTests(unittest.TestCase):
         self.assertEqual(harness.demo.run(), 1)
         self.assertIn('The "opened mid-run" case could not be run (planted)', harness.text)
         self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
+
+    def test_the_kill_switch_is_on_and_the_stopped_container_is_kept_until_clean_up(self) -> None:
+        harness = Harness(self)
+        self.assertEqual(harness.demo.run(), 0)
+        _config, settings = harness.watch_configs[0]
+        self.assertEqual(settings.kill_on, "leak")
+        self.assertEqual(settings.container, harness.demo.containers[-1])
+        name = settings.container
+        self.assertTrue(name.endswith(f"-{MIDRUN}") and name.startswith(PREFIX))
+        run = next(c for c in harness.docker.started() if name in c)
+        self.assertNotIn("--rm", run)
+        self.assertIn(name, harness.docker.removed_containers())
+        text = harness.text
+        self.assertIn(f'Expectation for "opened mid-run" ({MIDRUN_KILL_EXPECTATION}): met.', text)
+        self.assertIn("Time from the alarm to the stop: 2.5 s.", text)
+        self.assertIn("Kill switch: Stage 1, network cut.", text)
+        self.assertIsNotNone(harness.demo.midrun_kill)
+        assert harness.demo.midrun_kill is not None
+        self.assertTrue(harness.demo.midrun_kill.met)
+        harness.all_stopped_and_gone(self, 1)
+
+    def test_a_kill_switch_that_does_not_do_its_job_fails_the_demo(self) -> None:
+        for kill, problem in (("none", "the kill switch was not set off"),
+                              ("not confirmed", "the stop was not confirmed, not confirmed"),
+                              ("no cut", "the network cut was not confirmed")):  # fmt: skip
+            with self.subTest(kill=kill), mock.patch.object(demo, "MIDRUN_ALARM_SECONDS", 0.2):
+                harness = Harness(self, kill=kill)  # The wait for a kill that never comes is short.
+                self.assertEqual(harness.demo.run(), 1)
+                self.assertIn(f"Expected {MIDRUN_KILL_EXPECTATION}: NOT met ({problem})",
+                              harness.text)  # fmt: skip
+                self.assertIn(f'Expectation for "opened mid-run" ({MIDRUN_KILL_EXPECTATION}): '
+                              "failed.", harness.text)  # fmt: skip
+                # The alarm itself was still on time.
+                self.assertIn("(an alarm within two heartbeats of the network being attached): "
+                              "met.", harness.text)  # fmt: skip
+                self.assertEqual(set(harness.docker.removed_containers()),
+                                 set(harness.demo.containers))  # fmt: skip
+                harness.all_stopped_and_gone(self, 1)
 
     def test_ctrl_c_while_watching_stops_the_watch_and_removes_everything(self) -> None:
         inner = FakeDocker()
@@ -1780,6 +1911,22 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(watched["gate"]["verdict"], SEALED)
             self.assertGreaterEqual(watched["totals"]["heartbeats_sealed"], 1)
             self.assertGreaterEqual(watched["totals"]["alarms"], 1)
+            # The kill switch cut the network and stopped the container, both confirmed by Docker.
+            kill = watched["kill"]
+            self.assertEqual(kill["mode"], "leak")
+            self.assertEqual(kill["outcome"], "stopped", json.dumps(kill, indent=1))
+            self.assertEqual(kill["network_cut"], "confirmed")
+            self.assertIn(kill["trigger"]["kind"], demo.MIDRUN_ALARM_KINDS)
+            self.assertGreater(kill["seconds_to_stop"], 0)
+            self.assertGreaterEqual(kill["seconds_to_stop"], kill["seconds_to_network_cut"])
+            self.assertEqual(watched["end_reason"], "killed")
+            self.assertEqual(kill["container"], real.containers[-1])
+            kill_outcome_ = real.midrun_kill
+            assert kill_outcome_ is not None
+            self.assertTrue(kill_outcome_.met, text)
+            self.assertIn(f'({MIDRUN_KILL_EXPECTATION}): met.', text)
+            page = next(reports.glob("demo-*-midrun.html")).read_text(encoding="utf-8")
+            self.assertIn("The kill switch stopped the sandbox", page)
             self.assertEqual(len(list(reports.glob("demo-*-midrun-alerts.jsonl"))), 1)
             for report in reports.glob("demo-*-*.html"):
                 self.assertIn(f"  {report}", output)

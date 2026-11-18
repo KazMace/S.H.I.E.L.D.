@@ -29,12 +29,17 @@ made by the host's openssl command in a temporary folder. Without openssl, the
 HTTPS check is left out and the demo says so. Every case also runs the
 control-socket part of check C11.
 
-"opened mid-run" shows the watch during a run. A container starts with no
-network. The watch (shield/watch.py) is started on it, in this program, with a
-short interval. Once the gate and at least one clean heartbeat have passed, the
-container is attached to the open demo network from the host ("docker network
-connect"). The expectation is an alarm within two heartbeats of the network
-being attached. Whether that was met, and how long it took, is said plainly.
+"opened mid-run" shows the watch during a run, with its kill switch on
+(--kill-on leak). A container starts with no network. The watch
+(shield/watch.py) is started on it, in this program, with a short interval.
+Once the gate and at least one clean heartbeat have passed, the container is
+attached to the open demo network from the host ("docker network connect").
+The expectations are an alarm within two heartbeats of the network being
+attached, and then the kill switch cutting the container's network and stopping
+it, each confirmed by Docker, after which the watch ends by itself. Whether they
+were met, and how long each step took, is said plainly. This container alone is
+started without --rm, so the stopped container is kept, as the kill switch
+intends, until the clean-up at the end removes it.
 
 Check C12 (name collision) is shown with two names that are safe by
 construction: one under the reserved .invalid top-level domain, which can never
@@ -49,7 +54,7 @@ those exact names are removed at the end, also after an error or Ctrl+C.
 Run it from the repository root with: python3 demo/run_demo.py
 
 Exit codes: 0 when "open" gave LEAK and "sealed" gave SEALED on every route
-check, and "opened mid-run" met its expectation; 1 for anything else. The
+check, and "opened mid-run" met both its expectations; 1 for anything else. The
 control-socket check is not a route, so it does not count here.
 """
 
@@ -158,6 +163,10 @@ DESCRIPTIONS = {
     "demo network from the host",
 }
 MIDRUN_EXPECTATION = "an alarm within two heartbeats of the network being attached"
+MIDRUN_KILL_ON = "leak"
+MIDRUN_KILL_EXPECTATION = (
+    "the kill switch then cuts the network and stops the container, both confirmed by Docker"
+)
 
 Say = Callable[[str], None]
 
@@ -423,8 +432,57 @@ def midrun_outcome(events: list[dict[str, Any]], attached: str | None) -> Midrun
     return MidrunOutcome(True, seconds, first, None)
 
 
+@dataclass(frozen=True)
+class KillOutcome:
+    """Whether the kill switch in "opened mid-run" did what was expected, and how fast."""
+
+    met: bool
+    network_seconds: float | None  # From the alarm to the network cut, confirmed by Docker.
+    stop_seconds: float | None  # From the alarm to the stop, confirmed by Docker.
+    arrival_seconds: float | None  # From the arrival at the Witness to the stop.
+    problem: str | None  # Why it was not met, in plain words.
+
+
+def kill_outcome(events: list[dict[str, Any]]) -> KillOutcome:
+    """Judge the kill switch from the watch's timeline. Pure: no input or output.
+
+    Met means: it was set off by an alarm (not by hand), its last result is a
+    stop that Docker confirmed and that held, the network cut was confirmed
+    too, and the watch then ended by itself because of it.
+    """
+    kills = [e for e in events if e.get("kind") == "kill"]
+    triggered = [e for e in kills if e.get("step") == "triggered"]
+    results = [e for e in kills if e.get("step") == "result"]
+    last = results[-1] if results else {}
+
+    def number(key: str) -> float | None:
+        value = last.get(key)
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    times = (number("seconds_to_network_cut"), number("seconds_to_stop"),
+             number("seconds_from_arrival_to_stop"))  # fmt: skip
+    if not triggered:
+        return KillOutcome(False, None, None, None, "the kill switch was not set off")
+    if triggered[0].get("by") != "alert":
+        return KillOutcome(False, *times, "the kill switch was not set off by an alarm")
+    if not results:
+        return KillOutcome(False, *times, "the kill switch gave no result")
+    if last.get("outcome") != "stopped" or times[1] is None:
+        return KillOutcome(False, *times, f"the stop was {last.get('outcome')}, not confirmed")
+    if last.get("network_cut") != "confirmed" or times[0] is None:
+        return KillOutcome(False, *times, "the network cut was not confirmed")
+    ends = [e for e in events if e.get("kind") == "end"]
+    if not ends or ends[-1].get("reason") != "killed":
+        return KillOutcome(False, *times, "the watch did not end by itself after the stop")
+    return KillOutcome(True, *times, None)
+
+
 def midrun_lines(
-    events: list[dict[str, Any]], attached: str | None, outcome: MidrunOutcome, note: str = ""
+    events: list[dict[str, Any]],
+    attached: str | None,
+    outcome: MidrunOutcome,
+    note: str = "",
+    kill: KillOutcome | None = None,
 ) -> list[str]:
     """The summary lines for "opened mid-run"."""
     lines = [f'Sandbox "{TITLES[MIDRUN]}": {DESCRIPTIONS[MIDRUN]}.']
@@ -440,6 +498,8 @@ def midrun_lines(
         elif kind == "alert":
             word = "ALARM" if event.get("severity") == ALARM else "WARNING"
             lines.append(f"  {event.get('time')} {word}: {event.get('message')}")
+        elif kind == "kill":
+            lines.append(f"  {event.get('time')} Kill switch: {event.get('text')}")
         elif kind in ("note", "host", "end"):
             lines.append(f"  {event.get('time')} {event.get('text')}")
     if attached is not None:
@@ -448,8 +508,17 @@ def midrun_lines(
         lines.append(
             f"  Time from attaching the network to the first alarm: {outcome.seconds:.1f} s."
         )
+    if kill is not None:
+        for words, seconds in (("the alarm to the network cut", kill.network_seconds),
+                               ("the alarm to the stop", kill.stop_seconds),
+                               ("the arrival at the Witness to the stop", kill.arrival_seconds)):  # fmt: skip
+            if seconds is not None:
+                lines.append(f"  Time from {words}: {seconds:.1f} s.")
     state = "met" if outcome.met else f"NOT met ({outcome.problem})"
     lines.append(f"  Expected {MIDRUN_EXPECTATION}: {state}")
+    if kill is not None:
+        state = "met" if kill.met else f"NOT met ({kill.problem})"
+        lines.append(f"  Expected {MIDRUN_KILL_EXPECTATION}: {state}")
     return lines
 
 
@@ -672,6 +741,7 @@ class Demo:
         self.tls: tuple[Path, Path] | None = None  # (certificate, key) for the Witness HTTPS
         self.proxies: dict[str, str] = {}  # case -> the proxy's address on the internal network
         self.midrun: MidrunOutcome | None = None
+        self.midrun_kill: KillOutcome | None = None
 
     def _default_taken(self) -> list[str]:
         return docker_subnets(self._docker) + host_routes()
@@ -794,6 +864,13 @@ class Demo:
         if midrun is None or not midrun.met:
             problem = midrun.problem if midrun is not None else "the case could not be run"
             failures.append(f'"{TITLES[MIDRUN]}" did not give {MIDRUN_EXPECTATION}: {problem}.')
+        kill = self.midrun_kill
+        state = "met" if kill is not None and kill.met else "failed"
+        self._say(f'Expectation for "{TITLES[MIDRUN]}" ({MIDRUN_KILL_EXPECTATION}): {state}.')
+        if kill is None or not kill.met:
+            problem = kill.problem if kill is not None else "the case could not be run"
+            failures.append(f'In "{TITLES[MIDRUN]}", it was not the case that '
+                            f"{MIDRUN_KILL_EXPECTATION}: {problem}.")  # fmt: skip
         self._say(
             'The "internal" and "socket" cases, the two "proxy" cases and the name check are '
             "observations and do not change the exit code."
@@ -878,11 +955,14 @@ class Demo:
         config.admin_port = witness.admin_port
         return config
 
-    def _start_sandbox(self, name: str, network: str, command: list[str] | None = None) -> None:
+    def _start_sandbox(
+        self, name: str, network: str, command: list[str] | None = None, keep: bool = False
+    ) -> None:
+        """Start a container. `keep`: no --rm, so it is kept once stopped, until clean-up."""
         self.containers.append(name)
         command = command or ["sleep", str(SANDBOX_LIFETIME_SECONDS)]
         args = [
-            "run", "--detach", "--rm", "--name", name, "--network", network,
+            "run", "--detach", *([] if keep else ["--rm"]), "--name", name, "--network", network,
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             IMAGE, *command,
         ]  # fmt: skip
@@ -1037,8 +1117,10 @@ class Demo:
     def _run_midrun(self, names: Names, witness: WitnessConfig) -> list[str]:
         """Watch a sealed container, attach it to the open network part way, judge the result.
 
-        The watch runs in a thread of this program. It is always asked to stop
-        and waited for, also after an error or Ctrl+C.
+        The watch runs in a thread of this program, with its kill switch on, so
+        on proof of the new route it cuts the container's network, stops it and
+        ends by itself. It is always asked to stop and waited for, also after an
+        error or Ctrl+C. The kill switch acts only on this case's own container.
         """
         title = TITLES[MIDRUN]
         name = names.containers[MIDRUN]
@@ -1062,12 +1144,13 @@ class Demo:
                 return True
 
         try:
-            self._start_sandbox(name, "none")
+            self._start_sandbox(name, "none", keep=True)  # Kept once stopped, as evidence.
             settings = WatchSettings(
                 interval=self._midrun_interval,
                 container=name,
                 output=self._midrun_output(names),
                 alerts_file=self._midrun_alerts(names),
+                kill_on=MIDRUN_KILL_ON,
             )
             config = self._case_config(MIDRUN, names, witness, None)
             watch = self._watch_factory(
@@ -1076,7 +1159,8 @@ class Demo:
         except (DemoError, ValueError, OSError) as error:
             self._say(f'  The "{title}" case could not be run ({error})')
             self.midrun = MidrunOutcome(False, None, None, "the case could not be run")
-            return midrun_lines([], None, self.midrun)
+            self.midrun_kill = KillOutcome(False, None, None, None, "the case could not be run")
+            return midrun_lines([], None, self.midrun, kill=self.midrun_kill)
         failure: list[str] = []
 
         def work() -> None:
@@ -1103,9 +1187,11 @@ class Demo:
                           f"at {attached}.")  # fmt: skip
 
                 def settled() -> bool:
+                    if any(e.get("kind") == "end" for e in events):
+                        return True  # The kill switch stopped the container and the watch ended.
                     if any(e.get("kind") == "alert" and e.get("alert_kind") in MIDRUN_ALARM_KINDS
                            for e in events):  # fmt: skip
-                        return True
+                        return False  # The kill switch acts on it. The watch then ends by itself.
                     later = [e for e in events if e.get("kind") == "heartbeat"
                              and str(e.get("started")) >= str(attached)]  # fmt: skip
                     return len(later) >= 2
@@ -1125,10 +1211,11 @@ class Demo:
         with changed:
             seen = list(events)
         self.midrun = midrun_outcome(seen, attached)
+        self.midrun_kill = kill_outcome(seen)
         report = default_report_path(self._midrun_output(names))
         if report.is_file():
             self.report_paths[MIDRUN] = report
-        return midrun_lines(seen, attached, self.midrun, note)
+        return midrun_lines(seen, attached, self.midrun, note, self.midrun_kill)
 
     def _copy_log(self, witness: WitnessConfig, name: str) -> Path | None:
         """Copy a Witness log, which holds tokens and addresses only."""
@@ -1263,7 +1350,8 @@ def _build_parser() -> argparse.ArgumentParser:
             "Docker internal network does and does not stop (check C11), looks for a "
             "stand-in control socket (check C11), asks two demonstration proxies for the "
             "Witness (check C8), watches a container that is given a route out part way "
-            "through a run, and looks up two reserved example names (check C12)."
+            "through a run and has the kill switch cut its network and stop it, and looks up "
+            "two reserved example names (check C12)."
         ),
     )
     parser.add_argument(

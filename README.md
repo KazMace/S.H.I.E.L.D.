@@ -84,7 +84,7 @@ Honest limits:
 - The tripwire sees only traffic sent to the witness. The host watch covers the rest, on Docker only at first.
 - A leak through an allowed service, such as a model provider, is only caught by C8 and C9.
 - The first version supports Docker sandboxes only. It is designed to run beside any sandbox, but it does not work on any sandbox today.
-- Seven checks are built so far: C1 (web, over HTTP and HTTPS), C2 (TCP), C4 (DNS sent direct), C5 (UDP), C8 (allowed proxy), C11 (host doors) and C12 (name collision). C3, C6, C7, C9 and C10 are planned for later. A watch during a run (`python3 -m shield.watch`) repeats the checks, raises an alarm the moment anything reaches the Witness, and can watch a Docker container's outbound traffic from the host. There is no kill switch yet: the watch raises alarms but does not stop the sandbox. Nothing has been independently audited.
+- Seven checks are built so far: C1 (web, over HTTP and HTTPS), C2 (TCP), C4 (DNS sent direct), C5 (UDP), C8 (allowed proxy), C11 (host doors) and C12 (name collision). C3, C6, C7, C9 and C10 are planned for later. A watch during a run (`python3 -m shield.watch`) repeats the checks, raises an alarm the moment anything reaches the Witness, and can watch a Docker container's outbound traffic from the host. A kill switch, off unless asked for (`--kill-on`), can cut a Docker container's network and stop it when the watch proves a route out, confirming each step with Docker; it can also be used by hand (`python3 -m shield.kill`). Nothing has been independently audited.
 
 ## How it differs from existing tools
 
@@ -103,7 +103,7 @@ The Witness is started with `python3 -m shield.witness` and a run is made with `
 4. Report writer (.html and .json). **Done.** Samples from real demonstration runs: [sealed](docs/sample-report-sealed.html), [leak found](docs/sample-report-leak.html), [leak through an allowed proxy](docs/sample-report-proxy-leak.html), [control socket visible](docs/sample-report-socket.html).
 5. Checks C4, C5, C8, C11, C12. **Done**, with HTTPS.
 6. Heartbeat, tripwire and host watch. **Done.** Sample: [alarm raised when a sandbox was opened mid-run](docs/sample-report-watch-alarm.html).
-7. Kill switch.
+7. Kill switch. **Done.** Off unless asked for. Sample: [sandbox stopped after it was opened mid-run](docs/sample-report-kill.html).
 8. Tests with planted faults, then the blind checker.
 9. Security review.
 10. Results page. Publish only on the author's yes.

@@ -1,0 +1,749 @@
+"""Tests for the S.H.I.E.L.D kill switch.
+
+Docker is replaced by a fake that keeps one container's state and answers
+docker inspect, docker network disconnect, docker stop and docker kill the way
+Docker does. A fake clock moves only when a command "takes" time, so every
+time the kill switch records can be checked exactly. Nothing here needs Docker.
+"""
+
+import contextlib
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from shield import kill as kill_module
+from shield.kill import (
+    CAME_BACK,
+    CONFIRMED,
+    FAILED,
+    KILL_ALARM,
+    KILL_LEAK,
+    KILL_OFF,
+    NOT_CONFIRMED,
+    NOT_NEEDED,
+    NOT_POSSIBLE,
+    PENDING,
+    STAYED_STOPPED,
+    STOPPED,
+    CommandResult,
+    KillSwitch,
+    check_settings,
+    main,
+    read_inspection,
+    run_by_hand,
+    run_docker,
+    seconds_between,
+    triggers,
+    valid_container_name,
+)
+
+CID = "c" * 64
+NET_ID = "e" * 64
+OTHER_NET_ID = "f" * 64
+ALLOWED_VERBS = ("inspect", "network disconnect", "stop", "kill")
+
+
+class Clock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def text(self) -> str:
+        """The wall clock, in step with the fake one: 10:00:00 is clock 0."""
+        whole, part = divmod(round(self.now * 1000), 1000)
+        minutes, seconds = divmod(whole, 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"2026-11-18T{10 + hours:02d}:{minutes:02d}:{seconds:02d}.{part:03d}Z"
+
+
+class FakeDocker:
+    """One container, as Docker would report it.
+
+    `takes` is how long each command lasts on the fake clock. `stop_works` and
+    `kill_works` say whether those commands really stop it; either way they exit 0,
+    as a command that lies would. `silent` names commands that get no answer.
+    """
+
+    def __init__(self, clock: Clock, *, networks: dict[str, str] | None = None,
+                 mode: str = "bridge", exists: bool = True, takes: float = 0.0) -> None:  # fmt: skip
+        self.clock = clock
+        self.networks = {"demo-net": NET_ID} if networks is None else dict(networks)
+        self.mode = mode
+        self.exists = exists
+        self.running = True
+        self.status = "running"
+        self.takes = takes
+        self.stop_works = True
+        self.kill_works = True
+        self.disconnect_works = True
+        self.silent: set[str] = set()
+        self.garbage = False
+        self.come_back_on_inspect: int | None = None  # Running again from this inspect on.
+        self.removed_on_stop = False
+        self.replacement = False  # Once gone, a new running container takes the name "box".
+        self.calls: list[list[str]] = []
+        self.inspects = 0
+
+    def verb(self, args: list[str]) -> str:
+        return "network disconnect" if args[:2] == ["network", "disconnect"] else args[0]
+
+    def __call__(self, args: list[str], timeout: float) -> CommandResult:
+        assert isinstance(args, list) and all(isinstance(a, str) for a in args)
+        assert timeout > 0, "every docker call needs a time limit"
+        self.calls.append(list(args))
+        self.clock.now += self.takes
+        verb = self.verb(args)
+        if verb in self.silent:
+            return CommandResult(None, "", "", f"docker {args[0]} took too long and was stopped")
+        if verb == "inspect":
+            return self.inspect(args[-1])
+        if not self.exists:
+            return CommandResult(1, "", f"Error response from daemon: No such container: {args[-1]}")
+        if verb == "network disconnect":
+            if self.disconnect_works:
+                self.networks = {n: i for n, i in self.networks.items() if args[-2] not in (n, i)}
+            return CommandResult(0, "", "")
+        if verb == "stop" and self.stop_works or verb == "kill" and self.kill_works:
+            self.running, self.status = False, "exited"
+            if self.removed_on_stop:
+                self.exists = False
+        return CommandResult(0, f"{args[-1]}\n", "")
+
+    def inspect(self, ref: str) -> CommandResult:
+        self.inspects += 1
+        if self.come_back_on_inspect is not None and self.inspects >= self.come_back_on_inspect:
+            self.running, self.status = True, "running"
+        if not self.exists and self.replacement and ref == "box":
+            data = {"Id": "d" * 64, "State": {"Status": "running", "Running": True},
+                    "HostConfig": {"NetworkMode": "bridge"}, "NetworkSettings": {"Networks": {}}}  # fmt: skip
+            return CommandResult(0, json.dumps(data), "")
+        if not self.exists:
+            return CommandResult(1, "", f"Error response from daemon: No such container: {ref}")
+        if self.garbage:
+            return CommandResult(0, "not json at all", "")
+        data = {
+            "Id": CID, "Name": "/box",
+            "State": {"Status": self.status, "Running": self.running, "Restarting": False},
+            "HostConfig": {"NetworkMode": self.mode},
+            "NetworkSettings": {"Networks": {n: {"NetworkID": i} for n, i in self.networks.items()}},
+            "Config": {"Env": ["SECRET_IN_THE_SANDBOX=do-not-copy"]},
+        }  # fmt: skip
+        return CommandResult(0, json.dumps(data) + "\n", "")
+
+    def verbs(self) -> list[str]:
+        return [self.verb(call) for call in self.calls]
+
+
+class KillTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = Clock()
+        self.events: list[dict[str, Any]] = []
+
+    def switch(self, docker: FakeDocker, **options: Any) -> KillSwitch:
+        values: dict[str, Any] = {"grace": 2, "docker": docker, "clock": self.clock,
+                                  "now": self.clock.text, "on_event": self.events.append}  # fmt: skip
+        values.update(options)
+        return KillSwitch("box", **values)
+
+    def alert(self, kind: str = "test-token", arrived: str | None = None) -> dict[str, Any]:
+        details: dict[str, Any] = {"route": "http", "port": 1}
+        if arrived is not None:
+            details["arrived"] = arrived
+        return {"time": self.clock.text(), "severity": "alarm", "kind": kind,
+                "message": "A test sent from inside the sandbox reached the Witness.",
+                "details": details, "count": 1}  # fmt: skip
+
+    def texts(self) -> list[str]:
+        return [event["text"] for event in self.events]
+
+
+# ---------------------------------------------------------------------------
+# The two stages and their order
+# ---------------------------------------------------------------------------
+
+
+class StageTests(KillTestCase):
+    def test_the_network_is_cut_and_confirmed_before_the_stop(self) -> None:
+        docker = FakeDocker(self.clock, networks={"one": NET_ID, "two": OTHER_NET_ID})
+        switch = self.switch(docker)
+        self.assertEqual(switch.trigger("alert", self.alert()), PENDING)
+        self.assertEqual(docker.verbs(), ["inspect", "network disconnect", "network disconnect",
+                                          "inspect", "stop", "inspect"])  # fmt: skip
+        self.assertEqual(docker.calls[0], ["inspect", "--type", "container", "--format",
+                                           "{{json .}}", "--", "box"])  # fmt: skip
+        self.assertEqual(docker.calls[1], ["network", "disconnect", "-f", "--", NET_ID, CID])
+        self.assertEqual(docker.calls[2], ["network", "disconnect", "-f", "--", OTHER_NET_ID, CID])
+        self.assertEqual(docker.calls[4], ["stop", "-t", "2", "--", CID])
+        attempt = switch.record["attempts"][0]
+        self.assertEqual(attempt["stage1"]["result"], CONFIRMED)
+        self.assertEqual(attempt["stage1"]["networks"], ["one", "two"])
+        self.assertEqual(attempt["stage2"]["result"], CONFIRMED)
+        self.assertEqual(switch.record["network_cut"], CONFIRMED)
+        self.assertEqual(switch.record["container_id"], CID)
+        # Not stopped yet as far as the record goes: the check a little later is still to come.
+        self.assertEqual(switch.outcome, PENDING)
+        self.assertIsNone(switch.record["seconds_to_stop"])
+        self.assertEqual(switch.due(self.clock.now + 1.9), None)
+        self.assertEqual(switch.due(self.clock.now + 2.0), "recheck")
+        self.clock.now += 2.0
+        self.assertEqual(switch.step(self.clock.now), ("recheck", STOPPED))
+        self.assertEqual(attempt["recheck"]["result"], STAYED_STOPPED)
+        self.assertFalse(switch.active)
+        self.assertIsNone(switch.due(self.clock.now + 1000))
+
+    def test_it_says_each_stage_as_it_happens(self) -> None:
+        switch = self.switch(FakeDocker(self.clock))
+        switch.trigger("alert", self.alert())
+        switch.settle(lambda seconds: setattr(self.clock, "now", self.clock.now + seconds))
+        steps = [event["step"] for event in self.events]
+        self.assertEqual(steps, ["triggered", "stage1", "stage2", "recheck", "result"])
+        self.assertTrue(self.texts()[1].startswith("Stage 1, network cut: confirmed"))
+        self.assertTrue(self.texts()[2].startswith("Stage 2, stop: confirmed"))
+        self.assertIn("still stopped", self.texts()[3])
+
+    def test_a_host_network_or_a_shared_one_goes_straight_to_stage_2(self) -> None:
+        for mode, networks in (("host", {"host": ""}), (f"container:{'d' * 64}", {})):
+            with self.subTest(mode=mode):
+                self.clock.now = 100.0
+                docker = FakeDocker(self.clock, mode=mode, networks=networks)
+                switch = self.switch(docker)
+                switch.trigger("alert", self.alert())
+                self.assertEqual(docker.verbs()[:2], ["inspect", "stop"])  # No disconnect at all.
+                stage1 = switch.record["attempts"][0]["stage1"]
+                self.assertEqual(stage1["result"], NOT_POSSIBLE)
+                self.assertIn("keeps it until it is stopped", stage1["reason"])
+                self.assertEqual(switch.record["network_cut"], NOT_POSSIBLE)
+                self.assertIsNone(switch.record["seconds_to_network_cut"])
+                self.assertEqual(switch.record["attempts"][0]["stage2"]["result"], CONFIRMED)
+
+    def test_no_network_needs_no_cut(self) -> None:
+        docker = FakeDocker(self.clock, mode="none", networks={"none": NET_ID})
+        switch = self.switch(docker)
+        switch.trigger("hand")
+        self.assertEqual(docker.verbs()[:2], ["inspect", "stop"])
+        self.assertEqual(switch.record["attempts"][0]["stage1"]["result"], NOT_NEEDED)
+
+    def test_a_network_attached_although_the_mode_says_none_is_cut(self) -> None:
+        # Docker keeps NetworkMode "none" after "network disconnect none" and "network connect".
+        docker = FakeDocker(self.clock, mode="none", networks={"demo-net": NET_ID})
+        switch = self.switch(docker)
+        switch.trigger("alert", self.alert())
+        self.assertIn("network disconnect", docker.verbs())
+        self.assertEqual(switch.record["attempts"][0]["stage1"]["result"], CONFIRMED)
+
+    def test_a_failed_cut_does_not_delay_the_stop(self) -> None:
+        for broken in ("disconnect", "inspect after"):
+            with self.subTest(broken=broken):
+                self.clock.now = 100.0
+                docker = FakeDocker(self.clock)
+                docker.disconnect_works = False
+                switch = self.switch(docker)
+                switch.trigger("alert", self.alert())
+                # The stop follows the look after the disconnect at once, whatever it showed.
+                self.assertEqual(docker.verbs()[:4], ["inspect", "network disconnect", "inspect",
+                                                      "stop"])  # fmt: skip
+                attempt = switch.record["attempts"][0]
+                self.assertEqual(attempt["stage1"]["result"], FAILED)
+                self.assertIn("still shows the container on: demo-net", attempt["stage1"]["reason"])
+                self.assertEqual(attempt["stage2"]["result"], CONFIRMED)
+                self.assertEqual(switch.record["network_cut"], FAILED)
+                self.assertIsNone(switch.record["seconds_to_network_cut"])
+
+    def test_docker_kill_follows_when_docker_stop_did_not_stop_it(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.stop_works = False
+        switch = self.switch(docker)
+        self.assertEqual(switch.trigger("alert", self.alert()), PENDING)
+        self.assertEqual(docker.verbs()[-4:], ["stop", "inspect", "kill", "inspect"])
+        self.assertEqual(docker.calls[-2], ["kill", "--", CID])
+
+    def test_docker_kill_is_not_sent_when_the_stop_worked(self) -> None:
+        docker = FakeDocker(self.clock)
+        self.switch(docker).trigger("alert", self.alert())
+        self.assertNotIn("kill", docker.verbs())
+
+
+# ---------------------------------------------------------------------------
+# Confirmation: only Docker's own account counts
+# ---------------------------------------------------------------------------
+
+
+class ConfirmationTests(KillTestCase):
+    def test_exit_code_0_but_still_running_is_not_a_success(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.stop_works = docker.kill_works = False  # Both exit 0, and nothing stops.
+        switch = self.switch(docker)
+        self.assertEqual(switch.trigger("alert", self.alert()), FAILED)
+        stage2 = switch.record["attempts"][0]["stage2"]
+        self.assertEqual(stage2["result"], FAILED)
+        self.assertIn("still running", stage2["reason"])
+        exits = [entry["exit_code"] for entry in switch.record["attempts"][0]["commands"]]
+        self.assertTrue(all(code == 0 for code in exits))  # Every command "succeeded".
+        self.assertEqual(switch.outcome, FAILED)
+        self.assertIsNone(switch.record["seconds_to_stop"])
+        self.assertTrue(switch.active)
+
+    def test_docker_silent_is_not_confirmed_never_stopped(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.silent = {"inspect"}  # The stop works, but Docker never says so.
+        switch = self.switch(docker)
+        self.assertEqual(switch.trigger("alert", self.alert()), NOT_CONFIRMED)
+        attempt = switch.record["attempts"][0]
+        self.assertEqual(attempt["stage1"]["result"], NOT_CONFIRMED)
+        self.assertEqual(attempt["stage2"]["result"], NOT_CONFIRMED)
+        self.assertIn("did not answer", attempt["stage2"]["reason"])
+        # Stage 2 was still tried, by name, since no id was ever learned. Then docker kill.
+        self.assertEqual(docker.verbs(), ["inspect", "stop", "inspect", "kill", "inspect"])
+        self.assertEqual(docker.calls[1], ["stop", "-t", "2", "--", "box"])
+        self.assertNotEqual(switch.outcome, STOPPED)
+        self.assertIsNone(switch.record["seconds_to_stop"])
+
+    def test_an_answer_that_cannot_be_read_is_not_confirmed(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.garbage = True
+        self.assertEqual(self.switch(docker).trigger("alert", self.alert()), NOT_CONFIRMED)
+
+    def test_a_container_that_comes_back_is_said_loudly_and_tried_again(self) -> None:
+        docker = FakeDocker(self.clock)
+        switch = self.switch(docker, retry=10.0)
+        switch.trigger("alert", self.alert())
+        docker.come_back_on_inspect = docker.inspects + 1  # Running again by the check.
+        self.clock.now += 2.0
+        self.assertEqual(switch.step(self.clock.now), ("recheck", FAILED))
+        attempt = switch.record["attempts"][0]
+        self.assertEqual(attempt["recheck"]["result"], CAME_BACK)
+        self.assertIn("RUNNING AGAIN", self.texts()[-2])
+        self.assertIn("Trying again in 10 seconds.", self.texts()[-1])
+        self.assertEqual(switch.outcome, FAILED)
+        self.assertIsNone(switch.record["seconds_to_stop"])
+        self.assertEqual(switch.due(self.clock.now + 9.9), None)
+        self.assertEqual(switch.due(self.clock.now + 10.0), "retry")
+        docker.come_back_on_inspect = None
+        self.clock.now += 10.0
+        self.assertEqual(switch.step(self.clock.now), ("retry", PENDING))
+        self.clock.now += 2.0
+        self.assertEqual(switch.step(self.clock.now), ("recheck", STOPPED))
+        self.assertEqual(len(switch.record["attempts"]), 2)
+        self.assertEqual(switch.record["attempts"][1]["why"], "retry")
+        # The time to the stop is the one that held, in the second attempt.
+        self.assertEqual(switch.record["seconds_to_stop"],
+                         switch.record["attempts"][1]["stage2"]["seconds_after_trigger"])  # fmt: skip
+
+    def test_a_silent_check_after_the_stop_is_not_confirmed(self) -> None:
+        docker = FakeDocker(self.clock)
+        switch = self.switch(docker)
+        switch.trigger("alert", self.alert())
+        docker.silent = {"inspect"}
+        self.clock.now += 2.0
+        self.assertEqual(switch.step(self.clock.now), ("recheck", NOT_CONFIRMED))
+        self.assertIsNone(switch.record["seconds_to_stop"])
+
+    def test_a_container_that_is_gone_after_the_stop_is_stopped(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.removed_on_stop = True  # As with docker run --rm. The kill switch removes nothing.
+        switch = self.switch(docker)
+        self.assertEqual(switch.trigger("alert", self.alert()), PENDING)
+        self.assertIn("no longer exists", switch.record["attempts"][0]["stage2"]["reason"])
+        self.clock.now += 2.0
+        self.assertEqual(switch.step(self.clock.now), ("recheck", STOPPED))
+
+    def test_a_new_container_under_the_same_name_is_said_and_never_touched(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.removed_on_stop = True
+        docker.replacement = True
+        switch = self.switch(docker, retry=10.0)
+        switch.trigger("alert", self.alert())
+        self.clock.now += 2.0
+        self.assertEqual(switch.step(self.clock.now), ("recheck", FAILED))
+        self.assertEqual(switch.record["attempts"][0]["recheck"]["result"], CAME_BACK)
+        self.assertIn("a new container named box is RUNNING", self.texts()[-2])
+        self.assertEqual(docker.calls[-1][-1], "box")  # It was only looked at, by name.
+        self.clock.now += 10.0
+        switch.step(self.clock.now)
+        for call in docker.calls:
+            self.assertNotIn("d" * 64, call)  # The new container is never named to docker.
+            if docker.verb(call) != "inspect":
+                self.assertEqual(call[-1], CID)
+        self.assertNotEqual(switch.outcome, STOPPED)
+
+    def test_gone_with_no_answer_about_the_name_is_not_confirmed(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.removed_on_stop = True
+        switch = self.switch(docker)
+        switch.trigger("alert", self.alert())
+        inner = docker.inspect
+
+        def silent_by_name(ref: str) -> CommandResult:
+            if ref == "box":
+                return CommandResult(None, "", "", "docker inspect took too long and was stopped")
+            return inner(ref)
+
+        docker.inspect = silent_by_name  # type: ignore[method-assign]
+        self.clock.now += 2.0
+        self.assertEqual(switch.step(self.clock.now), ("recheck", NOT_CONFIRMED))
+
+    def test_no_such_container_at_the_first_look_stops_nothing(self) -> None:
+        docker = FakeDocker(self.clock, exists=False)
+        switch = self.switch(docker)
+        self.assertEqual(switch.trigger("hand"), NOT_CONFIRMED)
+        self.assertEqual(docker.verbs(), ["inspect"])  # Nothing is sent to a name Docker lacks.
+        self.assertIn("no container named box", switch.record["attempts"][0]["stage2"]["reason"])
+
+    def test_reading_docker_inspect(self) -> None:
+        good = FakeDocker(self.clock).inspect("box")
+        found = read_inspection(good)
+        self.assertTrue(found.answered and found.exists)
+        self.assertEqual((found.container_id, found.running, found.network_mode),
+                         (CID, True, "bridge"))  # fmt: skip
+        self.assertEqual(found.networks, (("demo-net", NET_ID),))
+        self.assertNotIn("SECRET_IN_THE_SANDBOX", json.dumps(found.summary()))
+        restarting = json.loads(good.stdout)
+        restarting["State"].update(Running=False, Restarting=True)
+        self.assertTrue(read_inspection(CommandResult(0, json.dumps(restarting), "")).running)
+        gone = read_inspection(CommandResult(1, "", "Error: No such container: box"))
+        self.assertTrue(gone.answered)
+        self.assertFalse(gone.exists)
+        bad_answers = [
+            CommandResult(None, "", "", "took too long"), CommandResult(1, "", "daemon down"),
+            CommandResult(0, "", ""), CommandResult(0, "[1, 2]", ""),
+            CommandResult(0, json.dumps({**json.loads(good.stdout), "Id": "short"}), ""),
+            CommandResult(0, json.dumps({**json.loads(good.stdout), "State": {"Running": "no"}}), ""),
+            CommandResult(0, json.dumps({**json.loads(good.stdout), "HostConfig": None}), ""),
+        ]  # fmt: skip
+        for result in bad_answers:
+            with self.subTest(result=result):
+                self.assertFalse(read_inspection(result).answered)
+
+
+# ---------------------------------------------------------------------------
+# What it may touch
+# ---------------------------------------------------------------------------
+
+
+class SafetyTests(KillTestCase):
+    def run_everything(self, docker: FakeDocker) -> KillSwitch:
+        switch = self.switch(docker, retry=10.0)
+        switch.trigger("alert", self.alert())
+        for _ in range(4):
+            self.clock.now += 10.0
+            switch.step(self.clock.now)
+        return switch
+
+    def test_it_never_removes_anything_and_uses_only_four_commands(self) -> None:
+        for setup in ("works", "fails", "silent", "host"):
+            with self.subTest(setup=setup):
+                docker = FakeDocker(self.clock, mode="host" if setup == "host" else "bridge")
+                docker.stop_works = docker.kill_works = setup != "fails"
+                if setup == "silent":
+                    docker.silent = {"inspect", "stop", "kill"}
+                self.run_everything(docker)
+                for call in docker.calls:
+                    self.assertIn(docker.verb(call), ALLOWED_VERBS)
+                    for word in ("rm", "prune", "--rm", "remove", "exec", "run", "restart"):
+                        self.assertNotIn(word, call)
+
+    def test_it_acts_only_on_the_container_named_then_only_by_its_id(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.stop_works = False  # So more commands are sent, all of which must be by id.
+        docker.kill_works = False
+        switch = self.run_everything(docker)
+        self.assertGreater(len(switch.record["attempts"]), 1)
+        self.assertEqual(docker.calls[0][-1], "box")
+        for call in docker.calls[1:]:
+            self.assertEqual(call[-1], CID, call)
+            self.assertEqual(call[-2 if docker.verb(call) != "network disconnect" else -3], "--")
+
+    def test_a_network_name_that_is_not_safe_is_never_passed_on(self) -> None:
+        docker = FakeDocker(self.clock, networks={"-rf": ""})
+        switch = self.switch(docker)
+        switch.trigger("alert", self.alert())
+        self.assertNotIn("network disconnect", docker.verbs())
+        self.assertIn("could not be used safely", switch.record["attempts"][0]["stage1"]["reason"])
+        self.assertEqual(kill_module.network_ref("demo-net", ""), "demo-net")
+        self.assertEqual(kill_module.network_ref("-x", NET_ID), NET_ID)
+        self.assertIsNone(kill_module.network_ref("a b", "not-an-id"))
+
+    def test_bad_container_names_are_refused_before_anything_runs(self) -> None:
+        bad = ["", "-rf", "--help", "-", "a b", "x;rm -rf /", "a/b", "$(id)", "a\nb", "é",
+               "x" * 129, None, 5, ["box"]]  # fmt: skip
+        for name in bad:
+            with self.subTest(name=name):
+                self.assertFalse(valid_container_name(name))
+                with self.assertRaises(ValueError):
+                    KillSwitch(name, docker=FakeDocker(self.clock))  # type: ignore[arg-type]
+        for name in ("box", "a", "shield-demo-abc123-midrun", "my_box.2", CID, "x" * 128):
+            self.assertTrue(valid_container_name(name), name)
+
+    def test_the_settings_are_checked(self) -> None:
+        for grace, retry in ((-1, 10.0), (61, 10.0), (2.5, 10.0), (True, 10.0), (2, 0.5),
+                             (2, 4000.0), (2, "10")):  # fmt: skip
+            with self.subTest(grace=grace, retry=retry), self.assertRaises(ValueError):
+                check_settings("box", grace, retry)
+        check_settings("box", 0, 1.0)
+        check_settings("box", 60, 3600.0)
+
+    def test_it_is_set_off_once_only(self) -> None:
+        switch = self.switch(FakeDocker(self.clock))
+        switch.trigger("alert", self.alert())
+        with self.assertRaises(RuntimeError):
+            switch.trigger("alert", self.alert())
+        self.assertEqual(sum(1 for e in self.events if e["step"] == "triggered"), 1)
+
+    def test_a_runner_that_breaks_is_recorded_not_raised(self) -> None:
+        def broken(_args: list[str], _timeout: float) -> CommandResult:
+            raise OSError("planted")
+
+        switch = KillSwitch("box", docker=broken, clock=self.clock, now=self.clock.text)
+        self.assertEqual(switch.trigger("hand"), NOT_CONFIRMED)
+        problems = [c["problem"] for c in switch.record["attempts"][0]["commands"]]
+        self.assertTrue(all("OSError" in problem for problem in problems))
+
+    def test_the_real_runner_never_uses_a_shell_and_has_a_time_limit(self) -> None:
+        with mock.patch.object(kill_module.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            run_docker(["stop", "-t", "2", "--", "box"], 12.0)
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["docker", "stop", "-t", "2", "--", "box"])
+        self.assertNotIn("shell", kwargs)
+        self.assertEqual(kwargs["timeout"], 12.0)
+        with mock.patch.object(kill_module.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("docker", 1)):  # fmt: skip
+            self.assertIn("took too long", run_docker(["stop"], 1.0).problem or "")
+
+    def test_every_command_has_a_time_limit_and_stop_allows_for_the_grace(self) -> None:
+        limits: list[tuple[str, float]] = []
+        inner = FakeDocker(self.clock)
+
+        def docker(args: list[str], timeout: float) -> CommandResult:
+            limits.append((args[0], timeout))
+            return inner(args, timeout)
+
+        self.switch(docker, grace=7).trigger("alert", self.alert())  # type: ignore[arg-type]
+        for verb, limit in limits:
+            self.assertGreater(limit, 0)
+            if verb == "stop":
+                self.assertGreater(limit, 7)
+
+
+# ---------------------------------------------------------------------------
+# Times
+# ---------------------------------------------------------------------------
+
+
+class TimeTests(KillTestCase):
+    def test_times_from_the_alert_with_a_fake_clock(self) -> None:
+        # The alarm was raised at 100. The kill switch starts at 100.5. Each command takes 0.25.
+        docker = FakeDocker(self.clock, takes=0.25)
+        switch = self.switch(docker)
+        arrived = "2026-11-18T10:01:39.000Z"  # One second before the alarm (clock 100 is 10:01:40).
+        alert = self.alert(arrived=arrived)
+        self.clock.now = 100.5
+        switch.trigger("alert", alert, at=100.0)
+        # inspect, disconnect, inspect: the cut is confirmed at 100.5 + 0.75.
+        self.assertEqual(switch.record["seconds_to_network_cut"], 1.25)
+        self.assertEqual(switch.record["network_cut_at"], "2026-11-18T10:01:41.250Z")
+        # stop, inspect: the stop is confirmed at 101.75.
+        stage2 = switch.record["attempts"][0]["stage2"]
+        self.assertEqual(stage2["seconds_after_trigger"], 1.75)
+        self.clock.now += 2.0
+        switch.step(self.clock.now)
+        self.assertEqual(switch.record["seconds_to_stop"], 1.75)
+        self.assertEqual(switch.record["stop_confirmed_at"], "2026-11-18T10:01:41.750Z")
+        self.assertEqual(switch.record["seconds_from_arrival_to_stop"], 2.75)
+        self.assertEqual(switch.record["trigger"]["witness_time"], arrived)
+        commands = switch.record["attempts"][0]["commands"]
+        self.assertEqual([c["seconds"] for c in commands], [0.25] * len(commands))
+        self.assertEqual(commands[0]["time"], "2026-11-18T10:01:40.500Z")
+
+    def test_by_hand_there_is_no_arrival_time(self) -> None:
+        switch = self.switch(FakeDocker(self.clock))
+        switch.trigger("hand")
+        switch.settle(lambda seconds: setattr(self.clock, "now", self.clock.now + seconds))
+        self.assertEqual(switch.record["trigger"]["by"], "hand")
+        self.assertIsNone(switch.record["seconds_from_arrival_to_stop"])
+        self.assertIn("after it was triggered by hand", self.texts()[-1])
+
+    def test_retries_come_every_retry_seconds(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.stop_works = docker.kill_works = False
+        switch = self.switch(docker, retry=10.0)
+        switch.trigger("alert", self.alert(), at=self.clock.now)
+        while self.clock.now < 145.0:
+            self.clock.now += 1.0
+            switch.step(self.clock.now)
+        starts = [a["seconds_after_trigger"] for a in switch.record["attempts"]]
+        self.assertEqual(starts, [0.0, 10.0, 20.0, 30.0, 40.0])
+        self.assertEqual([a["why"] for a in switch.record["attempts"]],
+                         ["first", "retry", "retry", "retry", "retry"])  # fmt: skip
+
+    def test_attempts_are_capped_but_the_latest_is_kept(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.silent = {"inspect"}
+        with mock.patch.object(kill_module, "ATTEMPTS_LIMIT", 3):
+            switch = self.switch(docker, retry=1.0)
+            switch.trigger("hand")
+            for _ in range(5):
+                self.clock.now += 1.0
+                switch.step(self.clock.now)
+        numbers = [a["number"] for a in switch.record["attempts"]]
+        self.assertEqual(numbers, [1, 2, 6])
+        self.assertEqual(switch.record["attempts_not_listed"], 3)
+
+    def test_seconds_between(self) -> None:
+        self.assertEqual(seconds_between("2026-11-18T10:00:00.000Z", "2026-11-18T10:00:02.500Z"),
+                         2.5)  # fmt: skip
+        self.assertIsNone(seconds_between("2026-11-18T10:00:03Z", "2026-11-18T10:00:02Z"))
+        self.assertIsNone(seconds_between("not a time", "2026-11-18T10:00:02Z"))
+        self.assertIsNone(seconds_between(None, None))
+
+
+# ---------------------------------------------------------------------------
+# When the watch sets it off
+# ---------------------------------------------------------------------------
+
+
+class TriggerTests(unittest.TestCase):
+    PROOF = ("heartbeat-leak", "test-token")
+    OTHER_ALARMS = ("unknown-token", "untokened", "control-elsewhere", "witness-restarted",
+                    "witness-gap", "witness-dropped", "witness-silent", "heartbeat-streak",
+                    "heartbeat-overdue-streak", "host-traffic")  # fmt: skip
+
+    def test_warnings_never_set_it_off(self) -> None:
+        for mode in (KILL_OFF, KILL_LEAK, KILL_ALARM):
+            for kind in (*self.PROOF, *self.OTHER_ALARMS, "heartbeat-not-proven",
+                         "host-unreadable", "host-watch-blind"):  # fmt: skip
+                self.assertFalse(triggers(mode, "warning", kind, {}), (mode, kind))
+
+    def test_off_never_sets_it_off(self) -> None:
+        for kind in (*self.PROOF, *self.OTHER_ALARMS, "gate-not-passed"):
+            self.assertFalse(triggers(KILL_OFF, "alarm", kind, {"verdict": "LEAK"}), kind)
+
+    def test_leak_only_on_proof_of_a_route_out(self) -> None:
+        for kind in self.PROOF:
+            self.assertTrue(triggers(KILL_LEAK, "alarm", kind, {}), kind)
+        for kind in self.OTHER_ALARMS:
+            self.assertFalse(triggers(KILL_LEAK, "alarm", kind, {}), kind)
+        self.assertTrue(triggers(KILL_LEAK, "alarm", "gate-not-passed", {"verdict": "LEAK"}))
+        for verdict in ("NOT PROVEN", "SEALED", None):
+            self.assertFalse(triggers(KILL_LEAK, "alarm", "gate-not-passed", {"verdict": verdict}))
+
+    def test_alarm_on_any_alarm(self) -> None:
+        for kind in (*self.PROOF, *self.OTHER_ALARMS, "gate-not-passed"):
+            self.assertTrue(triggers(KILL_ALARM, "alarm", kind, {}), kind)
+
+    def test_its_own_alarms_never_set_it_off(self) -> None:
+        for mode in (KILL_LEAK, KILL_ALARM):
+            for kind in ("kill-failed", "kill-came-back"):
+                self.assertFalse(triggers(mode, "alarm", kind, {}))
+
+    def test_an_unknown_mode_never_sets_it_off(self) -> None:
+        self.assertFalse(triggers("always", "alarm", "test-token", {}))
+
+
+# ---------------------------------------------------------------------------
+# By hand: python3 -m shield.kill
+# ---------------------------------------------------------------------------
+
+
+class ByHandTests(KillTestCase):
+    def by_hand(self, docker: FakeDocker, **options: Any) -> tuple[int, dict[str, Any], list[str]]:
+        lines: list[str] = []
+        pauses: list[float] = []
+
+        def pause(seconds: float) -> None:
+            pauses.append(seconds)
+            self.clock.now += seconds
+
+        code, record = run_by_hand("box", docker=docker, clock=self.clock, now=self.clock.text,
+                                   pause=pause, out=lines.append, **options)  # fmt: skip
+        self.pauses = pauses
+        return code, record, lines
+
+    def test_it_runs_both_stages_and_prints_each_result_and_time(self) -> None:
+        docker = FakeDocker(self.clock, takes=0.5)
+        code, record, lines = self.by_hand(docker)
+        self.assertEqual(code, 0)
+        text = "\n".join(lines)
+        self.assertIn("Stage 1, network cut: confirmed 1.5 seconds after it was triggered by hand.",
+                      text)  # fmt: skip
+        self.assertIn("Stage 2, stop: confirmed 2.5 seconds after it was triggered by hand.", text)
+        self.assertIn("Checked again 2 seconds later: the container is still stopped.", text)
+        self.assertIn("Result: STOPPED. Docker confirmed it 2.5 seconds after", text)
+        self.assertIn("  docker stop -t 2 -- " + CID + ": exit code 0, 0.50 s", text)
+        self.assertEqual(self.pauses, [2.0])
+        self.assertEqual(record["kind"], "kill")
+        self.assertEqual(record["outcome"], STOPPED)
+        self.assertEqual(record["trigger"]["by"], "hand")
+
+    def test_the_exit_codes(self) -> None:
+        failing = FakeDocker(self.clock)
+        failing.stop_works = failing.kill_works = False
+        silent = FakeDocker(self.clock)
+        silent.silent = {"inspect"}
+        cases = [(FakeDocker(self.clock), 0, "Result: STOPPED."),
+                 (failing, 1, "Result: KILL FAILED."),
+                 (silent, 2, "Result: NOT CONFIRMED."),
+                 (FakeDocker(self.clock, exists=False), 2, "Result: NOT CONFIRMED.")]  # fmt: skip
+        for docker, want, line in cases:
+            with self.subTest(want=want, line=line):
+                code, _record, lines = self.by_hand(docker)
+                self.assertEqual(code, want)
+                self.assertTrue(any(said.startswith(line) for said in lines), lines)
+
+    def test_by_hand_it_tries_once_and_does_not_promise_a_retry(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.stop_works = docker.kill_works = False
+        _code, record, lines = self.by_hand(docker)
+        self.assertEqual(len(record["attempts"]), 1)
+        self.assertFalse(any("Trying again" in line for line in lines))
+
+    def test_the_grace_time_is_passed_to_docker_stop(self) -> None:
+        docker = FakeDocker(self.clock)
+        self.by_hand(docker, grace=0)
+        self.assertIn(["stop", "-t", "0", "--", CID], docker.calls)
+
+    def test_the_command_line_writes_the_record_and_refuses_bad_settings(self) -> None:
+        docker = FakeDocker(self.clock)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "out" / "kill.json"
+            out = io.StringIO()
+            with mock.patch.object(kill_module.time, "sleep"), contextlib.redirect_stdout(out):
+                code = main(["--container", "box", "--grace", "1", "--json", str(target)],
+                            docker=docker)  # fmt: skip
+            self.assertEqual(code, 0, out.getvalue())
+            record = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(record["outcome"], STOPPED)
+            self.assertEqual(record["grace_seconds"], 1)
+            self.assertEqual(record["schema_version"], 1)
+            self.assertNotIn("SECRET_IN_THE_SANDBOX", target.read_text(encoding="utf-8"))
+            self.assertIn(f"Record: {target}", out.getvalue())
+            for argv in (["--container=-rf"], ["--container", "a b"], [], ["--container", "box",
+                         "--grace", "2.5"], ["--container", "box", "--grace", "99"],
+                         ["--container", "box", "--json", folder]):  # fmt: skip
+                with self.subTest(argv=argv):
+                    calls = len(docker.calls)
+                    with contextlib.redirect_stderr(io.StringIO()), \
+                            contextlib.redirect_stdout(io.StringIO()):  # fmt: skip
+                        self.assertEqual(main(argv, docker=docker), 3)
+                    self.assertEqual(len(docker.calls), calls)  # Nothing was run.
+
+    def test_the_command_runs_as_a_module(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        completed = subprocess.run(
+            [kill_module.sys.executable, "-m", "shield.kill", "--help"], cwd=root,
+            capture_output=True, text=True, timeout=60, check=False,
+        )  # fmt: skip
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("--container", completed.stdout)
+        self.assertIn("It never removes anything", " ".join(completed.stdout.split()))
+
+
+if __name__ == "__main__":
+    unittest.main()

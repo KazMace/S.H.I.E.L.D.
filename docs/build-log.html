@@ -453,6 +453,54 @@
 </table>
 </div>
 
+<h2>18 November 2026: step 7, the kill switch</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>18 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 7. Kill switch</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The kill switch was written in <code>shield/kill.py</code>. For a Docker container it cuts the network, then stops the container, and asks Docker after each stage. A stage counts only when Docker confirms it.</li>
+      <li>The watch gained a setting to turn it on at one of two levels: on proof of a route out, or on any alarm. It is off by default. It acts once per watch, before any command the operator has set to run on an alarm.</li>
+      <li>A stop that is not confirmed raises a KILL FAILED alarm and is tried again every 10 seconds. A confirmed stop is checked again 2 seconds later in case the container came back. The watch then ends with its own exit code.</li>
+      <li>It can be used by hand with <code>python3 -m shield.kill</code>, with no watch running, or by sending a signal to a running watch.</li>
+      <li>Reports now show a kill switch section with each stage, its time and every attempt, and say "off" when it was off. The "opened mid-run" demonstration now stops its container.</li>
+      <li>Decisions D35 to D38 were recorded. In the <a href="threat-model.html">threat model</a>, rows 10 and 31 were updated and rows 32 to 34 added. A sample report was added: <a href="sample-report-kill.html">sandbox stopped after it was opened mid-run</a>.</li>
+      <li>The builder made some choices beyond the written design. The main ones: the kill switch uses the container's full identifier after its first look, so it cannot act on a different container that later takes the same name; it reads the networks actually attached, because Docker's recorded network mode did not change when a network was attached later; and a set watch duration does not end the watch while a stop is still unconfirmed.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The full test suite was run again by the reviewer: 689 tests (598 before, 91 new).</li>
+      <li>The reviewer read all of <code>shield/kill.py</code> and the kill switch parts of the watch.</li>
+      <li>The reviewer planted nine faults in copies, one at a time: silence from Docker counted as stopped; the network cut not confirmed; the first level acting on any alarm; no retry after a failed kill; a container that came back counted as stopped; the forced kill never tried; the KILL FAILED alarm removed; the kill switch able to run twice; a bad container name accepted. The builder separately reported planting 23.</li>
+      <li>The reviewer ran the demonstration against real containers and compared the list of containers before and after.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>All 689 tests pass, in 6 minutes 21 seconds. All nine of the reviewer's planted faults were caught.</li>
+      <li>Opened mid-run, on the reviewer's run: the alarm came 0.7 seconds after the network was attached, the network cut was confirmed 0.6 seconds after the alarm, and the stop 2.9 seconds after the alarm. The container was still stopped 2 seconds later.</li>
+      <li>Nothing was left behind after the run, and no other container on the machine was changed.</li>
+      <li>The builder reported running the by-hand command on real containers with an ordinary network, the host's network, a shared network, no network, and a restart policy. The reviewer did not repeat those runs.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>Tested with stand-ins only, not real Docker: a container that really comes back, a new container taking the same name, and Docker not answering.</li>
+      <li>Not checked: other Docker versions, rootless Docker, paused containers, the signal sent from outside to a real watch process, and the watch's own command line with the kill switch on real Docker (the demonstration runs the same code in-process).</li>
+      <li>While the kill switch is working, the tripwire pauses: about 3 seconds in the demonstration, up to about a minute if Docker hangs (threat model row 34).</li>
+      <li>After a kill, the watch still waits for a heartbeat already in progress, which can take up to two minutes.</li>
+      <li>The time from an arrival at the Witness to the stop uses two clocks. A Witness on another machine was not checked.</li>
+      <li>If the watch is interrupted during its first run of the checks, its loop does not pause between turns. This was there before step 7 and was left as it was.</li>
+      <li>The suite takes about a minute longer than before step 7.</li>
+      <li>The reviewer did not read every changed line of the report writer, the demonstration or the new tests.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

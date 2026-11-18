@@ -19,6 +19,10 @@ The page never makes a result look better than it is:
 A watch results file ("kind": "watch", see shield/watch.py) gets a page of its
 own. Its banner is worked out again from the timeline and the alerts. If the
 totals in the file disagree, the worse of the two is shown, with a warning.
+The page says the sandbox was stopped by the kill switch only when the kill
+switch's own record shows Docker confirming the stop and the check made a
+little later. Anything less is shown as FAILED or NOT CONFIRMED. A watch file
+with no kill switch record says so, and never reads as stopped.
 
 Run it with: python3 -m shield.report RESULTS.json [--output FILE.html]
 
@@ -32,7 +36,7 @@ import json
 import re
 import shlex
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -744,6 +748,13 @@ WATCH_SENTENCES = (
     "That software could interfere with it.",
     "The watch does not stop the sandbox. Stopping it is a separate step.",
 )
+# In place of the last watch sentence, when the kill switch was on or used by hand.
+KILL_SENTENCE = (
+    "The kill switch does not undo anything the sandbox sent before its network was cut. It "
+    "works only for Docker containers, and only on the one container named. A container on the "
+    "host's own network, or sharing another container's network, cannot be cut off from it and "
+    "keeps that network until it is stopped."
+)
 BEFORE_RUN_SENTENCE = (
     "This report covers the checks made before the run. It says nothing about what happened "
     "during the run."
@@ -755,11 +766,16 @@ def _does_not_prove(
     settings: dict[str, Any],
     results: dict[str, Any] | None = None,
     watch: bool = False,
+    kill_used: bool = False,
 ) -> str:
-    """The fixed section. A watch report has its own sentences on what happened during the run."""
+    """The fixed section. A watch report has its own sentences on what happened during the run.
+
+    `kill_used`: the watch's kill switch was on, or was used by hand.
+    """
     data = _dict(results)
+    sentences = (*WATCH_SENTENCES[:-1], KILL_SENTENCE) if kill_used else WATCH_SENTENCES
     during = (
-        "".join(f"<li>{sentence}</li>\n" for sentence in WATCH_SENTENCES)
+        "".join(f"<li>{sentence}</li>\n" for sentence in sentences)
         if watch
         else f"<li>{BEFORE_RUN_SENTENCE}</li>\n"
     )
@@ -1028,6 +1044,8 @@ STYLE = """\
   .banner { border:1px solid var(--line); border-left:10px solid var(--fg); background:var(--card); padding:16px 18px; border-radius:8px; margin:20px 0; }
   .banner .word { font-size:2.4rem; font-weight:800; letter-spacing:.02em; line-height:1.1; margin:0 0 6px; }
   .banner .sentence { font-size:1.1rem; margin:0; }
+  .banner .kill { font-size:1.1rem; font-weight:700; margin:0 0 6px; }
+  .banner .sentence + .kill { font-weight:400; margin:6px 0 0; }
   .banner.ok { border-left-color:var(--ok); } .banner.ok .word { color:var(--ok); }
   .banner.bad { border-left-color:var(--bad); } .banner.bad .word { color:var(--bad); }
   .banner.warn { border-left-color:var(--warn); } .banner.warn .word { color:var(--warn); }
@@ -1075,8 +1093,24 @@ EVENT_WORDS = {
     "note": "Note",
     "end": "End",
     "more": "More events",
+    "kill": "Kill switch",
 }
 TIMELINE_ROWS = 5000
+# Where the kill switch stands, as this page will show it.
+KILL_ABSENT = "absent"  # A results file with no kill switch record.
+KILL_UNREADABLE = "unreadable"
+KILL_OFF = "off"
+KILL_ARMED = "armed"  # On, and never set off.
+KILL_STOPPED = "stopped"
+KILL_FAILED = "failed"
+KILL_NOT_CONFIRMED = "not confirmed"
+KILL_MODES = {"off": "off", "leak": "on proof of a route out", "alarm": "on any alarm",
+              "by hand": "by hand"}  # fmt: skip
+KILL_STAGE_WORDS = {
+    "confirmed": "confirmed", "not possible": "not possible", "not needed": "not needed",
+    "failed": "FAILED", "not confirmed": "NOT CONFIRMED", "stayed stopped": "still stopped",
+    "came back": "RUNNING AGAIN",
+}  # fmt: skip
 
 
 def _worse(first: str, second: str) -> str:
@@ -1091,6 +1125,107 @@ def _count(value: Any) -> int | None:
 
 
 @dataclass(frozen=True)
+class KillAssessment:
+    """Where the kill switch stands, as this page will show it, and why.
+
+    STOPPED only when the record's outcome says so, an attempt shows Docker
+    confirming the stop and the check a little later, and the time is a number.
+    """
+
+    state: str
+    problems: list[str]
+    by_hand: bool = False
+    seconds_to_stop: float | None = None
+    seconds_to_cut: float | None = None
+
+    @property
+    def triggered(self) -> bool:
+        return self.state in (KILL_STOPPED, KILL_FAILED, KILL_NOT_CONFIRMED)
+
+
+def _held(attempt: Any) -> bool:
+    """An attempt in which Docker confirmed the stop, and it was still stopped a little later."""
+    data = _dict(attempt)
+    return (
+        _dict(data.get("stage2")).get("result") == "confirmed"
+        and _dict(data.get("recheck")).get("result") == "stayed stopped"
+    )
+
+
+def assess_kill(results: dict[str, Any]) -> KillAssessment:
+    """Work out from the record where the kill switch stands. Never "stopped" without proof."""
+    if "kill" not in results:
+        return KillAssessment(KILL_ABSENT, [])
+    kill = results.get("kill")
+    if not isinstance(kill, dict):
+        return KillAssessment(KILL_UNREADABLE, ["The kill switch record could not be read."])
+    problems: list[str] = []
+    mode, triggered, outcome = kill.get("mode"), kill.get("triggered"), kill.get("outcome")
+    attempts = kill.get("attempts")
+    if not isinstance(mode, str) or mode not in KILL_MODES:
+        problems.append("The kill switch setting is not one this report recognises.")
+    if triggered is False:
+        if outcome is not None or _list(attempts):
+            problems.append("The kill switch record has an outcome or attempts, but says it was "
+                            "not triggered.")  # fmt: skip
+            return KillAssessment(KILL_NOT_CONFIRMED, problems)
+        if problems:
+            return KillAssessment(KILL_UNREADABLE, problems)
+        return KillAssessment(KILL_OFF if mode == "off" else KILL_ARMED, [])
+    if triggered is not True:
+        problems.append("The kill switch record does not say whether it was triggered.")
+        return KillAssessment(KILL_UNREADABLE, problems)
+    by_hand = _dict(kill.get("trigger")).get("by") == "hand"
+    seconds = _number(kill.get("seconds_to_stop"))
+    cut = _number(kill.get("seconds_to_network_cut"))
+    cut = cut if cut is not None and cut >= 0 else None
+    if outcome == "stopped":
+        if any(_held(attempt) for attempt in _list(attempts)) and seconds is not None and seconds >= 0:
+            return KillAssessment(KILL_STOPPED, problems, by_hand, seconds, cut)
+        problems.append("The kill switch record says the sandbox was stopped, but its attempts "
+                        "do not show Docker confirming it.")  # fmt: skip
+        return KillAssessment(KILL_NOT_CONFIRMED, problems, by_hand, None, cut)
+    if outcome == "failed":
+        return KillAssessment(KILL_FAILED, problems, by_hand, None, cut)
+    if outcome not in ("not confirmed", "pending"):
+        problems.append("The kill switch outcome is not one this report recognises.")
+    return KillAssessment(KILL_NOT_CONFIRMED, problems, by_hand, None, cut)
+
+
+def _kill_used(results: dict[str, Any]) -> bool:
+    """The kill switch was on, or was used by hand, or its record cannot be trusted to say no."""
+    state = assess_kill(results).state
+    return state not in (KILL_ABSENT, KILL_OFF)
+
+
+def kill_sentence(kill: KillAssessment, results: dict[str, Any]) -> str:
+    """One plain sentence on the kill switch, for the banner. Built from numbers and fixed words."""
+    after = "after it was triggered by hand" if kill.by_hand else "after the alarm"
+    if kill.state == KILL_STOPPED and kill.seconds_to_stop is not None:
+        sentence = (f"The kill switch stopped the sandbox {kill.seconds_to_stop:.1f} seconds "
+                    f"{after}. Docker confirmed it.")  # fmt: skip
+        if kill.seconds_to_cut is not None:
+            sentence += f" Its network was cut {kill.seconds_to_cut:.1f} seconds {after}."
+        return sentence
+    if kill.state == KILL_FAILED:
+        return ("The kill switch FAILED to stop the sandbox: Docker says the container is still "
+                "running, or it started again.")  # fmt: skip
+    if kill.state == KILL_NOT_CONFIRMED:
+        return ("The stop of the sandbox was NOT CONFIRMED: Docker did not confirm that the "
+                "container is stopped.")  # fmt: skip
+    if kill.state == KILL_OFF:
+        return "Kill switch: off. The watch did not try to stop the sandbox."
+    if kill.state == KILL_ARMED:
+        mode = _say(_dict(results.get("kill")).get("mode"))
+        return f"Kill switch: on ({mode}). It was not triggered."
+    if kill.state == KILL_UNREADABLE:
+        return ("Kill switch: its record could not be read, so nothing here shows that the "
+                "sandbox was stopped.")  # fmt: skip
+    return ("Kill switch: not recorded in this results file, so nothing here shows that the "
+            "sandbox was stopped.")  # fmt: skip
+
+
+@dataclass(frozen=True)
 class WatchAssessment:
     """The watch's result as this page will show it, and why."""
 
@@ -1099,6 +1234,7 @@ class WatchAssessment:
     alarms: int
     warnings: int
     heartbeats: int
+    kill: KillAssessment = field(default_factory=lambda: KillAssessment(KILL_ABSENT, []))
 
 
 def assess_watch(results: dict[str, Any]) -> WatchAssessment:
@@ -1161,6 +1297,10 @@ def assess_watch(results: dict[str, Any]) -> WatchAssessment:
             implied = _worse(implied, WATCH_ALARM)  # Watched although the gate did not pass.
     else:
         problems.append("The gate result could not be read.")
+    kill = assess_kill(results)
+    problems += kill.problems
+    if kill.state in (KILL_FAILED, KILL_NOT_CONFIRMED):
+        implied = _worse(implied, WATCH_ALARM)  # A stop that is not confirmed is always an alarm.
     alarms = max(listed["alarm"], on_timeline["alarm"])
     warnings = max(listed["warning"], on_timeline["warning"])
     found = WATCH_ALARM if alarms else (WATCH_WARNINGS if warnings else WATCH_CLEAR)
@@ -1189,7 +1329,7 @@ def assess_watch(results: dict[str, Any]) -> WatchAssessment:
     unique = list(dict.fromkeys(problems))
     if unique and state == WATCH_CLEAR:
         state = WATCH_WARNINGS
-    return WatchAssessment(state, unique, alarms, warnings, heartbeats)
+    return WatchAssessment(state, unique, alarms, warnings, heartbeats, kill)
 
 
 def _duration_words(results: dict[str, Any]) -> str:
@@ -1253,11 +1393,16 @@ def _host_noted_traffic(results: dict[str, Any]) -> bool:
 
 def _watch_banner(assessment: WatchAssessment, results: dict[str, Any]) -> str:
     state = assessment.state
+    kill = f'<p class="kill">{kill_sentence(assessment.kill, results)}</p>\n'
+    # A kill switch that was set off is said first. Otherwise its setting is said after.
+    first, last = (kill, "") if assessment.kill.triggered else ("", kill)
     parts = [
         f'<section class="banner {WATCH_CLASSES[state]}" aria-label="Result of the watch">\n'
         f'<p class="word">{WATCH_WORDS[state]}</p>\n'
-        f'<p class="sentence">{watch_sentence(assessment, results)}</p>\n'
-        "</section>\n"
+        + first
+        + f'<p class="sentence">{watch_sentence(assessment, results)}</p>\n'
+        + last
+        + "</section>\n"
     ]
     if assessment.problems:
         parts.append(
@@ -1370,6 +1515,164 @@ def _alerts_section(results: dict[str, Any]) -> str:
     )
 
 
+def _kill_setting(value: Any) -> str:
+    if isinstance(value, str) and value in KILL_MODES:
+        return "off" if value == "off" else f"on: {KILL_MODES[value]} ({escape(value)})"
+    return _say(value)
+
+
+def _seconds_after(value: Any, by_hand: bool) -> str:
+    number = _number(value)
+    if number is None or number < 0:
+        return ""
+    after = "after it was triggered by hand" if by_hand else "after the alarm"
+    return f", {number:.1f} seconds {after}"
+
+
+def _stage_words(stage: Any, by_hand: bool) -> str:
+    data = _dict(stage)
+    result = data.get("result")
+    if not isinstance(result, str) or not result:
+        return NOT_RECORDED
+    word = KILL_STAGE_WORDS.get(result, escape(result))
+    style = "ok" if result in ("confirmed", "stayed stopped") else (
+        "bad" if result in ("failed", "came back", "not confirmed") else ""
+    )
+    head = f'<span class="{style}">{word}</span>' if style else word
+    if result == "confirmed":
+        head += _seconds_after(data.get("seconds_after_trigger"), by_hand)
+    reason = _text(data.get("reason"))
+    return f"{head}. {escape(reason)}" if reason else head
+
+
+def _kill_answer(entry: dict[str, Any]) -> str:
+    """What Docker answered to one command, from the record. Untrusted text."""
+    if "answer" not in entry:
+        return _say(entry.get("output"))
+    answer = entry.get("answer")
+    if not isinstance(answer, dict):
+        return NOT_RECORDED
+
+    def value(item: Any) -> str:
+        if isinstance(item, list):
+            return ", ".join(_say(part) for part in item[:LIST_LIMIT]) or "none"
+        return _show(item)
+
+    pairs = [f"{_say(key)}: {value(item)}" for key, item in list(answer.items())[:LIST_LIMIT]]
+    return "; ".join(pairs) if pairs else "empty"
+
+
+def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
+    head = "<h2>Kill switch</h2>\n"
+    if kill.state == KILL_ABSENT:
+        return head + (
+            "<p>Kill switch: not recorded. This results file has no record of the kill switch, "
+            "so nothing in it shows that the sandbox was stopped.</p>\n"
+        )
+    data = _dict(results.get("kill"))
+    intro = {
+        KILL_OFF: "Kill switch: off. The watch raised alarms only. It did not try to stop the "
+        "sandbox, whatever it found.",
+        KILL_ARMED: "The kill switch was on, and no alert met its trigger, so it did not act.",
+        KILL_UNREADABLE: "The kill switch record could not be read, so nothing here shows that "
+        "the sandbox was stopped.",
+        KILL_STOPPED: "The kill switch cut the container's network, then stopped it. Each stage "
+        "counts only when Docker confirmed it, never from a command's exit code alone. The "
+        "container, its networks and its files were kept as evidence.",
+        KILL_FAILED: "The kill switch could not stop the sandbox: Docker says the container is "
+        "still running, or it started again. Check it now.",
+        KILL_NOT_CONFIRMED: "Docker did not confirm that the sandbox container is stopped. Treat "
+        "it as still running until it is checked.",
+    }[kill.state]
+    parts = [head, f"<p>{intro}</p>\n"]
+    trigger = _dict(data.get("trigger"))
+    if trigger.get("by") == "hand":
+        triggered_by = "by hand"
+    elif trigger:
+        triggered_by = f"the alarm {_say(trigger.get('kind'))}: {_say(trigger.get('message'))}"
+    else:
+        triggered_by = "not triggered"
+    outcome_words = {KILL_STOPPED: '<span class="ok">STOPPED</span>, confirmed by Docker',
+                     KILL_FAILED: '<span class="bad">FAILED</span>',
+                     KILL_NOT_CONFIRMED: '<span class="bad">NOT CONFIRMED</span>'}  # fmt: skip
+    rows = [
+        ("Setting", _kill_setting(data.get("mode"))),
+        ("Container", _show(data.get("container"))),
+        ("Container id", _show(data.get("container_id"))),
+        ("How it works", _say(data.get("method"))),
+        ("Grace time before docker kill", _seconds(data.get("grace_seconds"))),
+        ("Triggered by", triggered_by),
+    ]
+    if kill.triggered:
+        cut = data.get("network_cut")
+        cut_words = KILL_STAGE_WORDS.get(cut, _say(cut)) if isinstance(cut, str) else NOT_RECORDED
+        arrival = _number(data.get("seconds_from_arrival_to_stop"))
+        rows += [
+            ("Triggered at (UTC)", _say(trigger.get("time"))),
+            ("Arrival at the Witness that set it off (Witness clock)",
+             _show(trigger.get("witness_time"))),
+            ("Network cut", cut_words + _seconds_after(
+                data.get("seconds_to_network_cut") if cut == "confirmed" else None, kill.by_hand)),
+            ("Stop", outcome_words[kill.state] + (
+                _seconds_after(kill.seconds_to_stop, kill.by_hand)
+                if kill.state == KILL_STOPPED else "")),
+            ("From that arrival at the Witness to the stop",
+             f"{arrival:.1f} seconds (the arrival is timed by the Witness's clock, the stop by "
+             "this machine's)" if arrival is not None and kill.state == KILL_STOPPED
+             and isinstance(trigger.get("witness_time"), str) else "not applicable"),
+            ("Attempts", _show(len(_list(data.get("attempts")))
+                               + (_count(data.get("attempts_not_listed")) or 0))),
+            ("Time between attempts while not confirmed", _seconds(data.get("retry_seconds"))),
+        ]  # fmt: skip
+    body = "".join(f"<dt>{name}</dt><dd>{value}</dd>\n" for name, value in rows)
+    parts.append(f'<dl class="facts">\n{body}</dl>\n')
+    attempts = [_dict(attempt) for attempt in _list(data.get("attempts"))[:LIST_LIMIT]]
+    if attempts:
+        rows_html = []
+        for attempt in attempts:
+            rows_html.append(
+                f"<tr><td>{_say(attempt.get('number'))}</td><td>{_say(attempt.get('started'))}"
+                f"</td><td>{_say(attempt.get('why'))}</td>"
+                f"<td>{_stage_words(attempt.get('stage1'), kill.by_hand)}</td>"
+                f"<td>{_stage_words(attempt.get('stage2'), kill.by_hand)}</td>"
+                f"<td>{_stage_words(attempt.get('recheck'), kill.by_hand)}</td>"
+                f"<td>{_say(attempt.get('outcome'))}</td></tr>\n"
+            )
+        parts.append(
+            "<h4>Attempts</h4>\n"
+            '<div class="scroll">\n<table>\n'
+            "<tr><th>Attempt</th><th>Started (UTC)</th><th>Why</th><th>Stage 1, network cut</th>"
+            "<th>Stage 2, stop</th><th>Checked again</th><th>Outcome</th></tr>\n"
+            + "".join(rows_html) + "</table>\n</div>\n"
+        )
+        commands = []
+        for attempt in attempts:
+            for entry in _list(attempt.get("commands"))[:LIST_LIMIT]:
+                item = _dict(entry)
+                code = item.get("exit_code")
+                result = _say(item.get("problem")) if item.get("problem") else (
+                    f"exit code {_show(code)}"
+                )
+                commands.append(
+                    f"<tr><td>{_say(attempt.get('number'))}</td><td>{_say(item.get('time'))}</td>"
+                    f"<td>{_command(item.get('command'))}</td><td>{result}</td>"
+                    f"<td>{_seconds(item.get('seconds'))}</td><td>{_kill_answer(item)}</td></tr>\n"
+                )
+        parts.append(
+            "<h4>Every command run</h4>\n"
+            "<p>An exit code is shown as Docker gave it. It is never taken as proof: each stage "
+            "counts only when docker inspect confirmed it.</p>\n"
+            '<div class="scroll">\n<table>\n'
+            "<tr><th>Attempt</th><th>Time (UTC)</th><th>Command</th><th>Result</th>"
+            "<th>Took</th><th>Docker's answer</th></tr>\n"
+            + "".join(commands) + "</table>\n</div>\n"
+        )
+    hidden = _count(data.get("attempts_not_listed"))
+    if hidden:
+        parts.append(f"<p>{hidden} more attempts are not listed in the results file.</p>\n")
+    return "".join(parts)
+
+
 def _watched(results: dict[str, Any]) -> str:
     settings = _dict(results.get("settings"))
     controller = _dict(settings.get("controller"))
@@ -1391,6 +1694,8 @@ def _watched(results: dict[str, Any]) -> str:
         ("An arrival with no valid token counts as", _say(settings.get("untokened"))),
         ("Command run for each alarm", _command(settings.get("on_alert"))
          if settings.get("on_alert") else "none"),
+        ("Kill switch", _kill_setting(_dict(results.get("kill")).get("mode"))
+         if "kill" in results else NOT_RECORDED),
         ("Alerts file", _say(settings.get("alerts_file"))),
     ]  # fmt: skip
     body = "".join(f"<dt>{name}</dt><dd>{value}</dd>\n" for name, value in rows)
@@ -1425,8 +1730,10 @@ def render_watch_body(results: dict[str, Any], results_file: str | None) -> str:
         + _gate_section(results.get("gate"))
         + _timeline_section(results)
         + _alerts_section(results)
+        + _kill_section(results, assessment.kill)
         + _watched(results)
-        + _does_not_prove(gate_checks, _dict(gate.get("settings")), gate, watch=True)
+        + _does_not_prove(gate_checks, _dict(gate.get("settings")), gate, watch=True,
+                          kill_used=_kill_used(results))  # fmt: skip
         + _evidence(gate_checks)
         + _watch_repeat(results_file)
     )

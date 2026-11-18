@@ -1999,3 +1999,278 @@ class HostNoteSentenceTests(ReportTestCase):
         odd = {"kind": "host", "text": 5}
         self.assertIn(report.HOST_NOTED_SENTENCE,
                       banner_text(render_html(self.with_note("report", odd))))  # fmt: skip
+
+
+# ---------------------------------------------------------------------------
+# The kill switch in a watch report
+# ---------------------------------------------------------------------------
+
+KILL_CID = "c" * 64
+KILL_NET = "e" * 64
+FAILED_MESSAGE = ("KILL FAILED: the kill switch could not confirm that the sandbox container is "
+                  "stopped. It keeps trying until Docker confirms the stop or the watch is stopped.")  # fmt: skip
+
+
+def kill_record(outcome: str = "stopped", by: str = "alert", **changes: Any) -> dict[str, Any]:
+    """A kill switch record in the shape the watch writes."""
+    stopped = outcome == "stopped"
+    inspect = ["docker", "inspect", "--type", "container", "--format", "{{json .}}", "--", "box"]
+    attempt = {
+        "number": 1, "why": "first", "started": "2026-11-17T10:00:05.100Z",
+        "seconds_after_trigger": 0.1, "commands_not_listed": 0,
+        "commands": [
+            {"command": inspect, "time": "2026-11-17T10:00:05.100Z", "seconds": 0.1,
+             "exit_code": 0, "problem": None,
+             "answer": {"answered": True, "exists": True, "running": True, "status": "running",
+                        "network_mode": "bridge", "networks": ["demo-net"]}},
+            {"command": ["docker", "network", "disconnect", "-f", "--", KILL_NET, KILL_CID],
+             "time": "2026-11-17T10:00:05.200Z", "seconds": 0.3, "exit_code": 0,
+             "problem": None, "output": "no detail"},
+            {"command": ["docker", "stop", "-t", "2", "--", KILL_CID],
+             "time": "2026-11-17T10:00:06.000Z", "seconds": 2.2, "exit_code": 0,
+             "problem": None, "output": KILL_CID},
+        ],
+        "stage1": {"result": "confirmed", "reason": "Docker shows no network attached. "
+                   "Disconnected from: demo-net.", "time": "2026-11-17T10:00:06.500Z",
+                   "seconds_after_trigger": 1.5, "networks": ["demo-net"]},
+        "stage2": ({"result": "confirmed", "reason": "Docker says the container is not running "
+                    "(status exited).", "time": "2026-11-17T10:00:07.500Z",
+                    "seconds_after_trigger": 2.5} if stopped else
+                   {"result": "failed" if outcome == "failed" else "not confirmed",
+                    "reason": "Docker says the container is still running (status running)."}),
+        "recheck": ({"result": "stayed stopped", "time": "2026-11-17T10:00:09.500Z",
+                     "seconds_after_trigger": 4.5, "answer": {"answered": True}}
+                    if stopped else None),
+        "outcome": outcome,
+    }  # fmt: skip
+    alert = by == "alert"
+    record: dict[str, Any] = {
+        "mode": "leak", "container": "box", "container_id": KILL_CID,
+        "method": "docker network disconnect -f for each network, then docker stop",
+        "grace_seconds": 2, "retry_seconds": 10.0, "recheck_seconds": 2.0, "triggered": True,
+        "trigger": {"by": by, "time": "2026-11-17T10:00:05.000Z",
+                    "severity": "alarm" if alert else None, "kind": "test-token" if alert else None,
+                    "message": "A test sent from inside the sandbox reached the Witness."
+                    if alert else None, "details": {"route": "http"},
+                    "witness_time": "2026-11-17T10:00:04.500Z" if alert else None},
+        "outcome": outcome, "network_cut": "confirmed", "seconds_to_network_cut": 1.5,
+        "seconds_to_stop": 2.5 if stopped else None,
+        "seconds_from_arrival_to_stop": 3.0 if stopped and alert else None,
+        "network_cut_at": "2026-11-17T10:00:06.500Z",
+        "stop_confirmed_at": "2026-11-17T10:00:07.500Z" if stopped else None,
+        "attempts": [attempt], "attempts_not_listed": 0,
+    }  # fmt: skip
+    record.update(changes)
+    return record
+
+
+def killed_results(outcome: str = "stopped", by: str = "alert", **changes: Any) -> dict[str, Any]:
+    """A consistent watch file in which the kill switch acted."""
+    alerts = []
+    if by == "alert":
+        alerts.append(watch_alert(kind="test-token",
+                                  message="A test sent from inside the sandbox reached the Witness."))  # fmt: skip
+    if outcome != "stopped":
+        alerts.append(watch_alert(kind="kill-failed", message=FAILED_MESSAGE,
+                                  time="2026-11-17T10:00:08.000Z"))  # fmt: skip
+    results = watch_results(alerts, kill=kill_record(outcome, by, **changes))
+    results["settings"]["kill_on"] = "leak"
+    return results
+
+
+def kill_line(page: str) -> str:
+    found = re.search(r'<p class="kill">(.*?)</p>', page)
+    assert found, "no kill switch line"
+    return found.group(1)
+
+
+class KillReportTests(ReportTestCase):
+    def test_stopped_says_how_long_after_the_alarm_and_that_docker_confirmed_it(self) -> None:
+        page = render_html(killed_results(), "watch.json")
+        self.assert_safe_page(page)
+        self.assertFalse(has_warning(page))
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertEqual(kill_line(page), "The kill switch stopped the sandbox 2.5 seconds after "
+                         "the alarm. Docker confirmed it. Its network was cut 1.5 seconds after the "
+                         "alarm.")  # fmt: skip
+        # Said first, straight under the word, when the kill switch acted.
+        self.assertLess(page.index('<p class="kill">'), page.index('<p class="sentence">'))
+        body = section(page, "Kill switch")
+        for text in ("STOPPED", "confirmed by Docker", "Every command run", "Attempts",
+                     "docker stop -t 2 --", "3.0 seconds (the arrival is timed by the Witness",
+                     "still stopped", "test-token", "kept as evidence"):  # fmt: skip
+            self.assertIn(text, body)
+        proof = section(page, "What this report does not prove")
+        self.assertIn(report.KILL_SENTENCE, proof)
+        self.assertNotIn("The watch does not stop the sandbox.", proof)
+        for words in ("does not undo anything the sandbox sent before its network was cut",
+                      "only for Docker containers", "sharing another container's network"):  # fmt: skip
+            self.assertIn(words, report.KILL_SENTENCE)
+
+    def test_by_hand_says_so(self) -> None:
+        page = render_html(killed_results(by="hand"))
+        self.assertEqual(kill_line(page), "The kill switch stopped the sandbox 2.5 seconds after "
+                         "it was triggered by hand. Docker confirmed it. Its network was cut 1.5 "
+                         "seconds after it was triggered by hand.")  # fmt: skip
+        self.assertIn("<dt>Triggered by</dt><dd>by hand</dd>", page)
+        self.assertIn("not applicable", section(page, "Kill switch"))
+        # A time from an arrival is shown only for a trigger that was an arrival.
+        odd = killed_results(by="hand", seconds_from_arrival_to_stop=3.0)
+        self.assertIn("not applicable", section(render_html(odd), "Kill switch"))
+
+    def test_failed_and_not_confirmed_never_read_as_stopped(self) -> None:
+        for outcome, line in (
+            ("failed", "The kill switch FAILED to stop the sandbox: Docker says the container is "
+             "still running, or it started again."),
+            ("not confirmed", "The stop of the sandbox was NOT CONFIRMED: Docker did not confirm "
+             "that the container is stopped."),
+        ):  # fmt: skip
+            with self.subTest(outcome=outcome):
+                page = render_html(killed_results(outcome))
+                self.assert_safe_page(page)
+                self.assertEqual(banner_word(page), "ALARM RAISED")
+                self.assertEqual(kill_line(page), line)
+                self.assertNotIn("stopped the sandbox", page)
+                self.assertNotIn(">STOPPED<", page)
+                self.assertFalse(has_warning(page))
+
+    def test_off_says_off_so_silence_is_not_read_as_nothing_to_stop(self) -> None:
+        results = watch_results(kill={"mode": "off", "container": None, "triggered": False,
+                                      "trigger": None, "outcome": None, "attempts": []})  # fmt: skip
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+        self.assertEqual(kill_line(page), "Kill switch: off. The watch did not try to stop the "
+                         "sandbox.")  # fmt: skip
+        self.assertLess(page.index('<p class="sentence">'), page.index('<p class="kill">'))
+        self.assertIn("Kill switch: off. The watch raised alarms only.", section(page, "Kill switch"))
+        self.assertIn("<dt>Kill switch</dt><dd>off</dd>", page)
+        self.assertIn("The watch does not stop the sandbox. Stopping it is a separate step.",
+                      section(page, "What this report does not prove"))  # fmt: skip
+        self.assertFalse(has_warning(page))
+
+    def test_on_but_never_set_off(self) -> None:
+        results = watch_results(kill={"mode": "alarm", "container": "box", "triggered": False,
+                                      "trigger": None, "outcome": None, "attempts": []})  # fmt: skip
+        page = render_html(results)
+        self.assertEqual(kill_line(page), "Kill switch: on (alarm). It was not triggered.")
+        self.assertIn("on: on any alarm (alarm)", page)
+        self.assertIn(report.KILL_SENTENCE, section(page, "What this report does not prove"))
+
+    def test_old_results_with_no_kill_section_still_render_and_say_not_recorded(self) -> None:
+        results = watch_results([watch_alert()])
+        self.assertNotIn("kill", results)
+        page = render_html(results, "watch.json")
+        self.assert_safe_page(page)
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertFalse(has_warning(page))
+        self.assertIn("Kill switch: not recorded", kill_line(page))
+        self.assertIn("nothing here shows that the sandbox was stopped", kill_line(page))
+        self.assertIn("Kill switch: not recorded. This results file has no record",
+                      section(page, "Kill switch"))  # fmt: skip
+        self.assertIn("<dt>Kill switch</dt><dd>not recorded</dd>", page)
+        for sentence in report.WATCH_SENTENCES:
+            self.assertIn(sentence, section(page, "What this report does not prove"))
+
+    def test_a_stop_claimed_without_docker_confirming_it_is_not_confirmed(self) -> None:
+        attempt = kill_record()["attempts"][0]
+        no_check = copy.deepcopy(attempt)
+        no_check["recheck"] = None
+        came_back = copy.deepcopy(attempt)
+        came_back["recheck"]["result"] = "came back"
+        not_confirmed = copy.deepcopy(attempt)
+        not_confirmed["stage2"]["result"] = "not confirmed"
+        cases = {
+            "no check after the stop": {"attempts": [no_check]},
+            "it came back": {"attempts": [came_back]},
+            "stage 2 not confirmed": {"attempts": [not_confirmed]},
+            "no attempts": {"attempts": []},
+            "no time": {"seconds_to_stop": None},
+            "a negative time": {"seconds_to_stop": -1.0},
+            "a time that is text": {"seconds_to_stop": "2.5"},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name):
+                results = watch_results([watch_alert(kind="test-token")],
+                                        kill=kill_record(**changes))  # fmt: skip
+                page = render_html(results)
+                self.assertNotIn("stopped the sandbox", page)
+                self.assertIn("NOT CONFIRMED", kill_line(page))
+                self.assertTrue(has_warning(page))
+                self.assertIn("do not show Docker confirming it", page)
+
+    def test_a_failed_kill_with_no_alarm_recorded_still_shows_an_alarm(self) -> None:
+        results = watch_results(kill=kill_record("failed"))
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertTrue(has_warning(page))
+
+    def test_an_unknown_outcome_or_setting_is_not_confirmed_with_a_warning(self) -> None:
+        for changes in ({"outcome": "probably"}, {"mode": "sometimes", "triggered": False,
+                        "outcome": None, "attempts": []}, {"triggered": "yes"},
+                        {"triggered": False}):  # fmt: skip
+            with self.subTest(changes=changes):
+                page = render_html(watch_results([watch_alert(kind="test-token")],
+                                                 kill=kill_record(**changes)))  # fmt: skip
+                self.assertNotIn("stopped the sandbox", page)
+                self.assertTrue(has_warning(page))
+
+    def test_hostile_text_from_docker_or_the_sandbox_is_escaped(self) -> None:
+        for value in HOSTILE:
+            record = kill_record(container=value, container_id=value, method=value)
+            record["trigger"].update(kind=value, message=value, time=value, witness_time=value)
+            attempt = record["attempts"][0]
+            attempt["started"] = attempt["why"] = value
+            attempt["stage1"]["reason"] = value
+            attempt["stage1"]["result"] = value
+            attempt["stage2"]["reason"] = value
+            for entry in attempt["commands"]:
+                entry["command"] = ["docker", "network", "disconnect", value]
+                entry["time"] = value
+                if "output" in entry:
+                    entry["output"] = value
+                else:
+                    entry["answer"] = {value: value, "networks": [value], "status": value}
+            attempt["commands"].append({"command": value, "problem": value, "seconds": 1})
+            results = watch_results([watch_alert(kind="test-token")], kill=record)
+            results["settings"]["kill_on"] = value
+            results["kill"]["mode"] = "leak"
+            results["timeline"].insert(1, {"time": value, "kind": "kill", "step": value,
+                                           "text": value})  # fmt: skip
+            page = render_html(results)
+            self.assert_safe_page(page)
+            self.assertNotIn(value, page)
+            self.assertIn(html.escape(value, quote=True), page)
+
+    def test_junk_in_the_kill_record_renders_safely_and_never_reads_as_stopped(self) -> None:
+        for junk in JUNK:
+            for key in (None, "trigger", "attempts", "outcome", "seconds_to_stop", "mode",
+                        "triggered", "network_cut", "seconds_to_network_cut",
+                        "attempts_not_listed"):  # fmt: skip
+                with self.subTest(key=key, junk=junk):
+                    results = killed_results("failed")
+                    if key is None:
+                        results["kill"] = junk
+                    else:
+                        results["kill"][key] = junk
+                    page = render_html(results)
+                    self.assert_safe_page(page)
+                    self.assertNotIn("stopped the sandbox", page)
+                    self.assertNotEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+            for key in ("stage1", "stage2", "recheck", "commands", "number"):
+                with self.subTest(attempt_key=key, junk=junk):
+                    results = killed_results()
+                    results["kill"]["attempts"][0][key] = junk
+                    page = render_html(results)
+                    self.assert_safe_page(page)
+
+    def test_a_kill_event_in_the_timeline_is_named(self) -> None:
+        results = killed_results()
+        results["timeline"].insert(2, {"time": "2026-11-17T10:00:06.500Z", "kind": "kill",
+                                       "step": "stage1", "text": "Stage 1, network cut: confirmed."})  # fmt: skip
+        timeline = section(render_html(results), "During the run")
+        self.assertIn("<td>Kill switch</td><td>Stage 1, network cut: confirmed.</td>", timeline)
+
+    def test_a_controller_report_says_nothing_of_the_kill_switch(self) -> None:
+        page = render_html(make_results(SEALED))
+        self.assertNotIn("Kill switch", page)
+        self.assertNotIn('<p class="kill">', page)

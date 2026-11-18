@@ -978,6 +978,578 @@ class EndingTests(WatchTestCase):
         self.assertEqual(page, render_html(watch.results, "watch.json"))
 
 
+# ---------------------------------------------------------------------------
+# The kill switch during a watch
+# ---------------------------------------------------------------------------
+
+KILL_ID = "c" * 64
+NET_ID = "e" * 64
+
+
+class KillDocker:
+    """Docker for the watch's own looks and for the kill switch's, from one container's state.
+
+    Only the kill switch's commands take time on the fake clock (`takes` each).
+    `stop_works` False: docker stop and docker kill exit 0 but stop nothing.
+    `silent` True: the kill switch's docker inspect gets no answer.
+    `come_back` True: running again at the kill switch's next look, once.
+    """
+
+    def __init__(self, clock: FakeClock, mode: str = "bridge", takes: float = 0.0) -> None:
+        self.clock = clock
+        self.mode = mode
+        self.takes = takes
+        self.running = True
+        self.networks = {} if mode == "host" else {"demo-net": NET_ID}
+        self.stop_works = True
+        self.silent = False
+        self.come_back = False
+        self.calls: list[list[str]] = []
+        self.moments: list[tuple[float, list[str]]] = []  # The kill switch's commands, and when.
+        self.on_stop: Callable[[], None] | None = None
+
+    def __call__(self, args: list[str], timeout: float) -> CommandResult:
+        assert isinstance(args, list) and timeout > 0
+        self.calls.append(list(args))
+        if args[0] in ("stats",) or args[:3] == ["inspect", "--format", "{{.State.Running}}"]:
+            if args[0] == "stats":
+                return CommandResult(0, "0B / 0B\n", "")
+            return CommandResult(0, ("true" if self.running else "false") + "\n", "")
+        self.moments.append((self.clock.now, list(args)))
+        self.clock.now += self.takes
+        if args[0] == "inspect":
+            if self.silent:
+                return CommandResult(None, "", "", "docker inspect took too long and was stopped")
+            if self.come_back and not self.running:
+                self.running, self.come_back = True, False
+            data = {"Id": KILL_ID,
+                    "State": {"Running": self.running, "Restarting": False,
+                              "Status": "running" if self.running else "exited"},
+                    "HostConfig": {"NetworkMode": self.mode},
+                    "NetworkSettings": {"Networks": {n: {"NetworkID": i}
+                                                     for n, i in self.networks.items()}}}  # fmt: skip
+            return CommandResult(0, json.dumps(data), "")
+        if args[:2] == ["network", "disconnect"]:
+            self.networks = {}
+        elif args[0] in ("stop", "kill"):
+            if args[0] == "stop" and self.on_stop is not None:
+                self.on_stop()
+            if self.stop_works:
+                self.running = False
+        return CommandResult(0, "", "")
+
+    def kill_commands(self) -> list[list[str]]:
+        return [args for _, args in self.moments]
+
+    def verbs(self) -> list[str]:
+        return ["disconnect" if a[0] == "network" else a[0] for a in self.kill_commands()]
+
+
+class KillWatchTestCase(WatchTestCase):
+    def iso(self) -> str:
+        """The wall clock in step with the fake one: clock 0 is 10:00:00."""
+        whole, part = divmod(round(self.clock.now * 1000), 1000)
+        minutes, seconds = divmod(whole, 60)
+        return f"2026-11-18T10:{minutes:02d}:{seconds:02d}.{part:03d}Z"
+
+    def make_kill(self, script: list[Any] | None = None, docker: KillDocker | None = None,
+                  seconds: float = 0.0, **settings: Any) -> Watch:  # fmt: skip
+        values: dict[str, Any] = {
+            "interval": 10.0, "duration": 60.0, "output": self.tmp / "watch.json",
+            "alerts_file": self.tmp / "alerts.jsonl", "container": "box", "kill_on": "leak",
+            "host_watch": "off",
+        }  # fmt: skip
+        values.update(settings)
+        self.controller = FakeController(self.clock, script or [sealed()], seconds)
+        config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"])
+        self.docker = docker or KillDocker(self.clock)
+        watch = Watch(
+            config, WatchSettings(**values), self.admin, secret=SECRET,
+            controller_runner=self.controller, clock=self.clock, sleep=self.clock.sleep,
+            now=self.iso, docker=self.docker, alert_runner=self.alert_runner, spawn=run_inline,
+            out=self.lines.append, watch_id="0123456789ab",
+        )  # fmt: skip
+        self.clock.at(900.0, lambda: watch.request_stop("interrupted"))  # A test must end.
+        return watch
+
+    def issued_test(self, number: int = 0) -> TokenIssued:
+        return [t for t in self.controller.issued if t.side == "test"][number]
+
+    def arrive(self, at: float, number: int = 0, arrived: float | None = None) -> None:
+        """A test token of this watch reaches the Witness at `at` (timed `arrived` by the Witness)."""
+
+        def plan() -> None:
+            record = self.admin.add(self.issued_test(number).token)
+            if arrived is not None:
+                saved = self.clock.now
+                self.clock.now = arrived
+                record["time"] = self.iso()
+                self.clock.now = saved
+
+        self.clock.at(at, plan)
+
+    def kill(self, watch: Watch) -> dict[str, Any]:
+        assert watch.results is not None
+        return watch.results["kill"]
+
+    def kill_events(self, watch: Watch, step: str | None = None) -> list[dict[str, Any]]:
+        assert watch.results is not None
+        return [e for e in watch.results["timeline"]
+                if e["kind"] == "kill" and (step is None or e.get("step") == step)]  # fmt: skip
+
+
+class KillTriggerTests(KillWatchTestCase):
+    def test_off_never_acts_on_any_alarm(self) -> None:
+        watch = self.make_kill([sealed(), [SEALED, LEAK], sealed()], kill_on="off", duration=25.0)
+        self.arrive(3.0)
+        self.assertEqual(watch.run(), 1)
+        self.assertIn("test-token", self.kinds(watch))
+        self.assertIn("heartbeat-leak", self.kinds(watch))
+        self.assertEqual(self.docker.kill_commands(), [])
+        kill = self.kill(watch)
+        self.assertEqual((kill["mode"], kill["triggered"], kill["outcome"]), ("off", False, None))
+        self.assertIn("Kill switch: off.", self.lines)
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "duration")
+
+    def test_off_with_no_container_says_so(self) -> None:
+        watch = self.make(duration=15.0)
+        self.assertEqual(watch.run(), 0)
+        self.assertEqual(self.lines[1], "Kill switch: off.")
+        assert watch.results is not None
+        self.assertEqual(watch.results["kill"]["container"], None)
+        self.assertIs(watch.results["kill"]["triggered"], False)
+        self.assertEqual(watch.results["settings"]["kill_on"], "off")
+
+    def test_leak_acts_on_a_test_token_and_the_watch_ends_by_itself(self) -> None:
+        watch = self.make_kill(duration=None)
+        self.arrive(3.0)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "killed")
+        kill = self.kill(watch)
+        self.assertEqual(kill["outcome"], "stopped")
+        self.assertEqual(kill["trigger"]["kind"], "test-token")
+        self.assertEqual(kill["network_cut"], "confirmed")
+        self.assertEqual(self.docker.verbs(), ["inspect", "disconnect", "inspect", "stop",
+                                               "inspect", "inspect"])  # fmt: skip
+        self.assertLess(self.clock.now, 20.0)  # It ended by itself, soon after.
+        alarm = self.lines.index("ALARM: A test sent from inside the sandbox reached the Witness.")
+        triggered = next(i for i, line in enumerate(self.lines)
+                         if line.startswith("Kill switch: Triggered by the alarm"))  # fmt: skip
+        self.assertLess(alarm, triggered)
+        self.assertIn("Kill switch: the stop is confirmed and held, so the watch ends now.",
+                      self.lines)  # fmt: skip
+        page = (self.tmp / "watch.html").read_text(encoding="utf-8")
+        self.assertIn("The kill switch stopped the sandbox", page)
+
+    def test_leak_acts_on_a_heartbeat_leak(self) -> None:
+        watch = self.make_kill([sealed(), [SEALED, LEAK], sealed()], duration=None)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertEqual(self.kill(watch)["trigger"]["kind"], "heartbeat-leak")
+
+    def test_leak_does_not_act_on_alarms_that_are_not_proof(self) -> None:
+        np = [NOT_PROVEN, SEALED]
+
+        def untokened() -> None:
+            self.admin.add(None)
+
+        def unknown() -> None:
+            self.admin.add(make_token(new_run_id(), "c1", "test"))
+
+        def silent() -> None:
+            self.admin.down = True
+
+        cases: dict[str, tuple[list[Any], Callable[[], None] | None]] = {
+            "untokened": ([sealed()], untokened),
+            "unknown-token": ([sealed()], unknown),
+            "witness-silent": ([sealed()], silent),
+            "heartbeat-streak": ([sealed(), np, np, np, sealed()], None),
+        }
+        for kind, (script, plan) in cases.items():
+            with self.subTest(kind=kind):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                watch = self.make_kill(script, duration=45.0)
+                if plan is not None:
+                    self.clock.at(3.0, plan)
+                self.assertEqual(watch.run(), 1)
+                self.assertIn(kind, self.kinds(watch))
+                self.assertEqual(self.docker.kill_commands(), [])
+                self.assertIs(self.kill(watch)["triggered"], False)
+
+    def test_alarm_acts_on_any_alarm(self) -> None:
+        for kind, plan in (("untokened", lambda: self.admin.add(None)),
+                           ("unknown-token", lambda: self.admin.add(
+                               make_token(new_run_id(), "c1", "test"))),
+                           ("witness-restarted", lambda: self.admin.restart())):  # fmt: skip
+            with self.subTest(kind=kind):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                watch = self.make_kill(kill_on="alarm", duration=None)
+                self.clock.at(3.0, plan)
+                self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+                self.assertEqual(self.kill(watch)["trigger"]["kind"], kind)
+
+    def test_warnings_never_act(self) -> None:
+        watch = self.make_kill([sealed(), [NOT_PROVEN, SEALED], sealed()], kill_on="alarm",
+                               untokened=WARNING, duration=25.0, host_watch="report")  # fmt: skip
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        self.assertEqual(watch.run(), 2)
+        self.assertEqual(set(self.kinds(watch)), {"untokened", "heartbeat-not-proven",
+                                                   "host-watch-blind"})  # fmt: skip
+        self.assertEqual(self.docker.kill_commands(), [])
+
+    def test_it_acts_once_however_many_alarms_one_route_gives(self) -> None:
+        watch = self.make_kill([sealed(), [LEAK, LEAK], [LEAK, LEAK]], kill_on="alarm",
+                               duration=None)  # fmt: skip
+        for moment in (3.0, 3.0, 4.0):
+            self.arrive(moment)
+        self.clock.at(4.0, lambda: self.admin.add(None))
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertEqual(len(self.kill_events(watch, "triggered")), 1)
+        self.assertEqual(len(self.kill(watch)["attempts"]), 1)
+        self.assertEqual(self.docker.verbs().count("stop"), 1)
+        self.assertGreaterEqual(self.kinds(watch).count("test-token"), 1)
+
+    def test_it_acts_before_the_on_alert_command(self) -> None:
+        seen: list[list[str]] = []
+
+        def runner(argv: list[str], payload: str, timeout: float) -> tuple[int, None]:
+            seen.append(self.docker.verbs())
+            return 0, None
+
+        watch = self.make_kill(on_alert=["notify"], duration=None)
+        watch._alert_runner = runner
+        self.arrive(3.0)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        # The command for the alarm that set it off started after the network cut and the stop.
+        self.assertEqual(seen[0], ["inspect", "disconnect", "inspect", "stop", "inspect"])
+
+    def test_it_does_not_wait_for_a_heartbeat_in_progress(self) -> None:
+        clock = self.clock
+
+        class Hung:
+            def is_alive(self) -> bool:
+                return True  # It never ends.
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            return Hung() if name == "shield-watch-heartbeat" else run_inline(work, name)
+
+        alive_at_stop: list[bool] = []
+        watch = self.make_kill(duration=None)
+        watch._spawn = spawn
+        self.docker.on_stop = lambda: alive_at_stop.append(watch._heartbeat_running())
+        self.arrive(15.0)  # The heartbeat that started at 10 is still running.
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertEqual(alive_at_stop, [True])
+        self.assertLess(self.docker.moments[0][0], 16.0)
+        self.assertLess(clock.now, 30.0)
+
+
+class KillFailureTests(KillWatchTestCase):
+    def test_a_stop_not_confirmed_alarms_at_once_and_is_tried_every_10_seconds(self) -> None:
+        watch = self.make_kill(duration=None)
+        self.docker.stop_works = False
+        self.arrive(3.0)
+        self.clock.at(25.0, lambda: setattr(self.docker, "stop_works", True))
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        kill = self.kill(watch)
+        starts = [a["seconds_after_trigger"] for a in kill["attempts"]]
+        self.assertEqual(starts, [0.0, 10.0, 20.0, 30.0])
+        self.assertEqual([a["outcome"] for a in kill["attempts"]],
+                         ["failed", "failed", "failed", "stopped"])  # fmt: skip
+        self.assertEqual(kill["outcome"], "stopped")
+        failed = "ALARM: KILL FAILED: the kill switch could not confirm that the sandbox container is "
+        first_failed = next(i for i, line in enumerate(self.lines) if line.startswith(failed))
+        stage2 = next(i for i, line in enumerate(self.lines)
+                      if line.startswith("Kill switch: Stage 2, stop: FAILED."))  # fmt: skip
+        self.assertEqual(first_failed, stage2 + 2)  # The stage, the result, then the alarm.
+        assert watch.results is not None
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch, "kill-failed")), 3)
+        self.assertEqual(watch.results["end_reason"], "killed")
+
+    def test_a_stop_never_confirmed_outlasts_the_duration_and_has_its_own_exit_code(self) -> None:
+        watch = self.make_kill(duration=20.0)
+        self.docker.silent = True
+        self.arrive(3.0)
+        self.clock.at(60.0, lambda: watch.request_stop("interrupted"))
+        self.assertEqual(watch.run(), watch_module.EXIT_KILL_NOT_CONFIRMED)
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "interrupted")
+        self.assertGreaterEqual(self.clock.now, 60.0)
+        kill = self.kill(watch)
+        self.assertEqual(kill["outcome"], "not confirmed")
+        self.assertIsNone(kill["seconds_to_stop"])
+        self.assertGreaterEqual(len(kill["attempts"]), 5)
+        self.assertTrue(any("The set duration has passed, but the kill switch has not confirmed"
+                            in line for line in self.lines))  # fmt: skip
+        self.assertTrue(any("NOT CONFIRMED when the watch ended" in line for line in self.lines))
+        page = (self.tmp / "watch.html").read_text(encoding="utf-8")
+        self.assertIn("The stop of the sandbox was NOT CONFIRMED", page)
+        self.assertNotIn("The kill switch stopped the sandbox", page)
+
+    def test_a_container_that_comes_back_is_an_alarm_and_is_stopped_again(self) -> None:
+        watch = self.make_kill(duration=None)
+        self.arrive(3.0)
+        self.clock.at(4.0, lambda: setattr(self.docker, "come_back", True))
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertIn("kill-came-back", self.kinds(watch))
+        self.assertIn("ALARM: KILL FAILED: the sandbox container was stopped, but Docker says it "
+                      "is running again. The kill switch keeps trying.", self.lines)  # fmt: skip
+        kill = self.kill(watch)
+        self.assertEqual([a["recheck"]["result"] for a in kill["attempts"]],
+                         ["came back", "stayed stopped"])  # fmt: skip
+        self.assertEqual(kill["attempts"][1]["seconds_after_trigger"], 12.0)
+
+    def test_the_host_watch_seeing_it_stopped_does_not_end_the_watch_first(self) -> None:
+        # Stopped at 4; the host watch looks at 5; the kill switch checks again at 6.
+        watch = self.make_kill(duration=None)
+        self.arrive(4.0)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "killed")
+        self.assertEqual(self.kill(watch)["attempts"][0]["recheck"]["result"], "stayed stopped")
+
+    def test_exit_codes_are_distinct(self) -> None:
+        codes = {watch_module.EXIT_CLEAR, watch_module.EXIT_ALARM, watch_module.EXIT_WARNINGS,
+                 watch_module.EXIT_SETUP_ERROR, watch_module.EXIT_KILLED,
+                 watch_module.EXIT_KILL_NOT_CONFIRMED}  # fmt: skip
+        self.assertEqual(len(codes), 6)
+        self.assertEqual((watch_module.EXIT_KILLED, watch_module.EXIT_KILL_NOT_CONFIRMED), (4, 5))
+        self.assertIn("4 the kill switch stopped the sandbox", " ".join(
+            (watch_module.__doc__ or "").split()))  # fmt: skip
+
+
+class KillDetailTests(KillWatchTestCase):
+    def test_the_times_with_a_fake_clock(self) -> None:
+        # Each of the kill switch's commands takes 0.5 seconds. The test token reached the
+        # Witness at 2.0 (its clock); the tripwire saw it, and raised the alarm, at 3.0.
+        watch = self.make_kill(docker=KillDocker(self.clock, takes=0.5), duration=None)
+        self.arrive(3.0, arrived=2.0)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        kill = self.kill(watch)
+        self.assertEqual(kill["trigger"]["time"], "2026-11-18T10:00:03.000Z")
+        self.assertEqual(kill["trigger"]["witness_time"], "2026-11-18T10:00:02.000Z")
+        # inspect, disconnect, inspect: confirmed at 4.5. Then stop, inspect: confirmed at 5.5.
+        self.assertEqual(kill["seconds_to_network_cut"], 1.5)
+        self.assertEqual(kill["seconds_to_stop"], 2.5)
+        self.assertEqual(kill["seconds_from_arrival_to_stop"], 3.5)
+        self.assertEqual(kill["stop_confirmed_at"], "2026-11-18T10:00:05.500Z")
+        commands = kill["attempts"][0]["commands"]
+        self.assertEqual([c["seconds"] for c in commands], [0.5] * 6)
+        self.assertEqual(commands[0]["command"][:2], ["docker", "inspect"])
+        self.assertIn("Kill switch: Stage 1, network cut: confirmed 1.5 seconds after the alarm. "
+                      "Docker shows no network attached. Disconnected from: demo-net.",
+                      self.lines)  # fmt: skip
+        result = self.kill_events(watch, "result")[-1]
+        self.assertEqual((result["outcome"], result["seconds_to_stop"]), ("stopped", 2.5))
+
+    def test_a_host_network_skips_the_cut(self) -> None:
+        watch = self.make_kill(docker=KillDocker(self.clock, mode="host"), duration=None)
+        self.arrive(3.0)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertNotIn("disconnect", self.docker.verbs())
+        kill = self.kill(watch)
+        self.assertEqual(kill["network_cut"], "not possible")
+        self.assertIsNone(kill["seconds_to_network_cut"])
+
+    def test_the_kill_switch_runs_nothing_inside_the_sandbox_and_removes_nothing(self) -> None:
+        watch = self.make_kill(duration=None)
+        self.arrive(3.0)
+        watch.run()
+        for call in self.docker.calls:
+            self.assertNotIn("exec", call)
+            for word in ("rm", "prune", "--rm", "run", "restart"):
+                self.assertNotIn(word, call)
+            target = call[-1]
+            self.assertIn(target, ("box", KILL_ID), call)
+
+    def test_the_results_have_a_kill_section_and_the_same_schema_version(self) -> None:
+        watch = self.make_kill(duration=None, kill_grace=3, kill_retry=7.0)
+        self.arrive(3.0)
+        watch.run()
+        text = (self.tmp / "watch.json").read_text(encoding="utf-8")
+        results = json.loads(text)
+        self.assertEqual(results["schema_version"], 1)
+        kill = results["kill"]
+        for key in ("mode", "container", "container_id", "triggered", "trigger", "outcome",
+                    "network_cut", "seconds_to_network_cut", "seconds_to_stop",
+                    "seconds_from_arrival_to_stop", "attempts", "grace_seconds", "retry_seconds"):  # fmt: skip
+            self.assertIn(key, kill)
+        self.assertEqual((kill["grace_seconds"], kill["retry_seconds"]), (3, 7.0))
+        self.assertEqual(results["settings"]["kill_on"], "leak")
+        self.assertIn(["docker", "stop", "-t", "3", "--", KILL_ID],
+                      [c["command"] for c in kill["attempts"][0]["commands"]])  # fmt: skip
+        self.assertEqual(render_html(results).count("<h2>Kill switch</h2>"), 1)
+
+
+class KillSettingTests(KillWatchTestCase):
+    def test_the_kill_switch_needs_a_container(self) -> None:
+        with self.assertRaisesRegex(ValueError, "needs --container"):
+            WatchSettings(kill_on="leak").validate()
+        for bad in ({"kill_on": "always", "container": "box"},
+                    {"kill_grace": 2.5, "container": "box"}, {"kill_grace": -1, "container": "box"},
+                    {"kill_retry": 0.0, "container": "box"}, {"kill_grace": 5}):  # fmt: skip
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                WatchSettings(**bad).validate()
+        WatchSettings(kill_on="alarm", container="box").validate()
+
+    def test_the_command_line_refuses_kill_on_without_a_container(self) -> None:
+        base = ["--witness-host", "192.0.2.1", "--sandbox-exec", "env",
+                "--admin-secret-file", str(self.tmp / "none")]  # fmt: skip
+        for extra, words in ((["--kill-on", "leak"], "needs --container"),
+                             (["--kill-on", "maybe"], "invalid choice"),
+                             (["--container", "box", "--kill-grace", "1.5"], "invalid int"),
+                             (["--container=-rf", "--kill-on", "leak"], "container")):  # fmt: skip
+            with self.subTest(extra=extra):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(base + extra), 3)
+                self.assertIn(words, err.getvalue())
+
+
+class KillGateTests(KillWatchTestCase):
+    def test_watch_anyway_on_a_leaking_gate_says_it_will_act_then_acts(self) -> None:
+        watch = self.make_kill([[LEAK, SEALED], sealed()], watch_anyway=True, duration=None)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        said = next(i for i, line in enumerate(self.lines)
+                    if line.startswith("The kill switch is on (--kill-on leak), so this alarm cuts "
+                                       "the network of the container box and stops it now."))  # fmt: skip
+        acted = next(i for i, line in enumerate(self.lines)
+                     if line.startswith("Kill switch: Triggered by the alarm: The watch was "
+                                        "started although"))  # fmt: skip
+        self.assertLess(said, acted)
+        self.assertEqual(self.kill(watch)["trigger"]["kind"], "gate-not-passed")
+        self.assertEqual(self.controller.calls[1:], [])  # Stopped before any heartbeat.
+
+    def test_watch_anyway_on_a_gate_that_is_not_proof_follows_the_level(self) -> None:
+        np = [NOT_PROVEN, SEALED]
+        watch = self.make_kill([np, sealed()], watch_anyway=True, duration=15.0)
+        self.assertEqual(watch.run(), 1)
+        self.assertIn("The kill switch is on (--kill-on leak), but the gate found no proof of a "
+                      "route out, so it does not act on this alarm.", self.lines)  # fmt: skip
+        self.assertEqual(self.docker.kill_commands(), [])
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        self.lines.clear()
+        watch = self.make_kill([np, sealed()], watch_anyway=True, kill_on="alarm", duration=None)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertEqual(self.kill(watch)["trigger"]["kind"], "gate-not-passed")
+
+    def test_a_gate_that_does_not_pass_never_kills_without_watch_anyway(self) -> None:
+        watch = self.make_kill([[LEAK, SEALED]], kill_on="alarm")
+        self.assertEqual(watch.run(), 1)  # The Controller's code for the gate.
+        self.assertEqual(self.docker.kill_commands(), [])
+        self.assertIn("The kill switch does not act, because the watch does not start.", self.lines)
+
+    def test_an_alarm_during_the_gate_acts_once_the_gate_is_done(self) -> None:
+        clock = self.clock
+
+        class GateUntil:
+            def __init__(self, until: float) -> None:
+                self.until = until
+
+            def is_alive(self) -> bool:
+                return clock.now < self.until
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name == "shield-watch-gate":
+                work()
+                return GateUntil(5.0)  # The gate takes until 5, and the tripwire ticks meanwhile.
+            return run_inline(work, name)
+
+        watch = self.make_kill(duration=None)
+        watch._spawn = spawn
+        self.arrive(2.0)  # The gate's own test token arrives while the gate runs.
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertEqual(self.kinds(watch)[0], "test-token")
+        self.assertGreaterEqual(self.docker.moments[0][0], 5.0)  # Not before the gate was done.
+        self.assertIn("Kill switch: an alarm raised while the gate ran meets its trigger, so it "
+                      "acts now.", self.lines)  # fmt: skip
+        self.assertEqual(self.kill(watch)["trigger"]["time"], "2026-11-18T10:00:02.000Z")
+
+
+class KillByHandTests(KillWatchTestCase):
+    def test_sigusr1_sets_it_off_by_hand_even_when_off(self) -> None:
+        watch = self.make_kill(kill_on="off", duration=None)
+        previous = install_signal_handlers(watch)
+        try:
+            self.clock.at(12.0, lambda: signal.raise_signal(signal.SIGUSR1))
+            self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        finally:
+            restore_signal_handlers(previous)
+        kill = self.kill(watch)
+        self.assertEqual(kill["trigger"]["by"], "hand")
+        self.assertEqual(kill["mode"], "off")
+        self.assertTrue(any(line.startswith("Kill switch: off. To use it by hand, send SIGUSR1")
+                            for line in self.lines))  # fmt: skip
+        self.assertTrue(any("after it was triggered by hand" in line for line in self.lines))
+        self.assertIs(signal.getsignal(signal.SIGUSR1), previous[signal.SIGUSR1])
+
+    def test_sigusr1_without_a_container_stops_nothing_and_the_watch_carries_on(self) -> None:
+        watch = self.make(duration=15.0)
+        previous = install_signal_handlers(watch)
+        try:
+            self.clock.at(3.0, lambda: signal.raise_signal(signal.SIGUSR1))
+            self.assertEqual(watch.run(), 0)
+        finally:
+            restore_signal_handlers(previous)
+        text = "SIGUSR1 was received, but the kill switch needs --container, so nothing was stopped."
+        self.assertIn(f"Kill switch: {text}", self.lines)
+        assert watch.results is not None
+        self.assertIn(text, [e.get("text") for e in watch.results["timeline"]])
+        self.assertEqual(watch.results["end_reason"], "duration")
+
+    def test_by_hand_during_the_gate_stops_it_and_the_watch_never_starts_watching(self) -> None:
+        clock = self.clock
+
+        class GateUntil:
+            def is_alive(self) -> bool:
+                return clock.now < 10.0
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name == "shield-watch-gate":
+                work()
+                return GateUntil()
+            return run_inline(work, name)
+
+        watch = self.make_kill(kill_on="off", duration=None)
+        watch._spawn = spawn
+        self.clock.at(2.0, watch.request_kill)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertEqual(self.docker.moments[0][0], 2.0)  # At once, not after the gate.
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "killed")
+        self.assertEqual(watch.results["totals"]["heartbeats"], 0)
+        self.assertFalse(any(line.startswith("Watching.") for line in self.lines))
+        self.assertEqual(len(self.controller.calls), 1)  # The gate only.
+
+    def test_by_hand_while_failing_tries_again_at_once(self) -> None:
+        watch = self.make_kill(duration=None)
+        self.docker.stop_works = False
+        self.arrive(3.0)
+
+        def fix_and_ask() -> None:
+            self.docker.stop_works = True
+            watch.request_kill()
+
+        self.clock.at(5.0, fix_and_ask)  # Before the retry due at 13.
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        attempts = self.kill(watch)["attempts"]
+        self.assertEqual([a["why"] for a in attempts], ["first", "by hand"])
+        self.assertEqual(attempts[1]["seconds_after_trigger"], 2.0)
+
+
 class SharedSettingsTests(unittest.TestCase):
     def test_the_watch_takes_the_controllers_settings_from_the_same_parser_code(self) -> None:
         from shield import controller
