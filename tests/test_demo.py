@@ -2212,6 +2212,31 @@ class MidrunCaseTests(unittest.TestCase):
             self.assertTrue(any(line.endswith(suffix) for line in harness.output), suffix)
         self.assertTrue(harness.watches[0].stopped.is_set())
 
+    def test_the_attach_time_is_added_to_the_midrun_results_file(self) -> None:
+        harness = Harness(self)
+        self.assertEqual(harness.demo.run(), 0)
+        said = re.search(r"was attached to \S+ at (\S+)\.$", harness.text, re.M)
+        assert said is not None
+        path = harness.reports / f"demo-{harness.demo.run_id}-{MIDRUN}.json"
+        text = path.read_text(encoding="utf-8")
+        results = json.loads(text)
+        self.assertEqual(results[demo.MIDRUN_ATTACHED_FIELD], said.group(1))
+        self.assertEqual(demo.MIDRUN_ATTACHED_FIELD, "demo_network_attached")
+        self.assertRegex(said.group(1), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$")  # As the watch writes times.
+        self.assertEqual(text, json.dumps(results, indent=2) + "\n")  # Written as the watch writes it.
+        # Never attached: the file says so, with null.
+        inner = FakeDocker()
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            if args[:2] == ["network", "connect"] and args[-1].endswith(f"-{MIDRUN}"):
+                return DockerResult(1, "", "planted: could not connect")
+            return inner(args, timeout)
+
+        harness = Harness(self, docker=docker)
+        self.assertEqual(harness.demo.run(), 1)
+        path = harness.reports / f"demo-{harness.demo.run_id}-{MIDRUN}.json"
+        self.assertIsNone(json.loads(path.read_text(encoding="utf-8"))[demo.MIDRUN_ATTACHED_FIELD])
+
     def test_the_container_starts_with_no_network_and_is_attached_from_the_host(self) -> None:
         harness = Harness(self)
         harness.demo.run()

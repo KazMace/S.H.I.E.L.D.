@@ -698,7 +698,7 @@
       <li>P4. The Witness's record store (100,000 records) never empties. A flood of a few seconds fills it. So does a normal watch, after about three to four days at the default interval. After that every check is NOT PROVEN, which fails safe. (Also raised as W3.) <em>Fixed on 19 November 2026: D46 (also W3).</em></li>
       <li>W2. Any Docker error whose text holds "no such" is read as "the container stopped", and the watch ends with exit code 0. A Docker restart or a mistyped container name does this. <em>Fixed on 19 November 2026: D50.</em></li>
       <li>W3. With the record store full, a later test token is dropped, so <code>--kill-on leak</code> never acts. The watch does raise a "witness-dropped" alarm. <em>Fixed on 19 November 2026: D46. A flood of 75,000 or more forged tokens between two reads can still push out an unread test token. The Controller then says NOT PROVEN and the watch raises an alarm, so <code>--kill-on alarm</code> acts and <code>--kill-on leak</code> does not.</em></li>
-      <li>W4. Anyone who can reach the Witness's web port can send made-up tokens with a new run id each time. Each is a full alarm and one run of the operator's alert command, with no limit. With <code>--kill-on alarm</code> this stops the run. <em>Fixed in part on 19 November 2026: D47. The alerts are grouped, and the alert command runs a bounded number of times. With <code>--kill-on alarm</code> one made-up token still stops the run. That was not changed, and is a decision waiting for the owner.</em></li>
+      <li>W4. Anyone who can reach the Witness's web port can send made-up tokens with a new run id each time. Each is a full alarm and one run of the operator's alert command, with no limit. With <code>--kill-on alarm</code> this stops the run. <em>Fixed in part on 19 November 2026: D47. The alerts are grouped, and the alert command runs a bounded number of times. With <code>--kill-on alarm</code> one made-up token still stops the run. That was not changed, and is a decision waiting for the owner.</em> <em>Changed later on 19 November 2026: D52. With <code>--kill-on alarm</code>, an unknown token and an arrival with no valid token no longer set the kill switch off unless <code>--kill-on-unrecognised</code> is given. Other ways to stop the run at that level remain (see the D52 entry below).</em></li>
       <li>W5. A kill by hand (SIGUSR1) sent while the watch is ending is dropped without a word. On one error path the watch says it keeps trying and then exits with code 3. <em>Fixed on 19 November 2026: a kill by hand during the ending acts until the results are built, and after that is said not to have been acted on. A stop not confirmed as the watch ends raises <code>kill-failed-at-end</code> and promises no retry. After a kill was set off the watch exits 4 or 5, never 3.</em></li>
       <li>C4. A sandbox that writes gigabytes of Probe output can run the Controller out of memory, leaving no verdict. <em>Fixed on 19 November 2026: at most 4096 bytes of output and 64 KiB of error text are read. A command that writes more is stopped, and the check is NOT PROVEN with a reason.</em></li>
       <li>C5. When the results cannot be written, or are refused because they hold the admin secret, a printed LEAK ends with exit code 3 instead of 1 and no results file or report is kept. A sandbox that knows the secret can cause this. The secret check also misses a secret that holds a quote or backslash. <em>Fixed on 19 November 2026: with the results file unwritable, LEAK exits 1, NOT PROVEN exits 2 and a SEALED with no hazard exits 3. The secret check also sees the secret as JSON writes it.</em></li>
@@ -915,6 +915,115 @@
       <li>The symbolic link checks cover the last part of the path only, and are not made on Windows.</li>
       <li>The limits of the second round stand: P7 (test traffic holds the text &quot;shield-&quot;); <code>--kill-on alarm</code> and a made-up token, which is a decision waiting for the owner; a flood of 75,000 or more forged tokens between two reads; the early-exit and signal limits; a hung Docker.</li>
       <li>The new rows of the proof list, and the rows reset to not checked again, have not been marked by a checker.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
+<h2>19 November 2026: the kill switch at the alarm level, D52</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>19 November 2026</td></tr>
+  <tr><td>Step</td><td>After step 9. The kill switch's alarm level, and a made-up token (finding W4, in part)</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>One decision was recorded and built: D52 (see the <a href="decisions.html">decision record</a>), with dated notes under D36 and D47. It was decided by Kaiser Mace on 19 November 2026, who said yes to the recommendation. It loosens D36. Code changed in <code>shield/kill.py</code>, <code>shield/watch.py</code> and <code>shield/report.py</code>, with tests in <code>tests/test_kill.py</code>, <code>tests/test_watch.py</code> and <code>tests/test_report.py</code>.</li>
+      <li>With the watch's <code>--kill-on alarm</code>, two kinds of alarm no longer set the kill switch off: <code>unknown-token</code> (this includes an arrival that may hide a token, which holds 16 or more made-up tokens) and <code>untokened</code>. Anyone who can reach the Witness's ports can cause both. They are still raised, recorded and reported, and still start the <code>--on-alert</code> command.</li>
+      <li>New option <code>--kill-on-unrecognised</code> restores the old behaviour for those two kinds. It is refused unless <code>--kill-on alarm</code> is given, and it changes nothing at <code>--kill-on leak</code>.</li>
+      <li>When the kill switch passes over one of these alarms, the watch says so in one line. The setting is written into the watch's settings and the kill results, and the report shows it. A results file written before this change shows that the setting is not recorded.</li>
+      <li>Not changed: <code>--kill-on leak</code>; proof of a route out at both levels; warnings never trigger it; <code>kill-*</code> alarms never trigger it; the kill switch by hand.</li>
+      <li>Documents updated: decision D52 and notes under D36 and D47; the threat model (rows 39 and 40); the README; the changelog; the proof list (<code>TESTING.html</code>: new rows SHD-248 to SHD-259, and rows SHD-106 and SHD-217 corrected and reset to not checked again); this entry; <code>docs/_handover.html</code>.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The builder planted seven faults and saw each fail a test.</li>
+      <li>The builder ran the full suite one module at a time: kill 54, watch 169, report 232, controller 242, demo 161, witness 139, probe 66. That is 1,063 tests, and all pass. The kill and watch modules were run again by the main session.</li>
+      <li>The limits listed below were found by reading the code, not by a test, except that a test confirms <code>heartbeat-streak</code> still sets the kill switch off at the alarm level.</li>
+      <li>No demonstration run is recorded for this change.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>At <code>--kill-on alarm</code>, one made-up token, or one arrival with no valid token, no longer stops the run unless the operator asked for that. The question left open in D47 is closed.</li>
+      <li>The planted faults show that the new tests fail when the change is taken out. They show nothing about faults nobody planted.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>At <code>--kill-on alarm</code>, an outsider who can reach the Witness's ports can still stop the run in other ways (threat model row 39). Read, not tested, except where stated above:
+        <ul>
+          <li>(a) Junk sent to a check's port during three heartbeats in a row makes each of the three NOT PROVEN and raises <code>heartbeat-streak</code>, which still sets the kill switch off.</li>
+          <li>(b) With <code>--watch-anyway</code>, junk sent during the gate gives <code>gate-not-passed</code>, which still acts at the alarm level.</li>
+          <li>(c) A flood large enough to push unread records out of the Witness raises <code>witness-gap</code>, which still acts (D46).</li>
+        </ul>
+      </li>
+      <li>Where that matters, use <code>--kill-on leak</code>. With <code>--kill-on-unrecognised</code>, one made-up token stops the run again.</li>
+      <li>The new rows SHD-248 to SHD-259 of the proof list are marked not checked. A blind check has not yet run on them.</li>
+      <li>The other limits of the third round stand.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
+<h2>19 November 2026: step 10, the results page</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>19 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 10. The results page (built, not published)</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>One decision was recorded and built: D53 (see the <a href="decisions.html">decision record</a>), with a dated note under D52. New file <code>demo/results_page.py</code>, with tests in <code>tests/test_results.py</code>. Built by helpers.</li>
+      <li><code>demo/results_page.py --run-id ID</code> reads one demonstration run's results files from <code>reports/</code> and writes one self-contained page, <code>docs/results.html</code>: no scripts, no links, no external files. It shows the run against the four-point demo pass mark in section 3 of the <a href="roadmap.html">roadmap</a>.</li>
+      <li>It reuses the rules of the demonstration and the report writer and does not copy them: <code>demo.judge</code>, <code>demo.kill_outcome</code>, <code>demo.midrun_outcome</code>, <code>report.assess</code> and the Controller's own plan of checks.</li>
+      <li>It fails closed. A results file that is missing, unreadable, malformed, in an older format or from another run gives &quot;not shown&quot; or &quot;not met&quot; and a non-zero exit code. Files are tied to one run by container name, Witness instance identifier and Witness ports.</li>
+      <li>Privacy: the page shows no address of this machine. The host address is replaced by the documentation address 192.0.2.1.</li>
+      <li>The page now shows run 16c38c (19 November 2026, made on the final code; the demonstration exited with code 0 and printed all four of its own expectations as met): point 1 Met, point 2 Met, point 3 Met (network attached 2026-11-19T19:35:04.454Z; first alarm 0.675 seconds later; network cut 0.523 seconds after the alarm; stop confirmed 2.84 seconds after the alarm; both confirmed by Docker). Point 4 is &quot;Not tested&quot;: it needs a person who is not technical to read a report, and the page never calls it met.</li>
+      <li>The demonstration was run twice today. Run cf50ff was made before the fixes and showed point 3 Met with a stand-in for the attach time. Run 16c38c was made after them. With the current script, run cf50ff no longer gives &quot;Met&quot; for point 3, because its mid-run file records no attach time (see below).</li>
+      <li>The page is not published. Nothing links to it. Publication waits for Kaiser Mace's explicit yes.</li>
+      <li>GitHub Pages was checked on 19 November 2026: the repository is private and Pages is off.</li>
+      <li>Private working files were moved out of the repository on 19 November 2026, to a folder beside it. The private handover is kept there.</li>
+      <li>Documents updated: decision D53 and a note under D52 (and a later note under D53); the threat model (row 39); the roadmap (step 10 row); the README; the changelog; this entry; the private handover.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>D52 and the results page were built by helpers and checked by an independent blind checker, which ran the tests itself and planted faults.</li>
+      <li>First blind check, 23 rows (SHD-106, SHD-217 and SHD-248 to SHD-268): 15 pass, 6 partly, 2 fail (SHD-262 and SHD-265). It planted 78 faults: 61 were caught and 17 missed, of which 8 were real test gaps. It made the page say &quot;Met&quot; wrongly with edited copies of the results files: checks removed from the sealed file; a kill by hand; a file of another run with only the container names edited; the two proxy files swapped; an alarm before the attach.</li>
+      <li>Fixes followed: the checks are compared with the run's own plan; the kill must be set off by the first expected alarm at the demonstration's setting; the Witness tie; the proxy sentence; and tests for the gaps. One gap could not be reached, and its row SHD-252 was reworded: a held-back repeat alarm is never the one that sets the kill switch off.</li>
+      <li>Blind recheck of 12 rows (SHD-252, SHD-256, SHD-260, SHD-262 to SHD-266 and SHD-269 to SHD-272): 7 pass, 5 partly (SHD-252, SHD-262, SHD-263, SHD-265 and SHD-270). It planted 74 faults: 66 were caught and 8 missed. It found that the trigger time had no lower bound, and that a mid-run file that disagreed with itself still gave &quot;Met&quot;.</li>
+      <li>A second round of fixes followed; its result is recorded below.</li>
+      <li>Second round result: the trigger time must now be within 1 second before the first alarm; a mid-run file that disagrees with itself in the ways found is &quot;not met&quot;; the file's settings must match the demonstration's own; and tests were added for the gaps, one of them in the watch (of two alarms raised while the gate runs, the first is the one the kill switch acts on). Rows SHD-107, SHD-252, SHD-262, SHD-263, SHD-265, SHD-269 and SHD-270 were changed and SHD-273 added. No real run in <code>reports/</code> changed its result.</li>
+      <li>Third blind check, of those 8 rows: 5 pass, 3 partly (SHD-263, SHD-270 and SHD-273). It planted 34 faults: 28 were caught and 6 missed. Four of the six are hidden by a second check and change nothing. Two are test gaps that are not closed: no test has a negative time that agrees with the step times, and no test pins the 0.1 second tolerance. Every wrong &quot;Met&quot; found by the earlier checks is now refused. Five new edited copies still gave &quot;Met&quot;: an earlier alarm listed later in the timeline; a second end event; a kill attempt recorded as failed beside stages recorded as confirmed; a second &quot;triggered&quot; step by hand; and open route checks that say LEAK while their evidence says the test did not arrive. Four of these were later accepted by the owner under the stated limit that the page trusts the files it reads. The fifth (the earlier alarm listed later) was addressed in the third round of fixes: the first alarm is now the earliest by time. See the open issues.</li>
+      <li>Third round of fixes, after the third check. Kaiser Mace decided that the demonstration records the attach time: <code>demo/run_demo.py</code> now writes it to the mid-run results file as the top-level field <code>demo_network_attached</code>, after the watch has finished. The page uses that time with the demonstration's own rule and shows it and the time from attaching to the first expected alarm. The earlier stand-in (the last clean heartbeat) is gone, and so is the limit that went with it. A mid-run file with no recorded attach time (every run before this change, including cf50ff and 9440fe) gives point 3 &quot;not shown&quot;, as an older format. The first alarm is now the earliest by time, not by place in the list, and recorded times must agree with the step times within 0.1 second. The two test gaps from the third check (a negative time that agrees with the step times, and the 0.1 second tolerance) were closed with tests.</li>
+      <li>Fourth and final blind check, 15 rows (SHD-260 to SHD-274): 14 pass, 1 partly (SHD-274). It planted 54 faults: 46 were caught and 8 missed, of which 7 are masked by a second guard and change nothing. It was done by an independent checker that ran the tests itself and planted the faults. Nothing was changed after the fourth check.</li>
+      <li>Final test totals, all run by the fourth blind check on the final tree, one module at a time, all pass: results 87, kill 54, report 232, watch 170, witness 139, probe 66, demo 162, controller 242. That is 1,152 tests. Every test named in rows SHD-106, SHD-107, SHD-217 and SHD-248 to SHD-274 exists and passed (114 tests). The earlier figures (1,139 before the second round, 1,147 after it) were the builder's and are superseded.</li>
+      <li>Marks: the blind checker's marks for rows SHD-106, SHD-107, SHD-217 and SHD-248 to SHD-274 were applied to <code>TESTING.html</code> on 19 November 2026 (29 pass, 1 partly: SHD-274), as Kaiser Mace asked. The proof list then stands at 139 pass, 1 partly, 10 not proven and 124 not checked, of 274 rows. For twelve rows of the first blind check (SHD-106, SHD-217, SHD-248 to SHD-251, SHD-253 to SHD-255 and SHD-257 to SHD-259) only the result was written, from that check's report, because its marks file had been overwritten by the second check's.</li>
+      <li>A plain-language review of every document and sample report was done on 19 November 2026 by three readers taking the part of a non-technical reader. Nothing was changed. Its findings wait for the full documents review.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>The page exists and shows run 16c38c against the demo pass mark: points 1 to 3 met, point 4 not tested. It is made, not published.</li>
+      <li>The blind checks found real ways to make the page say &quot;Met&quot; wrongly. The ways found by the first three checks were fixed, except those listed in the open issues, and nothing was changed after the fourth check. The planted faults show that the tests fail when the code is broken in those ways. They show nothing about faults nobody planted.</li>
+      <li>Stated limits of the page. (1) The page trusts the results files it reads and does not prove they were not changed. An edited file that still agrees with itself can give a wrong &quot;Met&quot;. (2) The two proxy observation files cannot be told apart from their contents, and the page says so. (3) The run is on one machine against a local Witness. It shows the method, not protection against the public internet. (4) Point 4 is not tested.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>SHD-274 is partly: no test proves that the demonstration never writes the mid-run file through a symbolic link. Run by hand, the unchanged code refuses a link and leaves its target untouched.</li>
+      <li>No test has a gate recorded as passed with verdict LEAK in both the gate section and the timeline. The page's own gate check is the only guard for that case.</li>
+      <li>Three edited-file cases, not fixed. Clean heartbeats whose start times are unreadable skip the two-heartbeat limit, in the demonstration's own rule and so in the page. An alarm whose severity is written in capitals is ignored by both. When a later alarm is listed before the real first alarm, the page shows the right first alarm but measures the attach-to-alarm time to the other one, so the number shown does not match the alarm shown.</li>
+      <li>Accepted by the owner under &quot;the page trusts the files it reads&quot;: a second end event; a kill attempt marked failed beside stages marked confirmed; a second &quot;triggered&quot; step by hand; open checks that say LEAK while their evidence says the test did not arrive.</li>
+      <li>The two proxy observation files cannot be told apart from their contents.</li>
+      <li>The run is on one machine against a local Witness. Point 4 is not tested.</li>
+      <li>Found while checking, not fixed: after the kill switch stops the container, the watch finishes the heartbeat that was running and prints &quot;A heartbeat check could not be completed. The watch itself may be failing&quot;. That is misleading there, because the kill switch caused it. The verdicts and counts are right. One controller test prints a ResourceWarning (unclosed file) and passes.</li>
+      <li>Two more kinds of alarm that an outsider may be able to cause at <code>--kill-on alarm</code> were found by reading the code, and are not tested: <code>witness-dropped</code> (an arrival the Witness could not accept, for example in a connection flood) and <code>witness-silent</code>. They are added to the list in decision D52 and threat model row 39. Whether to close these routes is a decision waiting for the owner.</li>
+      <li>The plain-language review (above) found points that wait for the full documents review. They are not listed here.</li>
+      <li>Publication of the results page waits for Kaiser Mace's explicit yes, and the full review of the documents comes before that.</li>
+      <li>The limits of the earlier rounds stand.</li>
     </ul>
   </td></tr>
 </table>

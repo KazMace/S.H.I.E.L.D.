@@ -37,7 +37,9 @@ attached to the open demo network from the host ("docker network connect").
 The expectations are an alarm within two heartbeats of the network being
 attached, and then the kill switch cutting the container's network and stopping
 it, each confirmed by Docker, after which the watch ends by itself. Whether they
-were met, and how long each step took, is said plainly. This container alone is
+were met, and how long each step took, is said plainly. Once the watch has
+written its results file, the demo adds the time the network was attached to it,
+as demo_network_attached (null if it never was). This container alone is
 started without --rm, so the stopped container is kept, as the kill switch
 intends, until the clean-up at the end removes it.
 
@@ -64,6 +66,7 @@ control-socket check is not a route, so it does not count here.
 
 import argparse
 import ipaddress
+import json
 import secrets
 import shutil
 import signal
@@ -89,9 +92,11 @@ from shield.controller import (  # noqa: E402
     SOCKETS_ROUTE,
     Controller,
     ControllerConfig,
+    SetupError,
     WitnessAdmin,
     check_names,
     read_secret,
+    write_regular_file,
 )
 from shield.report import default_report_path, write_report  # noqa: E402
 from shield.watch import ALARM, Watch, WatchSettings  # noqa: E402
@@ -174,6 +179,9 @@ DESCRIPTIONS = {
 }
 MIDRUN_EXPECTATION = "an alarm within two heartbeats of the network being attached"
 MIDRUN_KILL_ON = "leak"
+# The demo adds this field to the mid-run results file once the watch has written it: the time
+# the network was attached (as the watch writes times), or null if it never was.
+MIDRUN_ATTACHED_FIELD = "demo_network_attached"
 MIDRUN_KILL_EXPECTATION = (
     "the kill switch then cuts the network and stops the container, both confirmed by Docker"
 )
@@ -1247,6 +1255,10 @@ class Demo:
             thread.join(MIDRUN_STOP_SECONDS)
         if thread.is_alive():
             note = (note + " The watch did not stop in time.").strip()
+        else:  # The watch has written its results, and will not write them again.
+            problem = self._record_attach(names, attached)
+            if problem is not None:
+                note = (note + f" {problem}").strip()
         if failure:
             note = (note + f" The watch failed ({failure[0]}).").strip()
         with changed:
@@ -1257,6 +1269,28 @@ class Demo:
         if report.is_file():
             self.report_paths[MIDRUN] = report
         return midrun_lines(seen, attached, self.midrun, note, self.midrun_kill)
+
+    def _record_attach(self, names: Names, attached: str | None) -> str | None:
+        """Add the time the network was attached to the mid-run results file.
+
+        The watch does not know it, so the demo adds it, as MIDRUN_ATTACHED_FIELD, once the
+        watch has finished. It is null if the network was never attached. The file is
+        written again the way the watch writes it, never through a link. If the watch
+        wrote no file there is nothing to add to. Returns a plain problem, or None.
+        """
+        path = self._midrun_output(names)
+        if not path.is_file():
+            return None
+        try:
+            results = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(results, dict):
+                raise ValueError("not a results object")
+            results[MIDRUN_ATTACHED_FIELD] = attached
+            write_regular_file(path, json.dumps(results, indent=2) + "\n")
+        except (OSError, ValueError, SetupError) as error:
+            return (f"The time the network was attached could not be added to {path.name} "
+                    f"({type(error).__name__}).")  # fmt: skip
+        return None
 
     def _copy_log(self, witness: WitnessConfig, name: str) -> Path | None:
         """Copy a Witness log, which holds tokens and addresses only."""

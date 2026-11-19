@@ -60,12 +60,6 @@ Thumbs.db
 desktop.ini
 *:Zone.Identifier
 
-# Working copy of the fact sheet (not for publishing)
-docs/_factsheet.txt
-
 # Generated run reports are not committed
 # (reports are written by the tool at run time)
 reports/
-docs/_design-internal.html
-docs/_handover.html
-docs/_bluedot-seed-draft.html

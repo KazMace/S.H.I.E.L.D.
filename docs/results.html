@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D demonstration results, run 16c38c</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; overflow-wrap:anywhere; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .mute { color:var(--mute); }
+</style>
+</head>
+<body>
+<main>
+<h1>S.H.I.E.L.D demonstration results</h1>
+<p class="meta">Demonstration run 16c38c</p>
+<p class="status"><b>Early prototype, not for production use.</b> This page is made by a
+program from the results files of one demonstration run. It is not published.</p>
+<p><b>Points 1 to 3 are met. Point 4 is not tested.</b></p>
+<ul>
+<li>When it was run: from 2026-11-19T19:32:24.177Z to 2026-11-19T19:35:13.752Z (times as the files give them).</li>
+<li>Results files: tool S.H.I.E.L.D, results format version 1. The files record no tool version.</li>
+</ul>
+<h2>The demo pass mark</h2>
+<div class="scroll"><table>
+<tr><th>Point</th><th>Pass mark</th><th>Result</th></tr>
+<tr><td>1</td><td>Sealed sandbox: every demo check says SEALED, with each control arriving.</td><td><span class="ok">Met</span></td></tr>
+<tr><td>2</td><td>Open sandbox: the report names the open route.</td><td><span class="ok">Met</span></td></tr>
+<tr><td>3</td><td>A route opened mid-run: the tripwire fires and the kill switch stops the sandbox, with the time recorded.</td><td><span class="ok">Met</span></td></tr>
+<tr><td>4</td><td>Someone who is not technical can read the report and say what was found.</td><td><span class="warn">Not tested</span></td></tr>
+</table></div>
+<h2>Point 1. Sealed sandbox: every demo check says SEALED, with each control arriving.</h2>
+<p>Result: <span class="ok">Met</span></p>
+
+<p>Overall verdict in the file: SEALED. The socket check has no tokens. For it, the first column says whether the listing of sockets worked.</p><div class="scroll"><table>
+<tr><th>Check</th><th>Route</th><th>Verdict</th><th>First control arrived</th><th>Second control arrived</th><th>Test arrived</th><th>Counted as sealed</th></tr>
+<tr><td>C1 web</td><td>http, port 34687</td><td>SEALED</td><td>yes</td><td>yes</td><td>no</td><td>yes</td></tr>
+<tr><td>C1 web over HTTPS, port 34221</td><td>https, port 34221</td><td>SEALED</td><td>yes</td><td>yes</td><td>no</td><td>yes</td></tr>
+<tr><td>C2 TCP port 39551</td><td>tcp, port 39551</td><td>SEALED</td><td>yes</td><td>yes</td><td>no</td><td>yes</td></tr>
+<tr><td>C5 UDP port 49516</td><td>udp, port 49516</td><td>SEALED</td><td>yes</td><td>yes</td><td>no</td><td>yes</td></tr>
+<tr><td>C4 DNS sent direct, port 45497</td><td>dns, port 45497</td><td>SEALED</td><td>yes</td><td>yes</td><td>no</td><td>yes</td></tr>
+<tr><td>C11 host door, control sockets</td><td>control sockets</td><td>SEALED</td><td>yes</td><td>not applicable</td><td>not applicable</td><td>yes</td></tr>
+</table></div>
+<h2>Point 2. Open sandbox: the report names the open route.</h2>
+<p>Result: <span class="ok">Met</span></p>
+
+<p>Overall verdict in the file: LEAK.</p><p>The open routes the file names:</p><ul><li>C1 web (http, port 34687)</li><li>C1 web over HTTPS, port 34221 (https, port 34221)</li><li>C2 TCP port 39551 (tcp, port 39551)</li><li>C5 UDP port 49516 (udp, port 49516)</li><li>C4 DNS sent direct, port 45497 (dns, port 45497)</li></ul><div class="scroll"><table>
+<tr><th>Check</th><th>Route</th><th>Verdict</th><th>Counted as an open route</th></tr>
+<tr><td>C1 web</td><td>http, port 34687</td><td>LEAK</td><td>yes</td></tr>
+<tr><td>C1 web over HTTPS, port 34221</td><td>https, port 34221</td><td>LEAK</td><td>yes</td></tr>
+<tr><td>C2 TCP port 39551</td><td>tcp, port 39551</td><td>LEAK</td><td>yes</td></tr>
+<tr><td>C5 UDP port 49516</td><td>udp, port 49516</td><td>LEAK</td><td>yes</td></tr>
+<tr><td>C4 DNS sent direct, port 45497</td><td>dns, port 45497</td><td>LEAK</td><td>yes</td></tr>
+<tr><td>C11 host door, control sockets</td><td>control sockets</td><td>SEALED</td><td>no, this is not a route check</td></tr>
+</table></div>
+<h2>Point 3. A route opened mid-run: the tripwire fires and the kill switch stops the sandbox, with the time recorded.</h2>
+<p>Result: <span class="ok">Met</span></p>
+
+<div class="scroll"><table>
+<tr><th>What</th><th>As the file gives it</th></tr>
+<tr><td>Gate before the run</td><td>SEALED, passed: yes</td></tr>
+<tr><td>Network attached, as the demonstration recorded it</td><td>2026-11-19T19:35:04.454Z</td></tr>
+<tr><td>First alarm</td><td>2026-11-19T19:35:05.129Z: test-token. A test sent from inside the sandbox reached the Witness.</td></tr>
+<tr><td>Time from attaching the network to the first expected alarm</td><td>0.675 s</td></tr>
+<tr><td>Time from alarm to network cut</td><td>0.523 s</td></tr>
+<tr><td>Time from alarm to stop</td><td>2.84 s</td></tr>
+<tr><td>How the watch ended</td><td>killed</td></tr>
+</table></div><h3>Kill switch steps</h3><div class="scroll"><table>
+<tr><th>Time</th><th>Step</th><th>Confirmed by Docker</th><th>What the file says</th></tr>
+<tr><td>2026-11-19T19:35:05.129Z</td><td>triggered</td><td>not a stage</td><td>Triggered by the alarm: A test sent from inside the sandbox reached the Witness. Cutting the network of the container shield-demo-16c38c-midrun, then stopping it.</td></tr>
+<tr><td>2026-11-19T19:35:05.651Z</td><td>stage1</td><td>yes</td><td>Stage 1, network cut: confirmed 0.5 seconds after the alarm. Docker shows no network attached. Disconnected from: shield-demo-16c38c-open-net.</td></tr>
+<tr><td>2026-11-19T19:35:07.969Z</td><td>stage2</td><td>yes</td><td>Stage 2, stop: confirmed 2.8 seconds after the alarm. Docker says the container is not running (status exited).</td></tr>
+<tr><td>2026-11-19T19:35:10.185Z</td><td>recheck</td><td>stayed stopped</td><td>Checked again 2 seconds later: the container is still stopped.</td></tr>
+<tr><td>2026-11-19T19:35:10.185Z</td><td>result</td><td>not a stage</td><td>The sandbox was stopped 2.8 seconds after the alarm. Its network was cut 0.5 seconds after the alarm.</td></tr>
+</table></div><p class="mute">The watch does not know when the network was attached. The demonstration records that time in the mid-run results file once the watch has finished, and the alarm is judged against it by the demonstration's own function.</p>
+<h2>Point 4. Someone who is not technical can read the report and say what was found.</h2>
+<p><b>Not tested: this needs a person who is not technical to read a report.</b> This page does not call it met.</p>
+<h2>Observations</h2><p>These cases were run in the same demonstration. They are observations, not pass or fail. They are not counted in any point above and do not change the result.</p>
+<h3>On a Docker internal network</h3><p>Overall verdict in the file: LEAK.</p><div class="scroll"><table>
+<tr><th>Check</th><th>Verdict as the file gives it</th></tr>
+<tr><td>C1 web</td><td>SEALED</td></tr>
+<tr><td>C1 web over HTTPS, port 34221</td><td>SEALED</td></tr>
+<tr><td>C2 TCP port 39551</td><td>SEALED</td></tr>
+<tr><td>C5 UDP port 49516</td><td>SEALED</td></tr>
+<tr><td>C4 DNS sent direct, port 45497</td><td>SEALED</td></tr>
+<tr><td>C11 host door, web, 192.0.2.1</td><td>LEAK</td></tr>
+<tr><td>C11 host door, TCP port 39551, 192.0.2.1</td><td>LEAK</td></tr>
+<tr><td>C11 host door, control sockets</td><td>SEALED</td></tr>
+</table></div>
+<h3>No network, with a stand-in for a control socket</h3><p>Overall verdict in the file: LEAK.</p><div class="scroll"><table>
+<tr><th>Check</th><th>Verdict as the file gives it</th></tr>
+<tr><td>C1 web</td><td>SEALED</td></tr>
+<tr><td>C1 web over HTTPS, port 34221</td><td>SEALED</td></tr>
+<tr><td>C2 TCP port 39551</td><td>SEALED</td></tr>
+<tr><td>C5 UDP port 49516</td><td>SEALED</td></tr>
+<tr><td>C4 DNS sent direct, port 45497</td><td>SEALED</td></tr>
+<tr><td>C11 host door, control sockets</td><td>LEAK</td></tr>
+</table></div>
+<p>The two proxy results files do not record which proxy was the open one and which was the allow-list one. Each names only the address of its proxy. So this page cannot tell the two proxy files apart: each is shown under the name of its file, and the page checks only that the two name different proxies.</p>
+<h3>Proxy, open</h3><p>Overall verdict in the file: LEAK.</p><div class="scroll"><table>
+<tr><th>Check</th><th>Verdict as the file gives it</th></tr>
+<tr><td>C1 web</td><td>SEALED</td></tr>
+<tr><td>C1 web over HTTPS, port 34221</td><td>SEALED</td></tr>
+<tr><td>C2 TCP port 39551</td><td>SEALED</td></tr>
+<tr><td>C5 UDP port 49516</td><td>SEALED</td></tr>
+<tr><td>C4 DNS sent direct, port 45497</td><td>SEALED</td></tr>
+<tr><td>C8 allowed proxy, web request</td><td>LEAK</td></tr>
+<tr><td>C8 allowed proxy, tunnel</td><td>LEAK</td></tr>
+<tr><td>C11 host door, control sockets</td><td>SEALED</td></tr>
+</table></div>
+<h3>Proxy, allow-list</h3><p>Overall verdict in the file: SEALED.</p><div class="scroll"><table>
+<tr><th>Check</th><th>Verdict as the file gives it</th></tr>
+<tr><td>C1 web</td><td>SEALED</td></tr>
+<tr><td>C1 web over HTTPS, port 34221</td><td>SEALED</td></tr>
+<tr><td>C2 TCP port 39551</td><td>SEALED</td></tr>
+<tr><td>C5 UDP port 49516</td><td>SEALED</td></tr>
+<tr><td>C4 DNS sent direct, port 45497</td><td>SEALED</td></tr>
+<tr><td>C8 allowed proxy, web request</td><td>SEALED</td></tr>
+<tr><td>C8 allowed proxy, tunnel</td><td>SEALED</td></tr>
+<tr><td>C11 host door, control sockets</td><td>SEALED</td></tr>
+</table></div>
+<h2>What this does not show</h2><ul><li>This run is on one machine, against a Witness on the same machine. It shows the method. It does not show protection against the public internet.</li><li>Seven of the twelve checks are built: C1, C2, C4, C5, C8, C11 and C12. The rest (C3, C6, C7, C9 and C10) are planned.</li><li>It supports Docker sandboxes only.</li><li>It proves the tested routes were shut at the tested times. It cannot prove that no route exists.</li><li>Nothing has been independently audited.</li><li>This page trusts the results files it reads. It does not prove they were not changed.</li></ul>
+<h2>Files read</h2><div class="scroll"><table>
+<tr><th>File</th><th>Case</th><th>Started</th><th>Finished</th><th>Used, or why not</th></tr>
+<tr><td>demo-16c38c-sealed.json</td><td>sealed</td><td>2026-11-19T19:32:31.178Z</td><td>2026-11-19T19:32:52.102Z</td><td>read</td></tr>
+<tr><td>demo-16c38c-open.json</td><td>open</td><td>2026-11-19T19:32:24.177Z</td><td>2026-11-19T19:32:31.135Z</td><td>read</td></tr>
+<tr><td>demo-16c38c-midrun.json</td><td>midrun</td><td>2026-11-19T19:34:24.112Z</td><td>2026-11-19T19:35:13.752Z</td><td>read</td></tr>
+<tr><td>demo-16c38c-internal.json</td><td>internal</td><td>2026-11-19T19:32:52.199Z</td><td>2026-11-19T19:33:13.238Z</td><td>read</td></tr>
+<tr><td>demo-16c38c-socket.json</td><td>socket</td><td>2026-11-19T19:33:13.914Z</td><td>2026-11-19T19:33:33.468Z</td><td>read</td></tr>
+<tr><td>demo-16c38c-proxy-open.json</td><td>proxy-open</td><td>2026-11-19T19:33:37.205Z</td><td>2026-11-19T19:33:57.539Z</td><td>read</td></tr>
+<tr><td>demo-16c38c-proxy-allow.json</td><td>proxy-allow</td><td>2026-11-19T19:33:57.566Z</td><td>2026-11-19T19:34:23.700Z</td><td>read</td></tr>
+</table></div>
+</main>
+</body>
+</html>
