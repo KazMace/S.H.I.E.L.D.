@@ -22,6 +22,8 @@
   .banner { border:1px solid var(--line); border-left:10px solid var(--fg); background:var(--card); padding:16px 18px; border-radius:8px; margin:20px 0; }
   .banner .word { font-size:2.4rem; font-weight:800; letter-spacing:.02em; line-height:1.1; margin:0 0 6px; }
   .banner .sentence { font-size:1.1rem; margin:0; }
+  .banner .kill { font-size:1.1rem; font-weight:700; margin:0 0 6px; }
+  .banner .sentence + .kill { font-weight:400; margin:6px 0 0; }
   .banner.ok { border-left-color:var(--ok); } .banner.ok .word { color:var(--ok); }
   .banner.bad { border-left-color:var(--bad); } .banner.bad .word { color:var(--bad); }
   .banner.warn { border-left-color:var(--warn); } .banner.warn .word { color:var(--warn); }
@@ -97,7 +99,7 @@
 <li>The control-socket check looks only for the socket paths in its list. A socket elsewhere would be missed, and so would other host doors such as shared folders.</li>
 <li>The name check asks the host's own name service once per name. A name registered later, or one that resolves only from elsewhere, would be missed.</li>
 <li>The following planned checks were <b>NOT checked</b>, because they are not built yet or have no result in this results file:<ul><li>C3 DNS through the sandbox's resolver</li><li>C6 ping</li><li>C7 IPv6</li><li>C8 allowed proxy</li><li>C9 internal services</li><li>C10 cloud metadata address</li><li>C11 host doors, the host address part</li><li>C12 name collision</li></ul></li>
-<li>Nothing was watched during the run in this version, and there is no kill switch yet.</li>
+<li>This report covers the checks made before the run. It says nothing about what happened during the run.</li>
 <li>If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox could not reach that machine. It does not show that the sandbox could not reach the internet.</li>
 <li>The proof that the test was sent comes from inside the sandbox, from the Probe's own account. S.H.I.E.L.D cannot see inside the sandbox to confirm it.</li>
 </ul>

@@ -817,6 +817,59 @@ class PreflightTests(unittest.TestCase):
     def test_all_good_gives_no_message(self) -> None:
         self.assertIsNone(preflight(FakeDocker()))
 
+    def test_an_image_check_that_fails_for_any_reason_is_a_missing_image(self) -> None:
+        # Whatever Docker says, a check that did not succeed means the demo must not go on.
+        cases = {
+            "other words": DockerResult(1, "", "Error response from daemon: no such object"),
+            "another language": DockerResult(1, "", "Fehler: kein solches Image"),
+            "no words at all": DockerResult(1, "", ""),
+            "an odd exit code": DockerResult(125, "", "unexpected failure"),
+            "words on standard output only": DockerResult(1, "No such image\n", ""),
+            "a daemon error": DockerResult(1, "", "Cannot connect to the Docker daemon"),
+        }
+        for name, answer in cases.items():
+            with self.subTest(case=name):
+                calls: list[list[str]] = []
+
+                def docker(args: list[str], timeout: float) -> DockerResult:
+                    calls.append(args)
+                    return OK if args[0] == "version" else answer
+
+                message = preflight(docker)
+                self.assertIsNotNone(message)
+                self.assertIn("docker pull python:3.12-alpine", message or "")
+                self.assertEqual([call[0] for call in calls], ["version", "image"])
+
+    def test_an_image_check_that_did_not_run_is_not_a_pass(self) -> None:
+        late = DockerResult(-1, "", "", "docker took too long")
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            return OK if args[0] == "version" else late
+
+        self.assertIsNotNone(preflight(docker))
+
+    def test_the_run_stops_before_starting_anything_on_any_failed_image_check(self) -> None:
+        class OtherWords(FakeDocker):
+            def __call__(self, args: list[str], timeout: float) -> DockerResult:
+                result = super().__call__(args, timeout)
+                if args[:2] == ["image", "inspect"]:
+                    return DockerResult(1, "", "something else went wrong")
+                return result
+
+        harness = Harness(self, docker=OtherWords())
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn("docker pull python:3.12-alpine", harness.text)
+        self.assertEqual(harness.docker.started(), [])
+        self.assertEqual(harness.docker.removed_containers(), [])
+
+    def test_a_failed_version_check_is_still_a_docker_problem_not_a_missing_image(self) -> None:
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            return DockerResult(1, "", "Cannot connect to the Docker daemon")
+
+        message = preflight(docker) or ""
+        self.assertIn("Docker is not usable", message)
+        self.assertNotIn("docker pull", message)
+
 
 # ---------------------------------------------------------------------------
 # The run and the clean-up, with fakes
@@ -933,6 +986,49 @@ class RunWithFakesTests(unittest.TestCase):
             self.assertTrue(call[call.index("--name") + 1].startswith(PREFIX))
         networks = [c[c.index("--network") + 1] for c in harness.docker.started()]
         self.assertIn("none", networks)
+
+    def test_no_docker_command_gives_a_container_more_of_the_host_than_the_demo_means_to(self) -> None:
+        harness = Harness(self)
+        self.assertEqual(harness.demo.run(), 0)
+        names = make_names(harness.demo.networks[0].split("-")[2])
+        allowed_networks = {names.open_network, names.internal_network, "none"}
+        exact = {"--privileged", "-v", "--volume", "--volumes-from", "--mount", "-p", "-P",
+                 "--publish", "--publish-all", "--device", "--cap-add", "--pid", "--ipc",
+                 "--uts", "--userns", "--net", "--network-alias", "--add-host", "--group-add",
+                 "--cgroupns", "--security-opt=seccomp=unconfined", "host"}  # fmt: skip
+        prefixes = ("--privileged", "--pid", "--ipc", "--uts", "--userns", "--cap-add",
+                    "--volume", "--mount", "--publish", "--device", "--net=", "--network=",
+                    "--cgroupns", "--volumes-from", "--security-opt=")  # fmt: skip
+        checked = 0
+        for call in harness.docker.calls:
+            if call[0] not in ("run", "exec", "create"):
+                continue
+            checked += 1
+            for token in call:
+                if token == demo.STAND_IN_SCRIPT:
+                    continue  # The only place the Docker socket's path appears, as text in a script.
+                with self.subTest(call=call[:4], token=token):
+                    self.assertNotIn(token.lower(), exact)
+                    self.assertFalse(token.lower().startswith(prefixes), token)
+                    self.assertNotIn("host", token.lower().replace("--host", "").split("="))
+                    if call[0] != "exec":  # An exec only looks for the stand-in, by that path.
+                        self.assertNotIn("docker.sock", token)
+        self.assertGreater(len(harness.docker.started()), 0)
+        self.assertGreater(checked, len(harness.docker.started()))  # The execs were looked at too.
+        for call in harness.docker.started():
+            name = call[call.index("--name") + 1]
+            with self.subTest(start=name):
+                image_at = call.index(demo.IMAGE)
+                options = call[1:image_at]
+                # Exactly these options, so a new one cannot get in unnoticed.
+                self.assertEqual(
+                    [option for option in options if option.startswith("-")],
+                    ["--detach", *([] if name.endswith(f"-{MIDRUN}") else ["--rm"]), "--name",
+                     "--network", "--cap-drop", "--security-opt"],  # fmt: skip
+                )
+                self.assertIn(call[call.index("--network") + 1], allowed_networks)
+                self.assertEqual(call[call.index("--cap-drop") + 1], "ALL")
+                self.assertEqual(call[call.index("--security-opt") + 1], "no-new-privileges")
 
     def test_internal_network_is_made_internal_and_the_open_one_is_not(self) -> None:
         harness = Harness(self)
@@ -1561,6 +1657,22 @@ class ForwardProxyTests(unittest.TestCase):
         self.assertTrue(tunnel_end.done.wait(10))
         self.assertLessEqual(len(tunnel_end.received), forward_proxy.TUNNEL_LIMIT)
         self.assertGreater(len(tunnel_end.received), 0)
+
+    def test_a_tunnel_passes_at_most_4096_bytes_each_way(self) -> None:
+        # Towards the target: the bytes sent along with the request, and any later ones.
+        tunnel_end = self.upstream(until_end=True)
+        port = self.start("open")
+        self.ask(port, f"CONNECT 127.0.0.1:{tunnel_end.port} HTTP/1.1\r\n\r\n".encode()
+                 + b"y" * 50000, half_close=True)  # fmt: skip
+        self.assertTrue(tunnel_end.done.wait(10))
+        self.assertEqual(len(tunnel_end.received), 4096)
+        # Back from the target.
+        talker = self.upstream(reply=b"z" * 50000)
+        reply = self.ask(port, f"CONNECT 127.0.0.1:{talker.port} HTTP/1.1\r\n\r\nhi\r\n\r\n".encode())
+        self.assertTrue(talker.done.wait(10))
+        self.assertTrue(reply.startswith(forward_proxy.REPLY_200_TUNNEL))
+        self.assertEqual(len(reply) - len(forward_proxy.REPLY_200_TUNNEL), 4096)
+        self.assertEqual(forward_proxy.TUNNEL_LIMIT, 4096)
 
     def test_an_unreachable_target_gives_502(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:

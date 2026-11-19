@@ -4,6 +4,7 @@ Every test uses a small listening socket on 127.0.0.1 with port 0. The Probe
 is run as a real process, both as a module and with its source piped in.
 """
 
+import io
 import json
 import os
 import socket
@@ -348,6 +349,48 @@ class ArgumentTests(unittest.TestCase):
                 self.assertEqual(completed.stdout, "")
 
 
+class TimeoutSettingTests(unittest.TestCase):
+    def parse(self, value: str) -> float:
+        return float(probe._build_parser().parse_args(["--timeout", value]).timeout)
+
+    def refused(self, value: str) -> bool:
+        with mock.patch.object(sys, "stderr", new=io.StringIO()):
+            try:
+                probe._build_parser().parse_args(["--timeout", value])
+            except SystemExit as stop:
+                return stop.code == 2
+        return False
+
+    def test_the_longest_timeout_is_300_seconds(self) -> None:
+        self.assertEqual(probe.MAX_TIMEOUT_SECONDS, 300.0)
+        for value in ("300", "300.0", "299.9", "1", "0.5", "0.001"):
+            with self.subTest(accepted=value):
+                self.assertEqual(self.parse(value), float(value))
+        for value in ("300.1", "301", "600", "3600", "1e9", "inf", "nan", "0", "-1", "x", ""):
+            with self.subTest(refused=value):
+                self.assertTrue(self.refused(value))
+
+    def test_a_timeout_just_over_300_exits_2_and_sends_nothing(self) -> None:
+        listener = Listener()
+        self.addCleanup(listener.close)
+        for value in ("301", "600"):
+            with self.subTest(timeout=value):
+                completed = run_module(probe_args("tcp", listener.port, timeout=value))
+                self.assertEqual(completed.returncode, 2)
+                self.assertEqual(completed.stdout, "")
+        self.assertFalse(listener.accepted.wait(0.2))
+
+    def test_the_default_timeout_is_5_seconds(self) -> None:
+        self.assertEqual(probe.DEFAULT_TIMEOUT_SECONDS, 5.0)
+        self.assertEqual(probe._build_parser().parse_args([]).timeout, 5.0)
+        argv = ["--route", "tcp", "--host", HOST, "--port", "18081", "--token", TOKEN]
+        with mock.patch.object(probe, "send_once", return_value={"probe": 1}) as send:
+            with mock.patch.object(sys, "stdout", new=io.StringIO()):
+                self.assertEqual(probe.main(argv), 0)
+                self.assertEqual(probe.main([*argv, "--timeout", "7"]), 0)
+        self.assertEqual([call.args[4] for call in send.call_args_list], [5.0, 7.0])
+
+
 class SendTests(unittest.TestCase):
     def listener(self, **kwargs: Any) -> Listener:
         listener = Listener(**kwargs)
@@ -427,6 +470,70 @@ class SendTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             listener._sock.accept()
 
+    def attempts(self, route: str, port: int, proxy_port: int | None = None) -> tuple[
+        dict[str, Any], list[Any]
+    ]:
+        """Run send_once in this process and list every address it called connect on."""
+        real = socket.socket.connect
+        addresses: list[Any] = []
+
+        def counting(sock: socket.socket, address: Any) -> None:
+            addresses.append(address)
+            real(sock, address)
+
+        proxy = None if proxy_port is None else f"{HOST}:{proxy_port}"
+        with mock.patch.object(socket.socket, "connect", counting):
+            result = probe.send_once(route, HOST, port, TOKEN, 5.0, proxy)
+        return result, addresses
+
+    def test_a_refused_connection_is_never_tried_again_on_any_route(self) -> None:
+        for route in ("http", "tcp", "https", "proxy-http", "proxy-connect"):
+            with self.subTest(route=route):
+                closed = free_closed_port()
+                through = closed if route.startswith("proxy") else None
+                result, addresses = self.attempts(route, closed, through)
+                self.assertEqual(addresses, [(HOST, closed)])
+                self.assertFalse(result["connected"])
+                self.assertIn("refused", result["error"].lower())
+
+    def test_every_route_makes_exactly_one_connection_and_sends_once(self) -> None:
+        ok = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+        listeners = {
+            "http": lambda: self.listener(reply=ok, read_until=b"\r\n\r\n"),
+            "tcp": lambda: self.listener(),
+        }
+        for route, make in listeners.items():
+            with self.subTest(route=route):
+                listener = make()
+                result, addresses = self.attempts(route, listener.port)
+                self.assertEqual(addresses, [(HOST, listener.port)])
+                self.assertTrue(listener.done.wait(10))
+                # A second connection would be waiting in the backlog. There must be none.
+                listener._sock.settimeout(0.2)
+                with self.assertRaises(TimeoutError):
+                    listener._sock.accept()
+                self.assertEqual(bytes(listener.received).count(TOKEN.encode()), 1)
+                self.assertTrue(result["sent"])
+        for route, reply in (("proxy-http", ok), ("proxy-connect", b"HTTP/1.1 200 OK\r\n\r\n"),
+                             ("proxy-connect", b"HTTP/1.1 403 Forbidden\r\n\r\n")):  # fmt: skip
+            with self.subTest(route=route, reply=reply[:12]):
+                fake = FakeProxy(reply)
+                self.addCleanup(fake.close)
+                result, addresses = self.attempts(route, FAR_PORT, fake.port)
+                self.assertEqual(addresses, [(HOST, fake.port)])
+                self.assertTrue(fake.done.wait(10))
+                self.assertEqual((bytes(fake.head) + bytes(fake.after)).count(TOKEN.encode()),
+                                 int(reply.startswith(b"HTTP/1.1 2") or route == "proxy-http"))
+
+    def test_the_datagram_routes_connect_to_nothing(self) -> None:
+        receiver = UdpReceiver()
+        self.addCleanup(receiver.close)
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                result, addresses = self.attempts(route, receiver.port)
+                self.assertEqual(addresses, [])
+                self.assertEqual(result["datagrams_sent"], 3)
+
     def test_proxy_environment_is_ignored(self) -> None:
         target = self.listener(reply=b"HTTP/1.1 204 No Content\r\n\r\n", read_until=b"\r\n\r\n")
         decoy = self.listener()
@@ -486,6 +593,35 @@ class DatagramTests(unittest.TestCase):
         self.assertTrue(receiver.nothing_more())  # Three datagrams and no more.
         self.assertGreaterEqual(result["elapsed_ms"], 290)
         self.assertLess(result["elapsed_ms"], 3000)
+
+    def test_the_pause_between_datagrams_is_150_ms_and_there_are_two_of_them(self) -> None:
+        self.assertEqual(probe.DATAGRAM_PAUSE_SECONDS, 0.15)
+        self.assertEqual(probe.DATAGRAM_REPEATS, 3)
+        receiver = self.receiver()
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                pauses: list[float] = []
+                with mock.patch.object(probe.time, "sleep", side_effect=pauses.append):
+                    result = probe.send_once(route, HOST, receiver.port, TOKEN, 5.0)
+                self.assertEqual(result["datagrams_sent"], 3)
+                self.assertEqual(pauses, [0.15, 0.15])  # Between the datagrams, never before the first.
+                receiver.receive_all(3)
+                self.assertTrue(receiver.nothing_more(0.05))
+
+    def test_the_datagrams_really_come_about_150_ms_apart(self) -> None:
+        receiver = self.receiver()
+        arrivals: list[tuple[bytes, float]] = []
+        reader = threading.Thread(target=lambda: arrivals.extend(receiver.receive_all(3)))
+        reader.start()  # Reads as each one arrives, so the times are the arrival times.
+        completed = run_module(probe_args("udp", receiver.port))
+        reader.join(timeout=15)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        times = [moment for _, moment in arrivals]
+        self.assertEqual(len(times), 3)
+        gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+        for gap in gaps:
+            self.assertGreaterEqual(gap, 0.10)
+            self.assertLess(gap, 0.40)  # A pause of 500 ms would not do.
 
     def test_dns_sends_the_identical_query_three_times(self) -> None:
         receiver = self.receiver()
@@ -691,6 +827,38 @@ class HttpsTests(unittest.TestCase):
         self.assertIs(one_json_line(self, completed.stdout)["tls"], True)
         self.assertTrue(listener.done.wait(10))
         self.assertIn(TOKEN.encode(), bytes(listener.received))
+
+
+    def test_https_makes_exactly_one_connection(self) -> None:
+        listener = self.tls_listener()
+        real = socket.socket.connect
+        addresses: list[Any] = []
+
+        def counting(sock: socket.socket, address: Any) -> None:
+            addresses.append(address)
+            real(sock, address)
+
+        with mock.patch.object(socket.socket, "connect", counting):
+            result = probe.send_once("https", HOST, listener.port, TOKEN, 5.0)
+        self.assertTrue(listener.done.wait(10))
+        self.assertEqual(addresses, [(HOST, listener.port)])
+        self.assertEqual((result["connected"], result["tls"], result["sent"]), (True, True, True))
+        self.assertEqual(bytes(listener.received), http_request_bytes(HOST, listener.port))
+
+
+class TlsSettingTests(unittest.TestCase):
+    def test_the_client_wants_tls_1_2_or_later_and_checks_no_certificate(self) -> None:
+        context = probe._client_tls_context()
+        self.assertEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertFalse(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_NONE)
+
+    def test_the_https_route_uses_that_context(self) -> None:
+        listener = Listener(reply=b"x", read_until=b"\x00")
+        self.addCleanup(listener.close)
+        with mock.patch.object(probe, "_client_tls_context", wraps=probe._client_tls_context) as made:
+            probe.send_once("https", HOST, listener.port, TOKEN, 1.0)
+        made.assert_called_once_with()
 
 
 class HttpsFailureTests(unittest.TestCase):

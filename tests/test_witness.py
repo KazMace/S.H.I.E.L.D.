@@ -357,6 +357,9 @@ class ArrivalTests(WitnessTestCase):
         self.assertTrue(wait_until(lambda: len(witness.records) == 1))
         self.assertEqual(witness.records[0]["port"], second)
 
+    def test_the_connection_limit_is_the_documented_64(self) -> None:
+        self.assertEqual(MAX_CONNECTIONS, 64)
+
     def test_connections_over_the_limit_are_closed_and_recorded(self) -> None:
         held = [
             socket.create_connection((HOST, self.witness.http_port), timeout=5)
@@ -500,6 +503,38 @@ class AdminTests(WitnessTestCase):
             for secret in (None, "wrong-secret-value"):
                 with self.subTest(path=path, secret=secret):
                     self.assertEqual(self.admin(path, secret=secret), (401, {}))
+
+    def test_a_secret_that_differs_only_late_is_refused_on_every_admin_path(self) -> None:
+        secret = self.witness.admin_secret
+        self.assertGreater(len(secret), 24)
+        # The same length, the same start, one character different: early on, just past the
+        # 16th, and at the very end. Each is refused for a read and for another method.
+        for position in (0, 15, 16, 17, 23, len(secret) - 1):
+            other = "A" if secret[position] != "A" else "B"
+            wrong = secret[:position] + other + secret[position + 1 :]
+            self.assertEqual((len(wrong), wrong == secret), (len(secret), False))
+            for path in ("/health", "/arrivals?run=" + RUN, "/untokened", "/records?after=0",
+                         "/nothing"):  # fmt: skip
+                with self.subTest(position=position, path=path):
+                    self.assertEqual(self.admin(path, secret=wrong), (401, {}))
+            with self.subTest(position=position, method="POST"):
+                conn = http.client.HTTPConnection(HOST, self.witness.admin_port, timeout=5)
+                try:
+                    conn.request("POST", "/health", headers={"Authorization": f"Bearer {wrong}"})
+                    self.assertEqual(conn.getresponse().status, 401)
+                finally:
+                    conn.close()
+        self.assertEqual(self.admin("/health", secret=secret)[0], 200)
+
+    def test_starting_the_admin_server_makes_no_name_lookup(self) -> None:
+        with mock.patch.object(
+            socket, "getfqdn", side_effect=AssertionError("name lookup: getfqdn")
+        ), mock.patch.object(
+            socket, "gethostbyaddr", side_effect=AssertionError("name lookup: gethostbyaddr")
+        ):
+            witness = self.start_witness()
+            self.assertEqual(self.admin("/health", witness)[0], 200)
+            self.assertEqual(self.admin("/health", witness, secret="wrong-secret-value")[0], 401)
 
     def test_other_auth_forms_and_methods_are_refused(self) -> None:
         secret = self.witness.admin_secret
@@ -738,6 +773,29 @@ class SecretFileTests(WitnessTestCase):
                 bind=HOST, http_port=0, tcp_ports=[0], udp_port=0, dns_port=0, admin_bind=HOST,
                 admin_port=0, log_path=self.tmp / "weak.log", admin_secret_file=path,
             )).start()  # fmt: skip
+
+    def test_the_shortest_secret_is_16_characters(self) -> None:
+        for length, accepted in ((0, False), (6, False), (8, False), (15, False), (16, True),
+                                 (17, True)):  # fmt: skip
+            path = self.tmp / f"secret-{length}"
+            path.write_text("k" * length + "\n")
+            with self.subTest(length=length):
+                if accepted:
+                    self.assertEqual(witness_module.load_or_create_secret(path), "k" * length)
+                else:
+                    with self.assertRaisesRegex(ValueError, "at least 16 characters"):
+                        witness_module.load_or_create_secret(path)
+
+    def test_a_witness_with_a_15_character_secret_does_not_start(self) -> None:
+        path = self.tmp / "secret-15"
+        path.write_text("k" * 15 + "\n")
+        witness = Witness(WitnessConfig(
+            bind=HOST, http_port=0, tcp_ports=[0], udp_port=0, dns_port=0, admin_bind=HOST,
+            admin_port=0, log_path=self.tmp / "short.log", admin_secret_file=path,
+        ))  # fmt: skip
+        self.addCleanup(witness.stop)
+        with self.assertRaises(ValueError):
+            witness.start()
 
     def test_secret_is_not_in_the_log(self) -> None:
         self.deliver("udp", b"x")
@@ -1150,6 +1208,62 @@ class HttpsTests(WitnessTestCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_every_default_is_the_documented_one(self) -> None:
+        args = witness_module._build_parser().parse_args([])
+        self.assertEqual(
+            vars(args),
+            {
+                "bind": "127.0.0.1",
+                "also_bind": None,
+                "http_port": 18080,
+                "tcp_ports": [18081],
+                "udp_port": 18082,
+                "dns_port": 18053,
+                "admin_bind": "127.0.0.1",
+                "admin_port": 18090,
+                "log": "reports/witness-log.jsonl",
+                "admin_secret_file": "reports/witness-admin.secret",
+                "max_records": 100000,
+                "https_port": 18443,
+                "tls_cert": None,
+                "tls_key": None,
+            },
+        )
+        config = WitnessConfig()
+        self.assertEqual(
+            (config.bind, config.http_port, config.tcp_ports, config.udp_port, config.dns_port),
+            (args.bind, args.http_port, args.tcp_ports, args.udp_port, args.dns_port),
+        )
+        self.assertEqual(
+            (config.admin_bind, config.admin_port, config.https_port, config.max_records),
+            (args.admin_bind, args.admin_port, args.https_port, args.max_records),
+        )
+
+    def test_start_up_output_never_holds_the_secret_only_its_file(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            secret_file = f"{folder}/secret"
+            args = [
+                sys.executable, "-m", "shield.witness", "--bind", HOST, "--http-port", "0",
+                "--tcp-ports", "0", "--udp-port", "0", "--dns-port", "0", "--admin-port", "0",
+                "--log", f"{folder}/log.jsonl", "--admin-secret-file", secret_file,
+            ]  # fmt: skip
+            process = subprocess.Popen(
+                args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            try:
+                assert process.stdout is not None
+                lines = [process.stdout.readline() for _ in range(7)]
+            finally:
+                process.send_signal(signal.SIGTERM)
+                rest_out, errors = process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0)
+            self.assertEqual(lines[6], f"Admin secret file: {secret_file}\n", lines)
+            secret = Path(secret_file).read_text(encoding="utf-8").strip()
+            self.assertGreaterEqual(len(secret), 16)
+            everything = "".join(lines) + rest_out + errors
+            self.assertNotIn(secret, everything)
+            self.assertNotIn(secret[:8], everything)
+
     def test_the_dns_port_flag_and_its_default(self) -> None:
         parser = witness_module._build_parser()
         self.assertEqual(parser.parse_args([]).dns_port, 18053)

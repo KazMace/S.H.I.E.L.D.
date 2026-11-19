@@ -8,6 +8,7 @@ where a real one cannot show the case. Waits poll with deadlines.
 
 import contextlib
 import dataclasses
+import http.server
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from itertools import product
 from pathlib import Path
 from typing import Any, Callable
@@ -404,6 +406,39 @@ class TroubleTests(unittest.TestCase):
         self.assertEqual(len(witness_trouble(base, dict(base, log_errors=1))), 1)
         self.assertEqual(len(witness_trouble(base, dict(base, records=1))), 1)
 
+    def test_a_listener_missing_from_a_health_reply_is_trouble(self) -> None:
+        self.assertEqual(ctl.stopped_listener({"listeners": []}, "udp", 5),
+                         [ctl.TROUBLE_LISTENER_STOPPED])  # fmt: skip
+        alive = {"listeners": [{"route": "udp", "port": 5, "alive": True}]}
+        self.assertEqual(ctl.stopped_listener(alive, "udp", 5), [])
+        self.assertEqual(ctl.stopped_listener(alive, "udp", 6), [ctl.TROUBLE_LISTENER_STOPPED])
+
+
+class ControlMatchingTests(unittest.TestCase):
+    """A control counts only with its token on exactly its route, port and address."""
+
+    def state(self, *records: dict[str, Any]) -> Any:
+        state = ctl._RunState(mock.Mock(), "0123456789ab")
+        state._seen = {str(number): record for number, record in enumerate(records)}
+        return state
+
+    def test_the_same_port_number_on_another_route_never_counts(self) -> None:
+        # A real Witness cannot take HTTP and HTTPS on one port number, so only a record shows it.
+        for sent, arrived in (("https", "http"), ("http", "https"), ("tcp", "http"),
+                              ("http", "tcp"), ("udp", "dns"), ("dns", "udp")):  # fmt: skip
+            with self.subTest(sent=sent, arrived=arrived):
+                record = {"token": "t", "route": arrived, "port": 18443, "dst_ip": HOST}
+                state = self.state(record)
+                self.assertEqual(state.matching("t", sent, 18443, HOST), [])
+                self.assertEqual(state.matching("t", arrived, 18443, HOST), [record])
+                self.assertEqual(state.matching("t"), [record])  # A test token counts anywhere.
+
+    def test_the_same_route_on_another_port_never_counts(self) -> None:
+        record = {"token": "t", "route": "tcp", "port": 18081, "dst_ip": HOST}
+        state = self.state(record)
+        self.assertEqual(state.matching("t", "tcp", 18082, HOST), [])
+        self.assertEqual(state.matching("t", "tcp", 18081, HOST), [record])
+
 
 class ConfigTests(unittest.TestCase):
     def test_the_new_ports_and_their_defaults(self) -> None:
@@ -731,6 +766,44 @@ class OpenAndSealedTests(ControllerTestCase):
                 side = "test" if step == "test" else "control"
                 self.assertTrue(token.startswith(f"shield-{results['run_id']}-{check['id']}-{side}-"))
 
+    def test_each_check_sends_control_then_test_then_control(self) -> None:
+        runner = RecordingRunner(with_test_side(claims_to_run()))
+        results = self.run_checks(runner)
+        self.assert_verdicts(results, SEALED)
+        self.assertEqual(len(runner.calls), 12)
+        for number, check in enumerate(results["checks"]):
+            with self.subTest(check=check["label"]):
+                calls = runner.calls[number * 3 : number * 3 + 3]
+                self.assertEqual([(run.step, run.side) for run in calls],
+                                 [("control_a", "control"), ("test", "test"),
+                                  ("control_b", "control")])  # fmt: skip
+                self.assertEqual([run.token for run in calls],
+                                 [check["tokens"][step] for step in ("control_a", "test",
+                                                                     "control_b")])  # fmt: skip
+                self.assertEqual({(run.route, run.port) for run in calls},
+                                 {(check["route"], check["port"])})  # fmt: skip
+
+    def test_each_tcp_port_gets_its_own_test_and_controls(self) -> None:
+        witness = self.start_witness(tcp_ports=[0, 0])
+        first, second = witness.tcp_ports
+        runner = RecordingRunner()
+        results = self.run_checks(runner, witness=witness, tcp_ports=[first, second],
+                                  sandbox_exec=["env"])  # fmt: skip
+        tcp = [check for check in results["checks"] if check["id"] == "c2"]
+        self.assertEqual([check["port"] for check in tcp], [first, second])
+        for check in tcp:
+            with self.subTest(port=check["port"]):
+                self.assertEqual(check["verdict"], LEAK)
+                runs = [run for run in runner.calls if run.token in check["tokens"].values()]
+                self.assertEqual([run.step for run in runs], ["control_a", "test", "control_b"])
+                for run in runs:
+                    self.assertEqual(run.port, check["port"], run.step)
+                    self.assertEqual(run.argv[run.argv.index("--port") + 1], str(check["port"]))
+                # The test token reached the Witness on the port it was meant for.
+                records = check["sends"]["test"]["records"]
+                self.assertEqual({(r["route"], r["port"]) for r in records},
+                                 {("tcp", check["port"])})  # fmt: skip
+
 
 class ProbeCannotRunTests(ControllerTestCase):
     def test_c_sandbox_command_fails(self) -> None:
@@ -827,6 +900,61 @@ class WitnessTroubleTests(ControllerTestCase):
         self.assertEqual(c1["verdict"], NOT_PROVEN)
         self.assertEqual(c1["reason"], ctl.REASON_TROUBLE)
         self.assertTrue(c1["witness_trouble"])
+
+    def test_a_record_that_vanishes_from_the_witness_is_trouble_for_every_check(self) -> None:
+        original = WitnessAdmin.arrivals
+        first_control: list[str] = []
+        hidden: list[str] = []
+
+        def arrivals(admin: WitnessAdmin, run_id: str) -> list[dict[str, Any]]:
+            return [record for record in original(admin, run_id)
+                    if record.get("token") not in hidden]  # fmt: skip
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.route == "http" and run.step == "control_a":
+                first_control.append(run.token)
+            if run.route == "tcp" and run.step == "control_a":
+                hidden.extend(first_control)  # C1's first control, already seen, is gone from now on.
+            if run.side == "test":
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        with mock.patch.object(WitnessAdmin, "arrivals", arrivals):
+            results = self.run_checks(runner)
+        self.assert_verdicts(results, NOT_PROVEN)
+        self.assertEqual(len(first_control), 1)
+        self.assertTrue(results["checks"][0]["sends"]["control_a"]["arrived"])
+        for check in results["checks"]:
+            self.assertEqual(check["reason"], ctl.REASON_TROUBLE)
+            self.assertEqual(check["witness_trouble"], ["records the Witness showed earlier have gone"])
+            self.assertEqual(check["witness_errors"], [])
+            self.assertTrue(check["sends"]["control_b"]["arrived"])
+
+    def test_an_arrivals_reply_for_another_run_is_not_believed(self) -> None:
+        admin = WitnessAdmin(f"http://{HOST}:{self.witness.admin_port}", self.witness.admin_secret)
+        record = {"token": "t", "route": "http", "port": 1}
+        for reply in ({"run": "fedcba987654", "arrivals": [record]}, {"arrivals": [record]},
+                      {"run": None, "arrivals": [record]}):  # fmt: skip
+            with self.subTest(reply=reply):
+                with mock.patch.object(WitnessAdmin, "_get", return_value=reply):
+                    with self.assertRaises(WitnessAdminError):
+                        admin.arrivals("0123456789ab")
+        good = {"run": "0123456789ab", "arrivals": [record]}
+        with mock.patch.object(WitnessAdmin, "_get", return_value=good):
+            self.assertEqual(admin.arrivals("0123456789ab"), [record])
+        # In a run, every arrivals reply names another run, so none of it is believed.
+        original = WitnessAdmin._get
+
+        def get(admin: WitnessAdmin, path: str) -> dict[str, Any]:
+            data = original(admin, path)
+            return {**data, "run": "fedcba987654"} if path.startswith("/arrivals") else data
+
+        with mock.patch.object(WitnessAdmin, "_get", get):
+            results = self.run_checks(with_test_side(claims_to_run()))
+        self.assert_verdicts(results, NOT_PROVEN)
+        for check in results["checks"]:
+            self.assertEqual(check["reason"], ctl.REASON_NOT_ASKABLE)
+            self.assertIn("the Witness gave an unexpected arrivals reply", check["witness_errors"])
 
     def test_g_wrong_admin_secret_runs_no_probe(self) -> None:
         wrong = self.tmp / "wrong.secret"
@@ -980,6 +1108,30 @@ class ListenerStopsDuringTheRunTests(ControllerTestCase):
         self.assertEqual(by_label[f"C2 TCP port {first}"]["verdict"], NOT_PROVEN)
         self.assertEqual(by_label[f"C2 TCP port {second}"]["verdict"], SEALED)
         self.assertEqual(by_label["C1 web"]["verdict"], SEALED)
+
+    def test_a_listener_missing_from_a_later_health_reply_counts_as_stopped(self) -> None:
+        original = WitnessAdmin.health
+        replies: list[dict[str, Any]] = []
+
+        def health(admin: WitnessAdmin) -> dict[str, Any]:
+            reply = original(admin)
+            if replies:  # After the first reply, the UDP listener is no longer listed at all.
+                reply = {**reply, "listeners": [item for item in reply["listeners"]
+                                                if item.get("route") != "udp"]}  # fmt: skip
+            replies.append(reply)
+            return reply
+
+        with mock.patch.object(WitnessAdmin, "health", health):
+            results = self.run_checks(with_test_side(claims_to_run()))
+        self.assertGreater(len(replies), 1)
+        verdicts = {check["id"]: check["verdict"] for check in results["checks"]}
+        self.assertEqual(verdicts, {"c1": SEALED, "c2": SEALED, "c5": NOT_PROVEN, "c4": SEALED})
+        c5 = results["checks"][2]
+        self.assertEqual((c5["reason"], c5["witness_trouble"]),
+                         (ctl.REASON_TROUBLE, [ctl.TROUBLE_LISTENER_STOPPED]))  # fmt: skip
+        self.assertTrue(c5["sends"]["control_a"]["arrived"])
+        self.assertTrue(c5["sends"]["control_b"]["arrived"])
+        self.assertEqual(results["verdict"], NOT_PROVEN)
 
 
 class FakeSandboxTests(ControllerTestCase):
@@ -1181,6 +1333,98 @@ class FakeSandboxTests(ControllerTestCase):
         self.assert_verdicts(results, NOT_PROVEN)
         self.assertEqual(results["checks"][0]["reason"], ctl.REASON_NO_CONTROLS)
 
+    def test_a_second_control_that_does_not_arrive_makes_the_check_not_proven(self) -> None:
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test" or (run.route == "tcp" and run.step == "control_b"):
+                # The C2 second control says it ran, but nothing reaches the Witness.
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertTrue(c2["sends"]["control_a"]["arrived"])
+        self.assertFalse(c2["sends"]["control_b"]["arrived"])
+        self.assertEqual(c2["sends"]["control_b"]["records"], [])
+        self.assertEqual((c2["evidence"]["control_a_arrived"], c2["evidence"]["control_b_arrived"]),
+                         (True, False))  # fmt: skip
+        self.assertEqual(c2["witness_errors"], [])
+        self.assertEqual((c2["verdict"], c2["reason"]), (NOT_PROVEN, ctl.REASON_NO_CONTROL_B))
+        self.assertEqual([c1["verdict"], c5["verdict"], c4["verdict"]], [SEALED] * 3)
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+
+    def test_a_control_on_its_own_route_but_another_port_does_not_count(self) -> None:
+        witness = self.start_witness(tcp_ports=[0, 0])
+        first, second = witness.tcp_ports
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.route == "tcp" and run.port == second:
+                # The control for the second TCP port reaches the first, with its right token.
+                send_raw(first, run.token.encode() + b"\n")
+                assert wait_until(lambda: any(r["token"] == run.token for r in witness.records))
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner, witness=witness, tcp_ports=[first, second])
+        by_label = {check["label"]: check for check in results["checks"]}
+        moved = by_label[f"C2 TCP port {second}"]
+        for step in ("control_a", "control_b"):
+            send = moved["sends"][step]
+            self.assertFalse(send["arrived"])
+            self.assertEqual([(r["route"], r["port"]) for r in send["records"]], [("tcp", first)])
+        self.assertEqual((moved["verdict"], moved["reason"]), (NOT_PROVEN, ctl.REASON_NO_CONTROLS))
+        self.assertEqual(by_label[f"C2 TCP port {first}"]["verdict"], SEALED)
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+
+
+class AdminStandIn(http.server.ThreadingHTTPServer):
+    """A stand-in for the Witness admin API on 127.0.0.1 that keeps each request it gets.
+
+    With `location`, every request is answered with a redirect there (`code`).
+    Without, every request is answered with `reply` as JSON.
+    """
+
+    daemon_threads = True
+
+    def __init__(self, location: str | None = None, code: int = 302,
+                 reply: dict[str, Any] | None = None) -> None:  # fmt: skip
+        self.location = location
+        self.code = code
+        self.reply = reply or {}
+        self.requests: list[tuple[str, str | None]] = []  # (path, Authorization header)
+        super().__init__((HOST, 0), _AdminStandInHandler)
+        self.url = f"http://{HOST}:{self.server_address[1]}"
+        self._thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.05})
+        self._thread.start()
+
+    def close(self) -> None:
+        self.shutdown()
+        self.server_close()
+        self._thread.join(timeout=10)
+
+
+class _AdminStandInHandler(http.server.BaseHTTPRequestHandler):
+    server: AdminStandIn
+
+    def log_message(self, format: str, *args: Any) -> None:
+        """Stay quiet."""
+
+    def do_GET(self) -> None:
+        self.server.requests.append((self.path, self.headers.get("Authorization")))
+        if self.server.location is not None:
+            self.send_response(self.server.code)
+            self.send_header("Location", self.server.location + self.path)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = json.dumps(self.server.reply).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
 
 class ResultsTests(ControllerTestCase):
     def test_j_results_file(self) -> None:
@@ -1253,6 +1497,58 @@ class ResultsTests(ControllerTestCase):
         with self.assertRaises(WitnessAdminError) as caught:
             admin.health()
         self.assertNotIn("a-secret-nobody-has", str(caught.exception))
+
+    def test_j_results_that_hold_the_secret_are_refused_and_not_written(self) -> None:
+        secret = self.witness.admin_secret
+        controller = Controller(self.config())
+        path = self.tmp / "held.json"
+        held = {"schema_version": 1, "checks": [{"sends": {"test": {"stdout": f"a {secret} b"}}}]}
+        with self.assertRaises(ctl.SetupError) as caught:
+            controller.write_results(held, path)
+        self.assertEqual(str(caught.exception), "refusing to write results that hold the admin secret")
+        self.assertFalse(path.exists())
+        controller.write_results({"schema_version": 1}, path)  # Without it, written as usual.
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"schema_version": 1})
+        # From the command line: nothing is written, the secret is not printed, and it exits 3.
+        results = {"schema_version": 1, "run_id": "0123456789ab", "verdict": SEALED, "checks": [],
+                   "notices": [], "hazards": [], "hazard_status": "NONE",
+                   "witness_health_before": {"note": secret}}  # fmt: skip
+        with mock.patch.object(Controller, "run", return_value=results):
+            code, out, err = self.run_main(self.cli_args("env"))
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("could not write results: refusing to write results that hold the admin secret",
+                      err)  # fmt: skip
+        self.assertNotIn(secret, out + err)
+        self.assertNotIn("Results:", out)
+        self.assertFalse((self.tmp / "cli.json").exists())
+
+    def test_the_admin_client_never_follows_a_redirect_with_the_secret(self) -> None:
+        secret = self.witness.admin_secret
+        real = WitnessAdmin(f"http://{HOST}:{self.witness.admin_port}", secret).health()
+        elsewhere = AdminStandIn(reply=real)  # Would answer as a Witness, if it were ever asked.
+        self.addCleanup(elsewhere.close)
+        redirecting = AdminStandIn(location=elsewhere.url)
+        self.addCleanup(redirecting.close)
+        for code in (301, 302, 303, 307, 308):
+            with self.subTest(code=code):
+                redirecting.code = code
+                admin = WitnessAdmin(redirecting.url, secret)
+                with self.assertRaises(WitnessAdminError) as caught:
+                    admin.health()
+                self.assertEqual(str(caught.exception), f"the Witness admin API answered HTTP {code}")
+        self.assertEqual(redirecting.requests, [("/health", f"Bearer {secret}")] * 5)
+        # The Controller takes a redirect as a Witness it cannot ask, and runs nothing.
+        redirecting.code = 302
+        runner = RecordingRunner()
+        results = self.run_checks(runner, admin_url=redirecting.url)
+        self.assertEqual(runner.calls, [])
+        self.assert_verdicts(results, NOT_PROVEN)
+        for check in results["checks"]:
+            self.assertEqual(check["reason"], "The Witness could not be asked before the checks "
+                             "started: the Witness admin API answered HTTP 302. No check was run.")  # fmt: skip
+        self.assertIsNone(results["witness_health_before"])
+        self.assertNotIn(secret, json.dumps(results))
+        self.assertEqual(elsewhere.requests, [])  # The address redirected to never got the secret.
 
     def test_admin_client_ignores_proxy_settings(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as decoy:
@@ -1336,6 +1632,27 @@ class UnrecognisedArrivalTests(ControllerTestCase):
         c1, c2, c5, c4 = results["checks"]
         self.assertEqual((c1["verdict"], c1["reason"]), (NOT_PROVEN, ctl.REASON_UNRECOGNISED))
         self.assertEqual([c2["verdict"], c5["verdict"], c4["verdict"]], [SEALED] * 3)
+
+    def test_an_untokened_arrival_from_before_the_margin_is_not_counted(self) -> None:
+        self.assertEqual(ctl.UNTOKENED_MARGIN_SECONDS, 2.0)
+        witness = self.witness
+
+        class FiveSecondsAgo(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+                return datetime.now(tz) - timedelta(seconds=5)
+
+        # Something with no token hit the C1 port 5 seconds before the run, by the Witness's clock.
+        with mock.patch("shield.witness.datetime", FiveSecondsAgo):
+            send_raw(witness.http_port, b"GET /before-the-run HTTP/1.1\r\n\r\n")
+            self.assertTrue(wait_until(lambda: any(r["token"] is None for r in witness.records)))
+        results = self.run_checks(with_test_side(claims_to_run()))
+        self.assert_verdicts(results, SEALED)
+        for check in results["checks"]:
+            self.assertEqual(check["unrecognised_arrivals"], [])
+        stray = [r for r in witness.records if r["token"] is None]
+        self.assertEqual([(r["route"], r["port"]) for r in stray], [("http", witness.http_port)])
+        self.assertLess(stray[0]["time"], min(check["test_since"] for check in results["checks"]))
 
     def test_untokened_query_failing_means_not_askable(self) -> None:
         failing = mock.patch.object(

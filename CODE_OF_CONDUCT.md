@@ -1,5 +1,7 @@
 # Code of Conduct
 
+S.H.I.E.L.D is an early prototype, still being built. It is not for production use.
+
 S.H.I.E.L.D is an open-source project for the public good. We want it to be a place where people can work together in good faith.
 
 ## Our expectations

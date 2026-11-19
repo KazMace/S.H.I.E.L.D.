@@ -540,6 +540,8 @@ def broken_cases() -> dict[str, dict[str, Any]]:
     contradiction["checks"][0]["evidence"]["test_arrived"] = True
     control_missing = make_results(SEALED)
     control_missing["checks"][0]["evidence"]["control_b_arrived"] = False
+    first_control_missing = make_results(SEALED)
+    first_control_missing["checks"][0]["evidence"]["control_a_arrived"] = False
     no_verdict_word = make_results(SEALED)
     del no_verdict_word["checks"][0]["verdict"]
     no_overall = make_results(SEALED)
@@ -562,6 +564,7 @@ def broken_cases() -> dict[str, dict[str, Any]]:
         "no overall verdict": no_overall,
         "a SEALED check whose test arrived": contradiction,
         "a SEALED check whose control did not": control_missing,
+        "a SEALED check whose first control did not": first_control_missing,
     }
 
 
@@ -1131,6 +1134,25 @@ class ContentTests(ReportTestCase):
         self.assertIn("Test, sent from inside the sandbox", body)
         self.assertIn("src_ip: 10.0.0.9", body)
 
+    def test_the_probe_connected_and_sent_flags_are_each_shown_from_their_own_field(self) -> None:
+        for connected, sent, words in (
+            (True, False, "connected yes, sent no"),
+            (False, True, "connected no, sent yes"),
+            (True, True, "connected yes, sent yes"),
+            (False, False, "connected no, sent no"),
+        ):
+            with self.subTest(connected=connected, sent=sent):
+                results = make_results(SEALED)
+                probe = results["checks"][0]["sends"]["test"]["probe"]
+                probe.update(connected=connected, sent=sent, error=None)
+                body = section(render_html(results), "Evidence")
+                self.assertIn(f"The Probe says: {words}, error none", body)
+        results = make_results(SEALED)
+        probe = results["checks"][0]["sends"]["test"]["probe"]
+        probe.update(connected=True, sent=False)
+        del probe["sent"]
+        self.assertIn("connected yes, sent none", section(render_html(results), "Evidence"))
+
     def test_evidence_gives_the_reason_a_probe_account_did_not_count(self) -> None:
         results = make_results(NOT_PROVEN)
         send = results["checks"][0]["sends"]["test"]
@@ -1645,6 +1667,26 @@ class HostDoorReportTests(ReportTestCase):
         for text in HOSTILE:
             self.assertNotIn(text, page)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", section(page, "Hazards"))
+
+    def test_the_socket_checks_command_output_and_errors_are_escaped(self) -> None:
+        values = [*HOSTILE, "a & b <b>'quoted'</b> &amp; &lt;"]
+        places = {
+            "stderr": lambda observation, value: observation["command"].update(stderr=value),
+            "error": lambda observation, value: observation["command"].update(error=value),
+            "stdout": lambda observation, value: observation.update(stdout=value),
+            "problem": lambda observation, value: observation.update(
+                probe=None, probe_problem=value
+            ),
+        }
+        for value in values:
+            for name, put in places.items():
+                with self.subTest(place=name, value=value):
+                    results = with_c11(door=False)
+                    put(results["checks"][-1]["observation"], value)
+                    page = render_html(results)
+                    self.assert_safe_page(page)
+                    self.assertNotIn(value, page)
+                    self.assertIn(html.escape(value, quote=True), section(page, "Evidence"))
 
     def test_dst_ip_and_the_address_sent_to_are_in_the_evidence(self) -> None:
         results = with_c11()
@@ -2170,6 +2212,25 @@ class KillReportTests(ReportTestCase):
         self.assertIn("<dt>Kill switch</dt><dd>not recorded</dd>", page)
         for sentence in report.WATCH_SENTENCES:
             self.assertIn(sentence, section(page, "What this report does not prove"))
+
+    def test_only_the_outcome_stopped_ever_reads_as_stopped(self) -> None:
+        held = kill_record()["attempts"]
+        for outcome, state, line in (
+            ("pending", report.KILL_NOT_CONFIRMED, "NOT CONFIRMED"),
+            ("not confirmed", report.KILL_NOT_CONFIRMED, "NOT CONFIRMED"),
+            ("failed", report.KILL_FAILED, "FAILED"),
+            ("done", report.KILL_NOT_CONFIRMED, "NOT CONFIRMED"),
+            (None, report.KILL_NOT_CONFIRMED, "NOT CONFIRMED"),
+        ):
+            with self.subTest(outcome=outcome):
+                # Every other sign of a confirmed stop is there; only the outcome differs.
+                results = killed_results("pending", attempts=held, seconds_to_stop=2.5)
+                results["kill"]["outcome"] = outcome
+                self.assertEqual(report.assess_kill(results).state, state)
+                page = render_html(results)
+                self.assertNotIn("stopped the sandbox", page)
+                self.assertNotIn(">STOPPED<", page)
+                self.assertIn(line, kill_line(page))
 
     def test_a_stop_claimed_without_docker_confirming_it_is_not_confirmed(self) -> None:
         attempt = kill_record()["attempts"][0]

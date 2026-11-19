@@ -112,9 +112,9 @@
 <h2>5. Before and during a run</h2>
 <ul>
   <li><b>Before:</b> run every check. Any LEAK or NOT PROVEN means the run should not start.</li>
-  <li><b>During, heartbeat:</b> repeat the light checks on a timer, so a setting changed mid-run is caught.</li>
+  <li><b>During, heartbeat:</b> repeat every route check on a timer, so a setting changed mid-run is caught. Only C12 (name collision) is left out.</li>
   <li><b>During, tripwire:</b> any token reaching the witness raises an alert at once.</li>
-  <li><b>During, host watch:</b> the controller watches the sandbox's outbound packet count from the host. Docker only in the first version.</li>
+  <li><b>During, host watch:</b> the watch reads the sandbox's transmitted byte count from the host, as Docker reports it. Docker only in the first version.</li>
   <li><b>Kill switch:</b> on LEAK or tripwire, cut the sandbox's network, then stop it, and record how long that took. The operator can also trigger it by hand.</li>
 </ul>
 

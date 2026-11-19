@@ -501,6 +501,163 @@
 </table>
 </div>
 
+<h2>18 to 19 November 2026: step 8, planted faults and the blind check</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>18 to 19 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 8. Tests with planted faults, then the blind checker</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The faster test suite was done earlier in this step. See the entry above.</li>
+      <li>A proof list was written: <code>TESTING.html</code> in the project root. It has 142 rows, SHD-001 to SHD-142, in ten sections. Each row is a claim and the tests or files that prove it.</li>
+      <li>Two rare kill-switch cases were run on real Docker with throwaway containers. First, the container is started again after the stop: the tool reported KILL FAILED and exited 1. Second, a new container appears under the same name: the tool reported KILL FAILED, left the new container running and untouched, and exited 1. A third case, Docker not answering, was not run.</li>
+      <li>Planted faults, round one: 103 deliberate faults were planted one at a time in a copy of the project, never the real one. Each was restored and the copy checked clean afterwards. For each fault the row's own tests ran first. If they passed, the whole suite ran.</li>
+      <li>Blind check: a separate blind checker was given only the proof list. It ran the suite itself, confirmed that every test named in the 142 rows exists and passes, and planted 89 faults of its own. These included 25 in the watch and 12 in the kill switch, which round one had not covered. It marked every row before it was allowed to see round one's table, then the two were reconciled.</li>
+      <li>The marks were applied to <code>TESTING.html</code>: 105 rows pass (52 of them with a planted fault caught), 35 are not proven and 2 FAIL.</li>
+      <li>No code, test or other document was changed in this step. Nothing has been fixed.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>One test run at a time throughout.</li>
+      <li>The work copies were compared with a clean copy after every fault.</li>
+      <li>The real project was unchanged throughout. <code>git status</code> showed only the new <code>TESTING.html</code>.</li>
+      <li>The marks file was checked for 142 rows and three fields each before it was applied, and the page's tags were checked after.</li>
+      <li>A sample of the blind checker's findings about the documents was confirmed by hand.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>The suite passes: 689 tests, all pass, and 2 skipped only because the blind checker's copy leaves out <code>reports/</code>. But it has gaps. A missed fault means the code could be broken in that way and no test would notice.</li>
+      <li>Round one: 103 faults, 76 caught, 27 missed. Controller 36 planted, 26 caught, 10 missed. Witness 21, 15, 6. Probe 15, 11, 4. Report writer 21, 17, 4. Demonstration 10, 7, 3.</li>
+      <li>Two of the 27 (C22 and P04) were first counted as caught, but only by timing failures in the watch tests while the machine was heavily loaded. Run again on a quiet machine, the tests passed with the fault in place, so they count as missed.</li>
+      <li>Blind check: 89 faults, 76 caught, 13 missed. All 12 kill-switch faults were caught. The watch missed 3.</li>
+      <li>The misses that matter most:
+        <ul>
+          <li>C03: the second control can be taken from the first control's send.</li>
+          <li>C36: the order can become test, control, control.</li>
+          <li>C34: the admin client can follow redirects while carrying the secret.</li>
+          <li>W10: only the first 16 characters of the admin secret are compared.</li>
+          <li>W13: the admin secret is printed at start-up.</li>
+          <li>W11: the minimum secret length is not pinned.</li>
+          <li>R03: socket-check error text is not escaped in the report.</li>
+          <li>R07: the report believes a SEALED check whose first control did not arrive.</li>
+          <li>D06: demonstration containers can be started with <code>--pid=host</code>.</li>
+          <li>The blind checker's W24 (row SHD-112): no KILL FAILED alarm when the stop is only "not confirmed".</li>
+          <li>Row SHD-086: the never-overlap heartbeat test cannot fail.</li>
+        </ul>
+      </li>
+      <li>The two FAIL rows:
+        <ul>
+          <li>SHD-136: <code>CHANGELOG.md</code> and <code>CODE_OF_CONDUCT.md</code> do not carry the "early prototype" label that the roadmap says each file has.</li>
+          <li>SHD-141: the sealed, leak, proxy-leak and socket sample reports in <code>docs/</code> are older output. They say nothing was watched and there is no kill switch yet, which is no longer true. The watch-alarm sample has no results file in <code>reports/</code>.</li>
+        </ul>
+      </li>
+      <li>Closing the gaps means new tests. That is a separate piece of work and awaits the owner's decision.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>35 rows are not proven and 2 FAIL in <code>TESTING.html</code>. The full reasons are in the page.</li>
+      <li>Some documents do not match the code. The README, roadmap step 6, the design and plan and threat model rows 4 and 6 say the host watch reads an "outbound packet count", but the code reads transmitted bytes from <code>docker stats</code>. Several documents say the heartbeat repeats "the light checks", but it repeats every gate check except C12.</li>
+      <li>The README says "the controller also watches". The watch is <code>shield/watch.py</code>.</li>
+      <li>The third rare kill-switch case, Docker not answering, is not run.</li>
+      <li>The planted-fault tables are working records kept outside the repository.</li>
+      <li>See the follow-up entry below: most of these were closed on 19 November 2026.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
+<h2>19 November 2026: step 8 follow-up, the test gaps closed</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>19 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 8 follow-up. Close the test gaps that the planted faults showed</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>New tests were written for every missed fault from step 8. No code under <code>shield/</code> or <code>demo/</code> was changed. Only six test files changed: <code>tests/test_controller.py</code>, <code>test_watch.py</code>, <code>test_witness.py</code>, <code>test_probe.py</code>, <code>test_report.py</code> and <code>test_demo.py</code>. The suite grew from 689 to 733 tests.</li>
+      <li>Controller and watch: 13 new controller tests and 4 new watch tests. Among them:
+        <ul>
+          <li>The second control not arriving gives NOT PROVEN, tested through the whole Controller.</li>
+          <li>The order of sends is pinned as control, test, control.</li>
+          <li>The admin client refuses redirects, so the secret is never sent on.</li>
+          <li>Results that hold the secret are refused and not written.</li>
+          <li>Each TCP port gets its own test and controls.</li>
+          <li>The KILL FAILED alarm when a stop is only "not confirmed".</li>
+          <li>A heartbeat still running holds back the next one. This replaces reliance on a test that could not fail.</li>
+          <li>The 60 second default interval.</li>
+        </ul>
+      </li>
+      <li>Witness, Probe, report writer and demonstration: 27 new tests. Among them:
+        <ul>
+          <li>A secret that differs only after character 16 is refused on every admin path.</li>
+          <li>Start-up output never holds the secret.</li>
+          <li>The 16 character minimum for the secret.</li>
+          <li>The 64 connection limit, and every command-line default, pinned.</li>
+          <li>No name lookup when the admin server starts.</li>
+          <li>One attempt only on every Probe route.</li>
+          <li>The 300 second maximum and 5 second default timeout.</li>
+          <li>TLS 1.2 minimum.</li>
+          <li>The 150 ms pause between datagrams.</li>
+          <li>Socket-check output is escaped in the report.</li>
+          <li>A SEALED check whose first control did not arrive is not believed.</li>
+          <li>"Connected" and "sent" are each shown from their own field.</li>
+          <li>No docker command gives a container more of the host than the demonstration means to.</li>
+          <li>The 4096 byte tunnel cap.</li>
+          <li>A failed image check of any kind is a missing image.</li>
+        </ul>
+      </li>
+      <li>Documents corrected:
+        <ul>
+          <li>"Outbound packet count" was changed to the transmitted byte count as Docker reports it, and "the light checks" was changed to every route check except C12. This was done in <code>README.md</code>, <code>docs/roadmap.html</code>, <code>docs/design-and-plan.html</code> and <code>docs/threat-model.html</code>.</li>
+          <li>The README now says the watch, not the controller, does the watching.</li>
+          <li>The "early prototype" line was added to <code>CHANGELOG.md</code> and <code>CODE_OF_CONDUCT.md</code>.</li>
+          <li>The sealed, leak, proxy-leak and socket sample reports in <code>docs/</code> were re-rendered from their original results files with the current writer. Verdicts and evidence are unchanged.</li>
+        </ul>
+      </li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>Each new test was shown to pass on the real code and to fail with its fault planted in a copy, by the helper that wrote it.</li>
+      <li>Then, independently, the whole suite was run on the real project one module at a time: 733 tests, all pass (witness 91, probe 66, kill 44, report 144, watch 96, controller 150, demo 142).</li>
+      <li>Then all 27 faults missed in round one were planted again, one at a time, in a copy holding the new tests. All 27 are now caught, each by one of the new tests. The record is kept with the other working records outside the repository.</li>
+      <li>The faults found only by the blind checker (13) were re-planted by the helpers who wrote the tests, not a second time independently.</li>
+      <li><code>git diff</code> for <code>shield/</code> and <code>demo/</code> is empty.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li><code>TESTING.html</code> was re-marked: 131 pass, 11 not proven, 0 FAIL. It was 105, 35 and 2.</li>
+      <li>No bug was found in the code. Every miss was a gap in the tests.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>11 rows remain not proven:
+        <ul>
+          <li>SHD-015: SIGINT and a busy port are not tested.</li>
+          <li>SHD-020: no test that the dns route never looks the name up.</li>
+          <li>SHD-063.</li>
+          <li>SHD-080: only the verdict, labels and run id are compared between page and file.</li>
+          <li>SHD-122: needs a human reader.</li>
+          <li>SHD-129, SHD-130, SHD-131 and SHD-138: design and process rules that no test can show.</li>
+          <li>SHD-141: <code>docs/sample-report-watch-alarm.html</code> has no results file in <code>reports/</code>, so it cannot be re-rendered.</li>
+          <li>SHD-142: steps 9 and 10 are not done.</li>
+        </ul>
+      </li>
+      <li>For the security review (step 9): the Controller prints each check's reason before the secret check on the results file runs. The reasons are fixed text today, so nothing leaks, but it should be looked at.</li>
+      <li>A timed-out image check in the demonstration's preflight gives the "image is not on this machine" message, which is slightly misleading.</li>
+      <li>One new Probe test measures real time between datagrams (each gap between 0.10 and 0.40 seconds) and could fail on a very heavily loaded machine.</li>
+      <li>The third rare kill-switch case (Docker not answering) is still not run.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

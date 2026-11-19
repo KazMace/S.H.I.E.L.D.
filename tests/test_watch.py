@@ -315,6 +315,43 @@ class HeartbeatTests(WatchTestCase):
         for earlier, later in zip(starts, starts[1:]):
             self.assertGreaterEqual(later - earlier, 12.0)
 
+    def test_a_heartbeat_still_running_holds_back_the_next_one(self) -> None:
+        clock = self.clock
+        beats: list[tuple[float, float]] = []  # (start, end) of each heartbeat, on the fake clock
+
+        class Busy:
+            def __init__(self, until: float) -> None:
+                self.until = until
+
+            def is_alive(self) -> bool:
+                return clock.now < self.until
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name != "shield-watch-heartbeat":
+                return run_inline(work, name)
+            work()  # Its results are ready at once, but its thread stays busy for 25 seconds.
+            beats.append((clock.now, clock.now + 25.0))
+            return Busy(clock.now + 25.0)
+
+        watch = self.make(interval=10.0, duration=100.0)
+        watch._spawn = spawn
+        self.assertEqual(watch.run(), 0)
+        self.assertEqual([start for start, _ in beats], [10.0, 35.0, 60.0, 85.0])
+        for (_, end), (start, _) in zip(beats, beats[1:]):
+            self.assertGreaterEqual(start, end)  # Never two at once.
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["heartbeats"], 3)  # The fourth was still running.
+
+    def test_the_default_interval_is_60_seconds(self) -> None:
+        self.assertEqual(WatchSettings().interval, 60.0)
+        parser = watch_module._build_parser()
+        args = parser.parse_args(["--witness-host", "192.0.2.1", "--sandbox-exec", "env"])
+        self.assertEqual(args.interval, 60.0)
+        self.assertIn("(default 60,", " ".join(parser.format_help().split()))
+
     def test_a_leak_heartbeat_alarms(self) -> None:
         watch = self.make([sealed(), sealed(), [SEALED, LEAK], sealed()])
         self.assertEqual(watch.run(), 1)
@@ -614,6 +651,23 @@ class HostWatchTests(WatchTestCase):
         assert watch.results is not None
         samples = watch.results["host_watch"]["samples"]
         self.assertEqual([s["inside_heartbeat"] for s in samples[:3]], [True, True, False])
+
+    def test_a_count_that_goes_down_is_noted_as_a_reset_and_never_alarms(self) -> None:
+        for mode in ("report", "alert"):
+            with self.subTest(mode=mode):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                # Outside the windows from 10 seconds on: 500, then down to 200 at 20.
+                watch = self.run_host(mode, [0.0, 0.0, 500.0, 500.0, 200.0, 200.0, 200.0])
+                self.assertEqual(watch.exit_code, 0)
+                self.assertEqual(self.kinds(watch), [])
+                assert watch.results is not None
+                notes = [e for e in watch.results["timeline"] if e["kind"] == "host"]
+                self.assertEqual(len(notes), 1)
+                self.assertEqual(notes[0]["text"], "The sandbox's transmitted count went down, so "
+                                 "its network may have been reset.")  # fmt: skip
+                self.assertEqual((notes[0]["container"], notes[0]["transmitted_bytes"]),
+                                 ("box", 200.0))  # fmt: skip
 
     def test_a_heartbeat_window_covers_its_whole_run_and_a_margin(self) -> None:
         # A heartbeat at 20 that takes 6 seconds: samples from 15 to 30 are inside.
@@ -1291,6 +1345,28 @@ class KillFailureTests(KillWatchTestCase):
         page = (self.tmp / "watch.html").read_text(encoding="utf-8")
         self.assertIn("The stop of the sandbox was NOT CONFIRMED", page)
         self.assertNotIn("The kill switch stopped the sandbox", page)
+
+    def test_a_stop_that_is_only_not_confirmed_alarms_kill_failed_at_once(self) -> None:
+        watch = self.make_kill(duration=None)
+        self.docker.silent = True  # Docker never answers: the stop is not confirmed, not failed.
+        self.arrive(3.0)
+        self.clock.at(30.0, lambda: watch.request_stop("interrupted"))
+        self.assertEqual(watch.run(), watch_module.EXIT_KILL_NOT_CONFIRMED)
+        kill = self.kill(watch)
+        self.assertEqual([a["outcome"] for a in kill["attempts"]], ["not confirmed"] * 3)
+        failed = self.alerts(watch, "kill-failed")
+        self.assertTrue(failed, self.kinds(watch))
+        first = failed[0]
+        self.assertEqual(first["severity"], ALARM)
+        self.assertEqual((first["details"]["outcome"], first["details"]["attempt"],
+                          first["details"]["stage2"]), ("not confirmed", 1, "not confirmed"))  # fmt: skip
+        self.assertEqual(sum(a["count"] for a in failed), 3)  # One for each attempt.
+        alarm = "ALARM: KILL FAILED: the kill switch could not confirm that the sandbox container is "
+        first_line = next(i for i, line in enumerate(self.lines) if line.startswith(alarm))
+        stage2 = next(i for i, line in enumerate(self.lines)
+                      if line.startswith("Kill switch: Stage 2, stop: NOT CONFIRMED."))  # fmt: skip
+        self.assertEqual(first_line, stage2 + 2)  # The stage, the result, then the alarm.
+        self.assertLess(first_line, self.lines.index("Kill switch: Attempt 2 (retry)."))
 
     def test_a_container_that_comes_back_is_an_alarm_and_is_stopped_again(self) -> None:
         watch = self.make_kill(duration=None)

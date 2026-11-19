@@ -1,5 +1,7 @@
 # Changelog
 
+S.H.I.E.L.D is an early prototype, still being built. It is not for production use.
+
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
@@ -14,6 +16,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Test suite made faster (about ten minutes down to about five) without changing what any test checks. Tests shorten waits through small optional settings; the tool's own defaults are unchanged.
 - Watch during a run added (`shield/watch.py`): a check before watching, repeated checks, a tripwire on every arrival at the Witness, and an optional host watch for Docker containers. Alarms go to the screen, a file and an optional command. The demonstration gained an "opened mid-run" case.
 - Kill switch added (`shield/kill.py`), off unless `--kill-on leak` or `--kill-on alarm` is given to the watch: it cuts a Docker container's network, then stops it, and counts each stage only when Docker confirms it. A stop that is not confirmed is a KILL FAILED alarm and is tried again. It can be used by hand with `python3 -m shield.kill`, or with SIGUSR1 during a watch. The watch has two new exit codes (4 and 5), the report a "Kill switch" section, and the "opened mid-run" demonstration now stops its container.
+- Proof list added (`TESTING.html`): 142 rows, SHD-001 to SHD-142, each a claim and the tests or files that prove it.
+- Planted-fault testing run: 103 faults planted one at a time in a copy of the project, 76 caught and 27 missed. A blind check by a separate checker then planted 89 more, 76 caught and 13 missed. Two rare kill-switch cases were also run on real Docker with throwaway containers; a third (Docker not answering) was not.
+- Proof list marked: 105 rows pass, 35 not proven and 2 FAIL. No code or tests were changed. The gaps were closed in the follow-up below.
+- Step 8 follow-up: 44 tests added to close every gap the planted faults showed (suite now 733 tests). No code changed. All 27 round-one faults were planted again and are now caught. Proof list now 131 pass, 11 not proven, 0 FAIL.
+- Documents corrected: the host watch reads the transmitted byte count, not a packet count; the heartbeat repeats every route check except C12; four sample reports re-rendered; "early prototype" line added to `CHANGELOG.md` and `CODE_OF_CONDUCT.md`.
 - Check C11 (host doors) added: the host's own address on the sandbox's network, and container-runtime control sockets visible inside the sandbox. Check C12 (name collision) added as a hazard, separate from the route verdict. The Witness can listen on more than one address and records which address each arrival came in on.
 - HTTPS added to check C1, and check C8 (allowed proxy) added. The demonstration gained two proxy cases and a small forward proxy used only by the demonstration.
 - Checks C5 (UDP) and C4 (DNS sent direct) added. Each UDP and DNS test is sent three times. The Witness health report now shows whether each listener is alive.
