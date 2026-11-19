@@ -1381,8 +1381,17 @@ KILL_ARMED = "armed"  # On, and never set off.
 KILL_STOPPED = "stopped"
 KILL_FAILED = "failed"
 KILL_NOT_CONFIRMED = "not confirmed"
-KILL_MODES = {"off": "off", "leak": "on proof of a route out", "alarm": "on any alarm",
+KILL_MODES = {"off": "off", "leak": "on proof of a route out", "alarm": "on an alarm",
               "by hand": "by hand"}  # fmt: skip
+# At the alarm level, whether an unknown token or an arrival with no valid token set it off, as
+# the record's kill_on_unrecognised says (D52). An older record does not say.
+KILL_ALARM_WORDS = {
+    False: "on any alarm except an unknown token or an arrival with no valid token, which "
+    "anyone who can reach the Witness can send",
+    True: "on any alarm, including an unknown token or an arrival with no valid token",
+    None: "on an alarm; whether an unknown token or an arrival with no valid token set it off "
+    "is not recorded",
+}
 KILL_STAGE_WORDS = {
     "confirmed": "confirmed", "not possible": "not possible", "not needed": "not needed",
     "failed": "FAILED", "not confirmed": "NOT CONFIRMED", "stayed stopped": "still stopped",
@@ -1860,10 +1869,20 @@ def _alerts_section(results: dict[str, Any]) -> str:
     )
 
 
-def _kill_setting(value: Any) -> str:
-    if isinstance(value, str) and value in KILL_MODES:
-        return "off" if value == "off" else f"on: {KILL_MODES[value]} ({escape(value)})"
-    return _say(value)
+def _kill_setting(kill: dict[str, Any]) -> str:
+    """The kill switch's setting, from its record: its level, and at "alarm" what counts (D52)."""
+    value = kill.get("mode")
+    if not isinstance(value, str) or value not in KILL_MODES:
+        return _say(value)
+    if value == "off":
+        return "off"
+    words, setting = KILL_MODES[value], escape(value)
+    if value == "alarm":
+        unrecognised = kill.get("kill_on_unrecognised")
+        words = KILL_ALARM_WORDS[unrecognised if isinstance(unrecognised, bool) else None]
+        if unrecognised is True:
+            setting += ", --kill-on-unrecognised"
+    return f"on: {words} ({setting})"
 
 
 def _seconds_after(value: Any, by_hand: bool) -> str:
@@ -1946,7 +1965,7 @@ def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
                      KILL_FAILED: '<span class="bad">FAILED</span>',
                      KILL_NOT_CONFIRMED: '<span class="bad">NOT CONFIRMED</span>'}  # fmt: skip
     rows = [
-        ("Setting", _kill_setting(data.get("mode"))),
+        ("Setting", _kill_setting(data)),
         ("Container", _show(data.get("container"))),
         ("Container id", _show(data.get("container_id"))),
         ("How it works", _say(data.get("method"))),
@@ -2113,7 +2132,7 @@ def _watched(results: dict[str, Any]) -> str:
         ("An arrival with no valid token counts as", _say(settings.get("untokened"))),
         ("Command run for each alarm", _command(settings.get("on_alert"))
          if settings.get("on_alert") else "none"),
-        ("Kill switch", _kill_setting(_dict(results.get("kill")).get("mode"))
+        ("Kill switch", _kill_setting(_dict(results.get("kill")))
          if "kill" in results else NOT_RECORDED),
         ("Alerts file", _say(settings.get("alerts_file"))),
     ]  # fmt: skip

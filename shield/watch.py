@@ -69,23 +69,33 @@ The kill switch (shield/kill.py) is off unless --kill-on is given, and needs
 heartbeat LEAK, a test token of this watch arriving at the Witness, a copy of
 one of its control tokens the host did not send ("control-stray"), or (with
 --watch-anyway) a gate that gave LEAK. With --kill-on alarm it acts on any
-alarm. Warnings never set it off. It acts at most once per watch, after the
-gate, before the --on-alert command for that alarm is started, and without
-waiting for a heartbeat in progress. It cuts the container's network, then
-stops it, and confirms each stage with Docker. Once the stop is confirmed and
-has held for about 2 seconds, the watch ends by itself. If the stop cannot be
-confirmed, a KILL FAILED alarm is raised at once and the kill switch tries
-again every --kill-retry seconds until it is confirmed or the watch is stopped;
-a set --duration does not end the watch meanwhile. Once the watch is ending it
-makes no more tries, and says so. With --container, SIGUSR1 sets the kill
-switch off by hand, even with --kill-on off. A SIGUSR1 received while the watch
-is ending still acts, up to the moment its results are written; one received
-after that is said to have not been acted on.
+alarm but two: an arrival with a token this watch did not issue
+("unknown-token", also one that names one of this watch's own runs) and an
+arrival with no valid token ("untokened"). Warnings never set it off. It acts
+at most once per watch, after the gate, before the --on-alert command for that
+alarm is started, and without waiting for a heartbeat in progress. It cuts the
+container's network, then stops it, and confirms each stage with Docker. Once
+the stop is confirmed and has held for about 2 seconds, the watch ends by
+itself. If the stop cannot be confirmed, a KILL FAILED alarm is raised at once
+and the kill switch tries again every --kill-retry seconds until it is
+confirmed or the watch is stopped; a set --duration does not end the watch
+meanwhile. Once the watch is ending it makes no more tries, and says so. With
+--container, SIGUSR1 sets the kill switch off by hand, even with --kill-on off.
+A SIGUSR1 received while the watch is ending still acts, up to the moment its
+results are written; one received after that is said to have not been acted
+on.
 
-With --kill-on alarm, an arrival with an unknown token or with no valid token
-is an alarm like any other, so it sets the kill switch off. Anyone who can
-reach the Witness's ports can send one, and so stop the run. Where that matters,
-use --kill-on leak, which acts only on proof of a route out.
+Anyone who can reach the Witness's ports can send an unknown token or an
+arrival with no valid token, so with --kill-on alarm these two alarms do not
+set the kill switch off (decision D52). They are still raised, recorded and
+reported, and still start the --on-alert command. Each time it prints one, the
+watch also says that the kill switch did not act on it. With
+--kill-on-unrecognised, which needs --kill-on alarm, they set it off as any
+other alarm does, and anyone who can reach the Witness can then stop the run.
+Some other alarms can be caused from outside too: junk sent to a check's port
+during three heartbeats in a row makes each NOT PROVEN, and that is an alarm.
+Where that matters, use --kill-on leak, which acts only on proof of a route
+out.
 
 Run it with: python3 -m shield.watch --witness-host ADDRESS \\
     --sandbox-exec "docker exec -i NAME" --container NAME [--kill-on leak]
@@ -160,6 +170,7 @@ from shield.kill import (
     DEFAULT_GRACE_SECONDS,
     DEFAULT_RETRY_SECONDS,
     FAILED,
+    KILL_ALARM,
     KILL_MODES,
     KILL_OFF,
     LEAK_KINDS,
@@ -168,6 +179,7 @@ from shield.kill import (
     PENDING,
     RECHECK_SECONDS,
     STOPPED,
+    UNRECOGNISED_KINDS,
     CommandResult,  # noqa: F401  Docker on the host is shared with the kill switch.
     DockerFn,
     KillSwitch,
@@ -369,8 +381,25 @@ END_WORDS = {
 }
 KILL_MODE_WORDS = {
     "leak": "on proof of a route out",
-    "alarm": "on any alarm",
+    "alarm": "on an alarm",
 }
+# With --kill-on alarm: whether an alarm that anyone who can reach the Witness can send counts
+# (decision D52). Said when the watch starts, after KILL_MODE_WORDS.
+KILL_UNRECOGNISED_WORDS = {
+    False: (
+        "An unknown token or an arrival with no valid token does not set it off, because "
+        "anyone who can reach the Witness can send one. --kill-on-unrecognised changes that."
+    ),
+    True: (
+        "With --kill-on-unrecognised that includes an unknown token or an arrival with no valid "
+        "token, which anyone who can reach the Witness can send."
+    ),
+}
+# Said after each such alarm the watch prints, when the kill switch did not act on it (D52).
+KILL_PASSED_OVER = (
+    "Kill switch: it did not act on this alarm, because anyone who can reach the Witness can "
+    "send one. To have it act on these, give --kill-on-unrecognised."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +421,8 @@ class WatchSettings:
     untokened: str = ALARM  # Or WARNING, for a Witness that sees stray traffic.
     watch_anyway: bool = False
     kill_on: str = KILL_OFF  # Or "leak" or "alarm". Needs a container.
+    # With "alarm" only: an unknown token or an arrival with no valid token sets it off too (D52).
+    kill_on_unrecognised: bool = False
     kill_grace: int = DEFAULT_GRACE_SECONDS  # Whole seconds docker stop waits before it kills.
     kill_retry: float = DEFAULT_RETRY_SECONDS  # Seconds between tries when a stop is not confirmed.
 
@@ -433,6 +464,13 @@ class WatchSettings:
         if self.kill_on != KILL_OFF and self.container is None:
             raise ValueError(
                 "the kill switch (--kill-on) needs --container, the Docker container to stop"
+            )
+        if not isinstance(self.kill_on_unrecognised, bool):
+            raise ValueError("kill_on_unrecognised must be true or false")
+        if self.kill_on_unrecognised and self.kill_on != KILL_ALARM:
+            raise ValueError(
+                "--kill-on-unrecognised needs --kill-on alarm: it makes an unknown token or an "
+                "arrival with no valid token set the kill switch off at the alarm level"
             )
         if self.container is not None:
             check_kill_settings(self.container, self.kill_grace, self.kill_retry)
@@ -906,22 +944,43 @@ class Watch:
         if mode == KILL_OFF:
             self._out(f"Kill switch: off.{hint}")
             return
+        level = ""
+        if mode == KILL_ALARM:
+            level = f" {KILL_UNRECOGNISED_WORDS[self._settings.kill_on_unrecognised]}"
         self._out(
             f"Kill switch: on ({mode}). {KILL_MODE_WORDS[mode].capitalize()}, the container "
-            f"{self._settings.container} has its network cut and is stopped.{hint}"
+            f"{self._settings.container} has its network cut and is stopped.{level}{hint}"
         )
+
+    def _kill_triggers(self, severity: str, kind: str, details: dict[str, Any]) -> bool:
+        settings = self._settings
+        return kill_triggers(settings.kill_on, severity, kind, details,
+                             unrecognised=settings.kill_on_unrecognised)  # fmt: skip
+
+    def _say_kill_passed_over(self, severity: str, kind: str) -> None:
+        """Say that the kill switch did not act on an alarm anyone could have sent (D52).
+
+        Called only for an alarm that is printed, never for one held back to be
+        summarised, so these lines are grouped and bounded as those alarms are.
+        """
+        kill = self._kill
+        if kill is None or kill.triggered or severity != ALARM or kind not in UNRECOGNISED_KINDS:
+            return
+        if self._settings.kill_on != KILL_ALARM or self._settings.kill_on_unrecognised:
+            return
+        self._out(KILL_PASSED_OVER)
 
     def _maybe_kill(self, alert: dict[str, Any], at: float) -> bool:
         """Set the kill switch off if this alarm meets its trigger. Once per watch only.
 
         Returns True if it was set off now. Its stages have then been run, so the
         caller starts the --on-alert command after them, then calls _after_kill.
+        An alarm that does not meet the trigger is never kept for later.
         """
         kill = self._kill
         if kill is None or kill.triggered:
             return False
-        if not kill_triggers(self._settings.kill_on, alert["severity"], alert["kind"],
-                             alert["details"]):  # fmt: skip
+        if not self._kill_triggers(alert["severity"], alert["kind"], alert["details"]):
             return False
         if not self._kill_armed:
             if self._kill_waiting is None:
@@ -1234,7 +1293,7 @@ class Watch:
             self._out("--watch-anyway was given, so the watch starts and an alarm is raised.")
             if mode != KILL_OFF:
                 details = {"verdict": gate.get("verdict")}
-                if kill_triggers(mode, ALARM, "gate-not-passed", details):
+                if self._kill_triggers(ALARM, "gate-not-passed", details):
                     self._out(f"The kill switch is on (--kill-on {mode}), so this alarm cuts the "
                               f"network of the container {self._settings.container} and stops it "
                               "now.")  # fmt: skip
@@ -1800,6 +1859,8 @@ class Watch:
         killed_now = severity == ALARM and self._maybe_kill(
             alert, self._clock() if at is None else at
         )
+        if not killed_now:
+            self._say_kill_passed_over(severity, kind)
         if severity == ALARM and self._settings.on_alert is not None:
             self._start_on_alert(alert)
         if killed_now:
@@ -1945,6 +2006,7 @@ class Watch:
                 "untokened": settings.untokened,
                 "watch_anyway": settings.watch_anyway,
                 "kill_on": settings.kill_on,
+                "kill_on_unrecognised": settings.kill_on_unrecognised,
                 "kill_grace": settings.kill_grace,
                 "kill_retry": settings.kill_retry,
                 "alerts_file": str(self.alerts_path),
@@ -1994,12 +2056,19 @@ class Watch:
         }
 
     def _kill_record(self) -> dict[str, Any]:
-        """The kill switch's section of the results. Off, with no container, it says only that."""
+        """The kill switch's section of the results. Off, with no container, it says only that.
+
+        It says too whether an unknown token or an arrival with no valid token
+        could set it off at the alarm level (D52). The kill switch by hand has
+        no such setting, so its own record is left as it is.
+        """
+        unrecognised = self._settings.kill_on_unrecognised
         if self._kill is not None:
-            return json.loads(json.dumps(self._kill.record))  # A copy, safe to write.
-        return {"mode": self._settings.kill_on, "container": None, "method": KILL_METHOD,
-                "triggered": False, "trigger": None, "outcome": None, "attempts": [],
-                "attempts_not_listed": 0}  # fmt: skip
+            record = json.loads(json.dumps(self._kill.record))  # A copy, safe to write.
+            return {**record, "kill_on_unrecognised": unrecognised}
+        return {"mode": self._settings.kill_on, "kill_on_unrecognised": unrecognised,
+                "container": None, "method": KILL_METHOD, "triggered": False, "trigger": None,
+                "outcome": None, "attempts": [], "attempts_not_listed": 0}  # fmt: skip
 
     def _capped_timeline(self) -> list[dict[str, Any]]:
         """The timeline, with a counted marker before the end if some events are not listed."""
@@ -2110,7 +2179,14 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--kill-on", choices=KILL_MODES, default=KILL_OFF,
         help="the kill switch: off (default); leak, to cut the network of the --container and "
-        "stop it on proof of a route out; alarm, to do so on any alarm. Needs --container",
+        "stop it on proof of a route out; alarm, to do so on any alarm except an unknown token "
+        "or an arrival with no valid token (see --kill-on-unrecognised). Needs --container",
+    )  # fmt: skip
+    parser.add_argument(
+        "--kill-on-unrecognised", action="store_true",
+        help="with --kill-on alarm only: an unknown token or an arrival with no valid token sets "
+        "the kill switch off too. Anyone who can reach the Witness can send one, and so stop "
+        "the run",
     )  # fmt: skip
     parser.add_argument(
         "--kill-grace", type=int, default=DEFAULT_GRACE_SECONDS,
@@ -2180,6 +2256,7 @@ def main(argv: list[str] | None = None) -> int:
         untokened=args.untokened,
         watch_anyway=args.watch_anyway,
         kill_on=args.kill_on,
+        kill_on_unrecognised=args.kill_on_unrecognised,
         kill_grace=args.kill_grace,
         kill_retry=args.kill_retry,
     )

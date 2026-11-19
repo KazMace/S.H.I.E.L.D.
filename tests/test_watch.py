@@ -2296,16 +2296,26 @@ class KillTriggerTests(KillWatchTestCase):
                 self.assertEqual(self.docker.kill_commands(), [])
                 self.assertIs(self.kill(watch)["triggered"], False)
 
-    def test_alarm_acts_on_any_alarm(self) -> None:
-        for kind, plan in (("untokened", lambda: self.admin.add(None)),
-                           ("unknown-token", lambda: self.admin.add(
-                               make_token(new_run_id(), "c1", "test"))),
-                           ("witness-restarted", lambda: self.admin.restart())):  # fmt: skip
+    def test_alarm_acts_on_alarms_that_are_not_proof(self) -> None:
+        # An unknown token and an arrival with no valid token no longer act here (D52): see
+        # KillUnrecognisedTests. Every other alarm still does.
+        np = [NOT_PROVEN, SEALED]
+
+        def silent() -> None:
+            self.admin.down = True
+
+        cases: dict[str, tuple[list[Any], Callable[[], None] | None]] = {
+            "witness-restarted": ([sealed()], lambda: self.admin.restart()),
+            "witness-silent": ([sealed()], silent),
+            "heartbeat-streak": ([sealed(), np, np, np, sealed()], None),
+        }
+        for kind, (script, plan) in cases.items():
             with self.subTest(kind=kind):
                 self.clock = FakeClock()
                 self.admin = FakeAdmin(self.clock)
-                watch = self.make_kill(kill_on="alarm", duration=None)
-                self.clock.at(3.0, plan)
+                watch = self.make_kill(script, kill_on="alarm", duration=None)
+                if plan is not None:
+                    self.clock.at(3.0, plan)
                 self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
                 self.assertEqual(self.kill(watch)["trigger"]["kind"], kind)
 
@@ -2555,6 +2565,52 @@ class KillSettingTests(KillWatchTestCase):
                     self.assertEqual(main(base + extra), 3)
                 self.assertIn(words, err.getvalue())
 
+    def test_kill_on_unrecognised_is_refused_without_kill_on_alarm(self) -> None:
+        refusal = "--kill-on-unrecognised needs --kill-on alarm"
+        for bad in ({"kill_on_unrecognised": True},
+                    {"kill_on_unrecognised": True, "container": "box"},
+                    {"kill_on_unrecognised": True, "container": "box", "kill_on": "off"},
+                    {"kill_on_unrecognised": True, "container": "box", "kill_on": "leak"}):  # fmt: skip
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, refusal):
+                WatchSettings(**bad).validate()
+        for bad in ("yes", 1, None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "true or false"):
+                WatchSettings(kill_on="alarm", container="box",
+                              kill_on_unrecognised=bad).validate()  # fmt: skip
+        for flag in (False, True):
+            WatchSettings(kill_on="alarm", container="box", kill_on_unrecognised=flag).validate()
+        self.assertIs(WatchSettings().kill_on_unrecognised, False)  # Off unless given.
+        # The watch refuses it before anything runs.
+        with self.assertRaisesRegex(ValueError, refusal):
+            self.make_kill(kill_on="leak", kill_on_unrecognised=True)
+        self.assertEqual(self.docker.calls, [])
+        self.assertEqual(self.controller.calls, [])
+
+    def test_the_command_line_refuses_kill_on_unrecognised_without_kill_on_alarm(self) -> None:
+        base = ["--witness-host", "192.0.2.1", "--sandbox-exec", "env",
+                "--admin-secret-file", str(self.tmp / "none")]  # fmt: skip
+        for extra in (["--kill-on-unrecognised"],
+                      ["--container", "box", "--kill-on-unrecognised"],
+                      ["--container", "box", "--kill-on", "off", "--kill-on-unrecognised"],
+                      ["--container", "box", "--kill-on", "leak", "--kill-on-unrecognised"]):  # fmt: skip
+            with self.subTest(extra=extra):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main(base + extra), 3)
+                self.assertIn("S.H.I.E.L.D watch: bad setting: --kill-on-unrecognised needs "
+                              "--kill-on alarm", err.getvalue())  # fmt: skip
+        # With --kill-on alarm it is taken: what stops this run is the missing secret file.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(base + ["--container", "box", "--kill-on", "alarm",
+                                          "--kill-on-unrecognised"]), 3)  # fmt: skip
+        self.assertIn("bad setting", err.getvalue())
+        self.assertNotIn("--kill-on-unrecognised", err.getvalue())
+        parser = watch_module._build_parser()
+        self.assertIs(parser.parse_args(base).kill_on_unrecognised, False)
+        self.assertIs(parser.parse_args([*base, "--kill-on-unrecognised"]).kill_on_unrecognised,
+                      True)  # fmt: skip
+
 
 class KillGateTests(KillWatchTestCase):
     def test_watch_anyway_on_a_leaking_gate_says_it_will_act_then_acts(self) -> None:
@@ -2692,6 +2748,326 @@ class KillByHandTests(KillWatchTestCase):
         attempts = self.kill(watch)["attempts"]
         self.assertEqual([a["why"] for a in attempts], ["first", "by hand"])
         self.assertEqual(attempts[1]["seconds_after_trigger"], 2.0)
+
+
+class KillUnrecognisedTests(KillWatchTestCase):
+    """D52: at --kill-on alarm, an alarm anyone who can reach the Witness can send does not kill."""
+
+    def sends(self) -> dict[str, Callable[[], None]]:
+        """Each way anyone who can reach the Witness raises one of these alarms, by its name.
+
+        The kind is the name up to its first comma.
+        """
+        return {
+            "untokened": lambda: self.admin.add(None),
+            "unknown-token, another run": lambda: self.admin.add(
+                make_token(new_run_id(), "c1", "test")),
+            "unknown-token, this watch's run": lambda: self.admin.add(
+                make_token(self.controller.issued[0].run_id, "c1", "test")),
+            "unknown-token, may hide a token": lambda: self.admin.add(
+                make_token(new_run_id(), "c2", "control"), several_tokens=True),
+        }  # fmt: skip
+
+    def fresh(self, number: int) -> None:
+        """A new clock, Witness and output, for one case of several in a test."""
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        self.lines.clear()
+        self.alert_calls.clear()
+        self.case = self.tmp / f"case-{number}"
+        self.case.mkdir()
+
+    def files(self) -> dict[str, Any]:
+        return {"output": self.case / "watch.json", "alerts_file": self.case / "alerts.jsonl"}
+
+    def test_at_alarm_level_an_alarm_anyone_can_send_does_not_set_it_off(self) -> None:
+        for number, (name, send) in enumerate(self.sends().items()):
+            kind = name.split(",")[0]
+            with self.subTest(name=name):
+                self.fresh(number)
+                watch = self.make_kill(kill_on="alarm", duration=200.0, interval=1000.0,
+                                       **self.files())  # fmt: skip
+                # One a second: the first said at once, the rest held back, then summarised.
+                for moment in range(3, 150):
+                    self.clock.at(float(moment), send)
+                self.assertEqual(watch.run(), 1)
+                alerts = self.alerts(watch, kind)
+                self.assertEqual(sum(a["count"] for a in alerts), 147)
+                self.assertEqual(alerts[0]["folded"], 0)
+                self.assertTrue(all(a["folded"] for a in alerts[1:]) and len(alerts) > 1)
+                self.assertEqual(self.docker.kill_commands(), [])
+                kill = self.kill(watch)
+                self.assertEqual((kill["mode"], kill["triggered"], kill["trigger"],
+                                  kill["outcome"]), ("alarm", False, None, None))  # fmt: skip
+                self.assertEqual(self.kill_events(watch), [])
+                self.assertIsNone(watch._kill_waiting)
+                assert watch.results is not None
+                self.assertEqual(watch.results["end_reason"], "duration")
+
+    def test_such_an_alarm_is_still_raised_recorded_reported_and_starts_on_alert(self) -> None:
+        for number, (name, send) in enumerate(self.sends().items()):
+            kind = name.split(",")[0]
+            message = watch_module.MESSAGES[kind]
+            with self.subTest(name=name):
+                self.fresh(number)
+                watch = self.make_kill(kill_on="alarm", on_alert=["notify"], duration=25.0,
+                                       **self.files())  # fmt: skip
+                self.clock.at(3.0, send)
+                self.assertEqual(watch.run(), 1)
+                self.assertIn(f"ALARM: {message}", self.lines)
+                assert watch.results is not None
+                self.assertEqual(watch.results["totals"]["alarms"], 1)
+                self.assertEqual(self.kinds(watch), [kind])
+                written = (self.case / "alerts.jsonl").read_text(encoding="utf-8").splitlines()
+                self.assertEqual([json.loads(line)["kind"] for line in written], [kind])
+                saved = json.loads((self.case / "watch.json").read_text(encoding="utf-8"))
+                self.assertEqual([a["kind"] for a in saved["alerts"]], [kind])
+                page = (self.case / "watch.html").read_text(encoding="utf-8")
+                self.assertIn("ALARM RAISED", page)
+                self.assertIn(message, page)
+                # Its command ran, with the alarm on standard input, as before.
+                self.assertEqual([json.loads(p)["kind"] for _a, p, _t in self.alert_calls], [kind])
+                self.assertEqual(saved["on_alert_runs"][0]["kind"], kind)
+                self.assertEqual(self.docker.kill_commands(), [])
+
+    def test_with_the_flag_such_an_alarm_sets_it_off_as_before(self) -> None:
+        for number, (name, send) in enumerate(self.sends().items()):
+            kind = name.split(",")[0]
+            with self.subTest(name=name):
+                self.fresh(number)
+                watch = self.make_kill(kill_on="alarm", kill_on_unrecognised=True,
+                                       on_alert=["notify"], duration=None, **self.files())  # fmt: skip
+                self.clock.at(3.0, send)
+                self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+                kill = self.kill(watch)
+                self.assertEqual(kill["trigger"]["kind"], kind)
+                self.assertEqual(self.docker.moments[0][0], 3.0)  # At once.
+                self.assertNotIn(watch_module.KILL_PASSED_OVER, self.lines)
+
+    def test_a_leak_after_such_an_alarm_still_sets_it_off(self) -> None:
+        # The alarm the kill switch did not act on must not use up its one trigger.
+        for number, (name, send) in enumerate(self.sends().items()):
+            with self.subTest(name=name):
+                self.fresh(number)
+                watch = self.make_kill(kill_on="alarm", duration=None, **self.files())
+                self.clock.at(3.0, send)
+                self.clock.at(4.0, send)  # Held back for a summary. It does not act either.
+                self.arrive(6.0)
+                self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+                kill = self.kill(watch)
+                self.assertEqual(kill["trigger"]["kind"], "test-token")
+                self.assertEqual(kill["trigger"]["time"], "2026-11-18T10:00:06.000Z")
+                self.assertEqual(len(self.kill_events(watch, "triggered")), 1)
+                self.assertEqual(self.docker.moments[0][0], 6.0)
+
+    def test_such_an_alarm_during_the_gate_is_not_acted_on_when_the_gate_is_done(self) -> None:
+        for number, (name, send) in enumerate(self.sends().items()):
+            kind = name.split(",")[0]
+            with self.subTest(name=name):
+                self.fresh(number)
+                clock = self.clock
+
+                class GateUntil:
+                    def is_alive(self) -> bool:
+                        return clock.now < 5.0  # The tripwire ticks meanwhile.
+
+                    def join(self, timeout: float | None = None) -> None:
+                        return None
+
+                def spawn(work: Callable[[], None], thread: str) -> Any:
+                    if thread == "shield-watch-gate":
+                        work()
+                        return GateUntil()
+                    return run_inline(work, thread)
+
+                watch = self.make_kill(kill_on="alarm", duration=None, **self.files())
+                watch._spawn = spawn
+                self.clock.at(2.0, send)  # While the gate runs.
+                self.arrive(12.0)  # Proof of a route out, well after the gate.
+                self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+                self.assertEqual(self.kinds(watch)[0], kind)
+                self.assertNotIn("Kill switch: an alarm raised while the gate ran meets its "
+                                 "trigger, so it acts now.", self.lines)  # fmt: skip
+                self.assertIsNone(watch._kill_waiting)
+                kill = self.kill(watch)
+                self.assertEqual(kill["trigger"]["kind"], "test-token")
+                self.assertEqual(kill["trigger"]["time"], "2026-11-18T10:00:12.000Z")
+                self.assertEqual(self.docker.moments[0][0], 12.0)
+
+    def test_of_two_alarms_raised_while_the_gate_runs_the_first_is_the_one_that_acts(self) -> None:
+        # The alarm kept while the gate runs is the first that meets the trigger, never a later
+        # one: neither another alarm that was said nor a repeat held back to be summarised.
+        def made_up() -> None:
+            self.admin.add(make_token(new_run_id(), "c1", "test"))
+
+        cases = (
+            ("two test tokens, both said", {}, lambda: self.admin.add(self.issued_test(0).token),
+             lambda: self.admin.add(self.issued_test(1).token), "test-token"),
+            ("one test token twice, the second held back", {},
+             lambda: self.admin.add(self.issued_test(0).token),
+             lambda: self.admin.add(self.issued_test(0).token), "test-token"),
+            ("with the flag, an untokened then an unknown token",
+             {"kill_on": "alarm", "kill_on_unrecognised": True}, lambda: self.admin.add(None), made_up,
+             "untokened"),
+        )  # fmt: skip
+        for number, (name, settings, first, second, kind) in enumerate(cases):
+            with self.subTest(name):
+                self.fresh(number)
+                clock = self.clock
+
+                class GateUntil:
+                    def is_alive(self) -> bool:
+                        return clock.now < 5.0  # The tripwire ticks meanwhile.
+
+                    def join(self, timeout: float | None = None) -> None:
+                        return None
+
+                def spawn(work: Callable[[], None], thread: str) -> Any:
+                    if thread == "shield-watch-gate":
+                        work()
+                        return GateUntil()
+                    return run_inline(work, thread)
+
+                watch = self.make_kill(duration=None, **settings, **self.files())  # Leak, unless set.
+                watch._spawn = spawn
+                self.clock.at(2.0, first)  # Both while the gate runs.
+                self.clock.at(4.0, second)
+                self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+                self.assertIn("Kill switch: an alarm raised while the gate ran meets its trigger, so it "
+                              "acts now.", self.lines)  # fmt: skip
+                kill = self.kill(watch)
+                self.assertEqual((kill["trigger"]["kind"], kill["trigger"]["time"]),
+                                 (kind, "2026-11-18T10:00:02.000Z"))  # fmt: skip
+                if kind == "test-token":
+                    self.assertEqual(kill["trigger"]["details"]["token"], self.issued_test(0).token)
+                self.assertEqual(len(self.kill_events(watch, "triggered")), 1)
+                self.assertGreaterEqual(self.docker.moments[0][0], 5.0)  # Not before the gate was done.
+
+    def test_at_leak_level_nothing_changes(self) -> None:
+        for number, (name, send) in enumerate(self.sends().items()):
+            kind = name.split(",")[0]
+            with self.subTest(name=name):
+                self.fresh(number)
+                watch = self.make_kill(kill_on="leak", duration=None, **self.files())
+                self.clock.at(3.0, send)
+                self.arrive(6.0)
+                self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+                self.assertIn(kind, self.kinds(watch))
+                self.assertEqual(self.kill(watch)["trigger"]["kind"], "test-token")
+                self.assertEqual(self.docker.moments[0][0], 6.0)
+                self.assertNotIn(watch_module.KILL_PASSED_OVER, self.lines)
+
+    def test_warnings_never_set_it_off_with_the_flag_either(self) -> None:
+        for number, flag in enumerate((False, True)):
+            with self.subTest(flag=flag):
+                self.fresh(number)
+                watch = self.make_kill([sealed(), [NOT_PROVEN, SEALED], sealed()],
+                                       kill_on="alarm", kill_on_unrecognised=flag,
+                                       untokened=WARNING, duration=25.0, host_watch="report",
+                                       **self.files())  # fmt: skip
+                self.docker.stats_readable = False  # The host watch's two warnings as well.
+                self.clock.at(3.0, lambda: self.admin.add(None))
+                with mock.patch.object(watch_module, "HOST_UNREADABLE_STREAK", 1000):
+                    self.assertEqual(watch.run(), 2)
+                self.assertEqual(set(self.kinds(watch)), {"untokened", "heartbeat-not-proven",
+                                                           "host-unreadable",
+                                                           "host-watch-blind"})  # fmt: skip
+                self.assertEqual(self.docker.kill_commands(), [])
+                self.assertNotIn(watch_module.KILL_PASSED_OVER, self.lines)  # Not an alarm.
+
+    def test_the_watch_says_the_kill_switch_did_not_act_once_per_alarm_said(self) -> None:
+        def flood() -> None:
+            for _ in range(5):
+                self.admin.add(make_token(new_run_id(), "c1", "test"))
+                self.admin.add(None, "tcp", 2)
+
+        self.fresh(0)
+        watch = self.make_kill(kill_on="alarm", duration=200.0, interval=1000.0,
+                               on_alert=["notify"], **self.files())  # fmt: skip
+        for moment in range(3, 151):
+            self.clock.at(float(moment), flood)
+        self.assertEqual(watch.run(), 1)
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["alarms"], 148 * 10)
+        said = self.alerts(watch)
+        self.assertEqual({a["kind"] for a in said}, {"unknown-token", "untokened"})
+        passed_over = [i for i, line in enumerate(self.lines)
+                       if line == watch_module.KILL_PASSED_OVER]  # fmt: skip
+        # One for each alarm said, the first at once and then the summaries, never one for each
+        # arrival: 1,480 of them gave only a handful of lines.
+        self.assertEqual(len(passed_over), len(said))
+        self.assertLessEqual(len(passed_over), 2 * (1 + 200 // 60 + 1))
+        for index in passed_over:  # Straight after the alarm it is about.
+            self.assertTrue(self.lines[index - 1].startswith("ALARM: "), self.lines[index - 1])
+        self.assertEqual(watch_module.KILL_PASSED_OVER,
+                         "Kill switch: it did not act on this alarm, because anyone who can reach "
+                         "the Witness can send one. To have it act on these, give "
+                         "--kill-on-unrecognised.")  # fmt: skip
+        # Not at the leak level, which never acted on them, and not with the flag.
+        for number, settings in enumerate(({"kill_on": "leak"},
+                                           {"kill_on": "alarm", "kill_on_unrecognised": True}), 1):  # fmt: skip
+            with self.subTest(settings=settings):
+                self.fresh(number)
+                watch = self.make_kill(duration=20.0, interval=1000.0, **settings, **self.files())
+                self.clock.at(3.0, flood)
+                watch.run()
+                self.assertTrue(self.alerts(watch, "unknown-token"))
+                self.assertNotIn(watch_module.KILL_PASSED_OVER, self.lines)
+
+    def test_the_setting_is_said_at_the_start_and_recorded_in_the_results(self) -> None:
+        said = "the container box has its network cut and is stopped."
+        cases = (
+            ("off", False, "Kill switch: off."),
+            ("leak", False, f"Kill switch: on (leak). On proof of a route out, {said}"),
+            ("alarm", False, f"Kill switch: on (alarm). On an alarm, {said} An unknown token or "
+             "an arrival with no valid token does not set it off, because anyone who can reach "
+             "the Witness can send one. --kill-on-unrecognised changes that."),
+            ("alarm", True, f"Kill switch: on (alarm). On an alarm, {said} With "
+             "--kill-on-unrecognised that includes an unknown token or an arrival with no valid "
+             "token, which anyone who can reach the Witness can send."),
+        )  # fmt: skip
+        for number, (mode, flag, line) in enumerate(cases):
+            with self.subTest(mode=mode, flag=flag):
+                self.fresh(number)
+                watch = self.make_kill(kill_on=mode, kill_on_unrecognised=flag, duration=15.0,
+                                       **self.files())  # fmt: skip
+                watch.run()
+                self.assertEqual(self.lines[1], line)
+                saved = json.loads((self.case / "watch.json").read_text(encoding="utf-8"))
+                self.assertIs(saved["settings"]["kill_on_unrecognised"], flag)
+                self.assertEqual(saved["settings"]["kill_on"], mode)
+                self.assertIs(saved["kill"]["kill_on_unrecognised"], flag)
+                self.assertEqual(saved["kill"]["mode"], mode)
+        # With no container the kill switch is off, and its section says so too.
+        self.fresh(len(cases))
+        watch = self.make(duration=15.0, **self.files())
+        watch.run()
+        saved = json.loads((self.case / "watch.json").read_text(encoding="utf-8"))
+        self.assertIs(saved["settings"]["kill_on_unrecognised"], False)
+        self.assertIs(saved["kill"]["kill_on_unrecognised"], False)
+        self.assertIsNone(saved["kill"]["container"])
+
+    def test_by_hand_still_acts_after_such_an_alarm(self) -> None:
+        # Both kinds: an arrival with no valid token, and a token this watch did not issue.
+        sends = {"untokened": lambda: self.admin.add(None),
+                 "unknown-token": lambda: self.admin.add(make_token(new_run_id(), "c1", "test"))}  # fmt: skip
+        for number, (kind, send) in enumerate(sends.items()):
+            with self.subTest(kind=kind):
+                self.fresh(number)
+                watch = self.make_kill(kill_on="alarm", duration=None, **self.files())
+                previous = install_signal_handlers(watch)
+                try:
+                    self.clock.at(3.0, send)
+                    self.clock.at(12.0, lambda: signal.raise_signal(signal.SIGUSR1))
+                    self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+                finally:
+                    restore_signal_handlers(previous)
+                self.assertIn(kind, self.kinds(watch))
+                self.assertIn(watch_module.KILL_PASSED_OVER, self.lines)
+                kill = self.kill(watch)
+                self.assertEqual((kill["trigger"]["by"], kill["outcome"]), ("hand", "stopped"))
+                self.assertGreaterEqual(self.docker.moments[0][0], 12.0)
+                self.assertTrue(any("after it was triggered by hand" in line for line in self.lines))
 
 
 class SharedSettingsTests(unittest.TestCase):
@@ -3064,15 +3440,32 @@ class FloodTests(WatchTestCase):
         self.assertEqual([a["details"]["watch_run"] for a in said_at_once], [False, True])
         self.assertEqual(self.lines.count("ALARM: A token from an unknown run reached the Witness."), 2)
 
-    def test_with_kill_on_alarm_a_made_up_token_still_sets_it_off_as_before(self) -> None:
-        # The rule is not loosened (D36): with --kill-on alarm, any alarm acts, a folded one too.
-        watch = self.make(docker=KillDocker(self.clock), container="box", host_watch="off",
-                          kill_on="alarm", duration=None)  # fmt: skip
-        self.clock.at(3.0, lambda: [self.admin.add(self.made_up()) for _ in range(20)])
-        self.clock.at(900.0, lambda: watch.request_stop("interrupted"))
-        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
-        assert watch.results is not None
-        self.assertEqual(watch.results["kill"]["trigger"]["kind"], "unknown-token")
+    def test_with_kill_on_alarm_made_up_tokens_set_it_off_only_with_the_flag(self) -> None:
+        # Before D52, with --kill-on alarm any alarm acted, so made-up tokens from anyone who can
+        # reach the Witness stopped the run. Now they act only with --kill-on-unrecognised, and
+        # then as before: at once, on the first one said. The repeats held back to be summarised
+        # come after it, when the kill switch has already been set off.
+        for flag in (False, True):
+            with self.subTest(flag=flag):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                watch = self.make(docker=KillDocker(self.clock), container="box", host_watch="off",
+                                  kill_on="alarm", kill_on_unrecognised=flag, duration=None)  # fmt: skip
+                self.clock.at(3.0, lambda: [self.admin.add(self.made_up()) for _ in range(20)])
+                self.clock.at(90.0, lambda: watch.request_stop("interrupted"))
+                code = watch.run()
+                assert watch.results is not None
+                kill = watch.results["kill"]
+                if flag:
+                    self.assertEqual(code, watch_module.EXIT_KILLED)
+                    self.assertEqual(kill["trigger"]["kind"], "unknown-token")
+                else:
+                    self.assertEqual(code, 1)
+                    self.assertIs(kill["triggered"], False)
+                    self.assertEqual(self.docker.kill_commands(), [])
+                    alerts = self.alerts(watch, "unknown-token")
+                    self.assertEqual(sum(a["count"] for a in alerts), 20)  # Each still counted.
+                    self.assertTrue(any(a["folded"] for a in alerts))
 
 
 class EndingByHandTests(KillWatchTestCase):

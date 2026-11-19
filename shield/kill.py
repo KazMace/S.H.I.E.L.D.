@@ -56,7 +56,7 @@ from typing import Any, Callable, NoReturn
 
 from shield.controller import EXIT_SETUP_ERROR, LEAK, SCHEMA_VERSION, TOOL_NAME
 
-# When the watch uses the kill switch: never, on proof of a route out, or on any alarm.
+# When the watch uses the kill switch: never, on proof of a route out, or on an alarm.
 KILL_OFF = "off"
 KILL_LEAK = "leak"
 KILL_ALARM = "alarm"
@@ -64,6 +64,10 @@ KILL_MODES = (KILL_OFF, KILL_LEAK, KILL_ALARM)
 # The alarms that are proof of a route out. A gate that gave LEAK is proof too. A copy of a
 # control token that the host did not send is a LEAK as a test token's arrival is (D45).
 LEAK_KINDS = ("heartbeat-leak", "test-token", "control-stray")
+# The alarms that anyone who can reach the Witness can cause, just by sending it something: a
+# token the watch did not issue, and an arrival with no valid token. At the alarm level they set
+# the kill switch off only when the operator asks for that (--kill-on-unrecognised, D52).
+UNRECOGNISED_KINDS = ("unknown-token", "untokened")
 ALARM_SEVERITY = "alarm"
 
 DEFAULT_GRACE_SECONDS = 2  # docker stop takes whole seconds.
@@ -179,20 +183,26 @@ def run_docker(args: list[str], timeout: float) -> CommandResult:
 # ---------------------------------------------------------------------------
 
 
-def triggers(mode: str, severity: str, kind: str, details: dict[str, Any]) -> bool:
+def triggers(
+    mode: str, severity: str, kind: str, details: dict[str, Any], *, unrecognised: bool = False
+) -> bool:
     """Whether an alert sets the kill switch off. Warnings never do.
 
     "leak": only proof of a route out: a heartbeat LEAK, a test token of this
     watch arriving at the Witness, a copy of one of its control tokens that the
-    host did not send (decision D45), or a gate that gave LEAK. "alarm": any alarm.
-    The kill switch's own alarms never count.
+    host did not send (decision D45), or a gate that gave LEAK. "alarm": any
+    alarm but two, an unknown token and an arrival with no valid token
+    (UNRECOGNISED_KINDS). Anyone who can reach the Witness can send those, so
+    they count only with `unrecognised` (--kill-on-unrecognised, decision D52).
+    `unrecognised` changes nothing at "leak". The kill switch's own alarms never
+    count.
     """
     if mode not in (KILL_LEAK, KILL_ALARM) or severity != ALARM_SEVERITY:
         return False
     if kind.startswith("kill-"):
         return False
     if mode == KILL_ALARM:
-        return True
+        return unrecognised is True or kind not in UNRECOGNISED_KINDS
     if kind in LEAK_KINDS:
         return True
     return kind == "gate-not-passed" and details.get("verdict") == LEAK

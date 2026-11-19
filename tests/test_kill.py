@@ -753,10 +753,13 @@ class TimeTests(KillTestCase):
 class TriggerTests(unittest.TestCase):
     PROOF = ("heartbeat-leak", "test-token", "control-stray")  # A stray control is a LEAK (D45).
     NOT_PROOF = ("control-unclear", "control-elsewhere")
+    # Anyone who can reach the Witness can send these (D52).
+    UNRECOGNISED = ("unknown-token", "untokened")
     OTHER_ALARMS = ("unknown-token", "untokened", "control-elsewhere", "witness-restarted",
                     "witness-gap", "witness-dropped", "witness-silent", "heartbeat-streak",
                     "heartbeat-overdue-streak", "host-traffic", "host-unreadable-streak",
                     "docker-unanswered-streak")  # fmt: skip
+    OWN_ALARMS = ("kill-failed", "kill-came-back", "kill-failed-at-end")
 
     def test_warnings_never_set_it_off(self) -> None:
         for mode in (KILL_OFF, KILL_LEAK, KILL_ALARM):
@@ -780,9 +783,52 @@ class TriggerTests(unittest.TestCase):
         for verdict in ("NOT PROVEN", "SEALED", None):
             self.assertFalse(triggers(KILL_LEAK, "alarm", "gate-not-passed", {"verdict": verdict}))
 
-    def test_alarm_on_any_alarm(self) -> None:
-        for kind in (*self.PROOF, *self.OTHER_ALARMS, "gate-not-passed"):
-            self.assertTrue(triggers(KILL_ALARM, "alarm", kind, {}), kind)
+    def test_alarm_on_any_alarm_but_those_anyone_can_send(self) -> None:
+        # Before D52, "alarm" acted on every alarm, so anyone who could reach the Witness could
+        # stop the run by sending it junk.
+        for kind in (*self.PROOF, *self.OTHER_ALARMS, *self.NOT_PROOF, "gate-not-passed"):
+            want = kind not in self.UNRECOGNISED
+            self.assertIs(triggers(KILL_ALARM, "alarm", kind, {}), want, kind)
+            self.assertIs(triggers(KILL_ALARM, "alarm", kind, {}, unrecognised=False), want, kind)
+        for kind in self.UNRECOGNISED:
+            self.assertFalse(triggers(KILL_ALARM, "alarm", kind, {"verdict": "LEAK"}), kind)
+
+    def test_with_the_flag_the_alarm_level_acts_on_those_too(self) -> None:
+        for kind in (*self.PROOF, *self.OTHER_ALARMS, *self.NOT_PROOF, "gate-not-passed"):
+            self.assertTrue(triggers(KILL_ALARM, "alarm", kind, {}, unrecognised=True), kind)
+        for verdict in ("LEAK", "NOT PROVEN", None):
+            self.assertTrue(triggers(KILL_ALARM, "alarm", "gate-not-passed",
+                                     {"verdict": verdict}, unrecognised=True))  # fmt: skip
+
+    def test_the_flag_changes_nothing_at_leak_or_off(self) -> None:
+        for mode in (KILL_OFF, KILL_LEAK):
+            for kind in (*self.PROOF, *self.OTHER_ALARMS, *self.NOT_PROOF, "gate-not-passed"):
+                for details in ({}, {"verdict": "LEAK"}, {"verdict": "NOT PROVEN"}):
+                    with self.subTest(mode=mode, kind=kind, details=details):
+                        self.assertIs(triggers(mode, "alarm", kind, details, unrecognised=True),
+                                      triggers(mode, "alarm", kind, details))  # fmt: skip
+        for kind in self.UNRECOGNISED:
+            self.assertFalse(triggers(KILL_LEAK, "alarm", kind, {}, unrecognised=True), kind)
+        for kind in self.PROOF:
+            self.assertTrue(triggers(KILL_LEAK, "alarm", kind, {}, unrecognised=True), kind)
+        self.assertTrue(triggers(KILL_LEAK, "alarm", "gate-not-passed", {"verdict": "LEAK"},
+                                 unrecognised=True))  # fmt: skip
+
+    def test_warnings_and_its_own_alarms_never_set_it_off_with_the_flag_either(self) -> None:
+        for mode in (KILL_OFF, KILL_LEAK, KILL_ALARM):
+            for kind in (*self.PROOF, *self.OTHER_ALARMS, "heartbeat-not-proven",
+                         "host-unreadable", "host-watch-blind", "docker-unanswered"):  # fmt: skip
+                self.assertFalse(triggers(mode, "warning", kind, {}, unrecognised=True),
+                                 (mode, kind))  # fmt: skip
+            for kind in self.OWN_ALARMS:
+                self.assertFalse(triggers(mode, "alarm", kind, {}, unrecognised=True), (mode, kind))
+
+    def test_only_two_kinds_are_left_out_and_neither_is_proof(self) -> None:
+        self.assertEqual(kill_module.UNRECOGNISED_KINDS, self.UNRECOGNISED)
+        self.assertFalse(set(kill_module.UNRECOGNISED_KINDS) & set(kill_module.LEAK_KINDS))
+        every = (*self.PROOF, *self.OTHER_ALARMS, *self.NOT_PROOF, "gate-not-passed")
+        left_out = {kind for kind in every if not triggers(KILL_ALARM, "alarm", kind, {})}
+        self.assertEqual(left_out, set(self.UNRECOGNISED))
 
     def test_its_own_alarms_never_set_it_off(self) -> None:
         for mode in (KILL_LEAK, KILL_ALARM):

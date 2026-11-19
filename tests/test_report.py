@@ -2641,8 +2641,43 @@ class KillReportTests(ReportTestCase):
                                       "trigger": None, "outcome": None, "attempts": []})  # fmt: skip
         page = render_html(results)
         self.assertEqual(kill_line(page), "Kill switch: on (alarm). It was not triggered.")
-        self.assertIn("on: on any alarm (alarm)", page)
+        # Before D52 this said "on any alarm". This record does not say whether an unknown token
+        # or an arrival with no valid token could set it off, so the page does not guess.
+        self.assertIn("on: on an alarm; whether an unknown token or an arrival with no valid "
+                      "token set it off is not recorded (alarm)", page)  # fmt: skip
+        self.assertNotIn("on any alarm (alarm)", page)
         self.assertIn(report.KILL_SENTENCE, section(page, "What this report does not prove"))
+
+    def test_the_alarm_level_says_whether_alarms_anyone_can_send_count(self) -> None:
+        base = {"mode": "alarm", "container": "box", "triggered": False, "trigger": None,
+                "outcome": None, "attempts": []}  # fmt: skip
+        cases = (
+            (False, "on: on any alarm except an unknown token or an arrival with no valid token, "
+             "which anyone who can reach the Witness can send (alarm)"),
+            (True, "on: on any alarm, including an unknown token or an arrival with no valid "
+             "token (alarm, --kill-on-unrecognised)"),
+        )  # fmt: skip
+        for flag, words in cases:
+            with self.subTest(flag=flag):
+                page = render_html(watch_results(kill={**base, "kill_on_unrecognised": flag}))
+                self.assert_safe_page(page)
+                self.assertIn(f"<dt>Kill switch</dt><dd>{words}</dd>", page)
+                self.assertIn(words, section(page, "Kill switch"))
+                self.assertNotIn("on any alarm (alarm)", page)
+        # Not there, or not true or false: not recorded, never a guess either way.
+        for record in (base, {**base, "kill_on_unrecognised": None},
+                       {**base, "kill_on_unrecognised": "yes"},
+                       {**base, "kill_on_unrecognised": 1}):  # fmt: skip
+            with self.subTest(record=record):
+                page = render_html(watch_results(kill=record))
+                self.assert_safe_page(page)
+                self.assertIn("set it off is not recorded (alarm)</dd>", page)
+                self.assertNotIn("on any alarm", page)
+        # At the leak level the setting does not apply, and nothing about it is said.
+        page = render_html(watch_results(kill={**base, "mode": "leak",
+                                               "kill_on_unrecognised": False}))  # fmt: skip
+        self.assertIn("<dt>Kill switch</dt><dd>on: on proof of a route out (leak)</dd>", page)
+        self.assertNotIn("unknown token", section(page, "Kill switch"))
 
     def test_old_results_with_no_kill_section_still_render_and_say_not_recorded(self) -> None:
         results = watch_results([watch_alert()])
