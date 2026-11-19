@@ -658,6 +658,99 @@
 </table>
 </div>
 
+<h2>19 November 2026: step 9, security review</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>19 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 9. Security review of the tool</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>The whole tool was reviewed for security at commit <code>43c0359</code>. Nothing under <code>shield/</code>, <code>demo/</code> or <code>tests/</code> was changed. This entry records findings only; no finding is fixed yet.</li>
+      <li>The review was done by four separate AI reviewers, one per area, each starting with no knowledge of the build: the Witness and Probe; the Controller; the watch and kill switch; the report writer, the demonstration and the repository. It was not done by an outside person or firm.</li>
+      <li>Each reviewer read its files in full, read the threat model and the decisions, and was asked for one thing above all: any way to get SEALED when a route is open.</li>
+      <li>Findings are numbered by area: P for the Witness and Probe, C for the Controller, W for the watch and kill switch, R for the report writer, demonstration and repository.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>Each reviewer proved its findings by running small scripts against a copy of the project, on loopback addresses only. No real container was started, stopped or changed, and Docker was stood in for by the tests' own fakes. A finding marked "read only" below was not run.</li>
+      <li>The builder then read the code behind every high and medium finding and found each as described. R1 was also run again by the builder with a one-line results file. The other proofs were not run a second time.</li>
+      <li>The report writer was fed hostile text in every value and key of seven real results files, one place at a time (82,830 renders). No markup from the input reached the page.</li>
+      <li>The full git history was searched for secrets. None was found.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <p>38 findings, some of them the same weakness seen from two sides. Six are high: five can give a SEALED result on an open route, or a SEALED page the evidence does not support, and one lets data leave during a watch with no alarm.</p>
+    <p><strong>High</strong></p>
+    <ul>
+      <li>P1. A burst of UDP datagrams at the Witness during a test makes the operating system throw the test datagrams away. The Witness's dropped count stays at 0, so a plain Controller run says SEALED on an open UDP or DNS route. Threat model row 20 lists this as chance loss; it can be caused on purpose by anyone who can send to the Witness. During a watch the same burst raises an alarm.</li>
+      <li>C1. The Controller accepts any <code>http://</code> admin address and believes whatever answers on it. With the admin address on another machine, someone on the path can remove the test arrivals from the replies, giving SEALED on an open sandbox, and can read the admin secret. A hostile reply can also put terminal control characters on the screen, or crash the Controller with exit code 1 and no verdict. The earlier build-log rule that the admin interface must stay on the same machine is not enforced by the code.</li>
+      <li>C2. The rule for arrivals with no token (D16) compares clock times. With the Witness clock 2.5 seconds behind the Controller's, the rule is silently off, and a path that strips the token gives SEALED where D16 requires NOT PROVEN. Threat model row 16 says "Handled" with no condition. (Also raised as P5.)</li>
+      <li>C3. The refusal of a loopback Witness address (D15) misses the form <code>::ffff:127.0.0.1</code>. Every check then says SEALED with no notice. It takes an operator giving that form. The builder rates this medium; the reviewer rated it high.</li>
+      <li>W1. The host watch does not compare traffic sent while a heartbeat is running, and the sandbox can see each Probe start. Data sent only during heartbeats leaves with no alarm. In a simulated watch, 450 MB sent that way gave exit code 0, while 50 MB sent between heartbeats gave an alarm.</li>
+      <li>R1. The report page shows SEALED with no warning when a network check's evidence is missing or of the wrong type, or when other parts of the same file say the test arrived. It takes a crafted or damaged results file; the Controller does not write such a file. This goes against D14 and D20.</li>
+    </ul>
+    <p><strong>Medium</strong></p>
+    <ul>
+      <li>P2. Something on the path that swaps the test token for another token of valid form, or puts one in front of it, gets the arrival recorded under the wrong token. A plain run ignores it and says SEALED. A watch raises an alarm.</li>
+      <li>P3. An HTTPS arrival can be lost with no record when the Witness has more than about 1,000 sockets open, for example from idle connections to the admin port, which has no limit.</li>
+      <li>P4. The Witness's record store (100,000 records) never empties. A flood of a few seconds fills it. So does a normal watch, after about three to four days at the default interval. After that every check is NOT PROVEN, which fails safe. (Also raised as W3.)</li>
+      <li>W2. Any Docker error whose text holds "no such" is read as "the container stopped", and the watch ends with exit code 0. A Docker restart or a mistyped container name does this.</li>
+      <li>W3. With the record store full, a later test token is dropped, so <code>--kill-on leak</code> never acts. The watch does raise a "witness-dropped" alarm.</li>
+      <li>W4. Anyone who can reach the Witness's web port can send made-up tokens with a new run id each time. Each is a full alarm and one run of the operator's alert command, with no limit. With <code>--kill-on alarm</code> this stops the run.</li>
+      <li>W5. A kill by hand (SIGUSR1) sent while the watch is ending is dropped without a word. On one error path the watch says it keeps trying and then exits with code 3.</li>
+      <li>C4. A sandbox that writes gigabytes of Probe output can run the Controller out of memory, leaving no verdict.</li>
+      <li>C5. When the results cannot be written, or are refused because they hold the admin secret, a printed LEAK ends with exit code 3 instead of 1 and no results file or report is kept. A sandbox that knows the secret can cause this. The secret check also misses a secret that holds a quote or backslash.</li>
+      <li>R2. A 1 MB results file with many empty checks makes a 458 MB page and uses about 940 MB of memory.</li>
+      <li>R3. The report writer follows a symlink at its output path and overwrites the file it points to. The Controller and watch results writers do the same (C8).</li>
+      <li>R4. SIGTERM during the demonstration's clean-up cuts the clean-up short, and closing the terminal skips it. Two temporary folders from a run on 18 November were found left in <code>/tmp</code>.</li>
+    </ul>
+    <p><strong>Low</strong></p>
+    <ul>
+      <li>P6 and C9. The Probe's Python is started with <code>-I</code> but not <code>-S</code>, so one planted <code>.pth</code> file in the sandbox Python can fake the Probe's line. Row 15 lists a replaced Python; this is a lower bar.</li>
+      <li>P7. Test traffic always holds the text "shield-", so a filter can block the tests alone. Read only.</li>
+      <li>P8. The Witness secret and log files are not checked for owner, mode or symlinks; bind settings accept names; binding to <code>::</code> also takes IPv4. Read only.</li>
+      <li>C6. A sandbox can put NaN into the results file, which strict JSON readers then refuse.</li>
+      <li>C7. The Controller accepts a <code>--probe-timeout</code> up to 600 seconds but the Probe refuses more than 300, so an open sandbox shows as NOT PROVEN.</li>
+      <li>C8. A named pipe planted at the secret path stalls the Controller.</li>
+      <li>W6. A host watch that stops being readable warns once and never alarms, and the results still say it was readable. Threat model row 29 says repeats raise an alarm.</li>
+      <li>W7. A short container name made only of hex characters can match the start of another container's ID, so the kill switch could stop the wrong container. D35 rules this out. Docker's matching was seen with a read-only query; the rest is read only.</li>
+      <li>W8. Ctrl+C during the first check makes the watch ask the Witness about 800 times a second until the check ends.</li>
+      <li>W9. Error text from the Witness admin reply is printed with its control characters.</li>
+      <li>W10. The time limit on the alert command stops the command but not processes it started.</li>
+      <li>R5. The demonstration's clean-up removes a container or network of the same name that it did not make.</li>
+      <li>R6. A watch results file with a list where a severity word should be crashes the report writer. No page is written.</li>
+      <li>R7. The report writer accepts repeated keys and NaN, so the page and another reader of the same file can disagree.</li>
+      <li>R8. The "how to repeat this" line shows the results file name without shell quoting.</li>
+      <li>R9. The demonstration's image is named by tag, not digest, and <code>docker run</code> could fetch it. Read only.</li>
+      <li>R10. <code>.gitignore</code> lists the private files by name and does not cover key or secret files. Read only.</li>
+      <li>R11. The report's Content-Security-Policy does not set <code>base-uri</code> or <code>form-action</code>.</li>
+    </ul>
+    <p><strong>Found sound</strong></p>
+    <ul>
+      <li>The verdict logic: no path to SEALED was found inside the Controller without both controls arriving on their own route, port and address and no test arriving.</li>
+      <li>Tokens cannot be guessed, forged or replayed across runs or checks.</li>
+      <li>No text from the sandbox or the network reaches a shell. Every command is run as a list of arguments.</li>
+      <li>The kill switch: no way was found to make it report a stop that Docker had not confirmed.</li>
+      <li>The report page: no script or markup injection, and it loads nothing from outside.</li>
+      <li>The demonstration's containers get no mounts, no published ports, no extra privileges and never the real Docker socket. The forward proxy refuses anything not on its list and never forwards the client's headers.</li>
+      <li>The step 8 lead: the admin secret cannot reach the screen. Nothing from the Probe is printed, and the one reason built from error text has the secret removed first. The real weakness is C5.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>No finding is fixed. Fixes are a separate piece of work, to be planned and agreed first.</li>
+      <li>The threat model overstates rows 15, 16, 19, 20 and 29, and does not mention the admin channel. It should be corrected with the fixes.</li>
+      <li>Not checked: real Docker behaviour (no containers could be started in the review), platforms other than Linux, flood rates over a real network, a real clock step, and how the page looks in a real browser.</li>
+      <li>Not checked: whether private vulnerability reporting is switched on for the GitHub repository, which <code>SECURITY.md</code> relies on.</li>
+      <li>The two leftover demonstration folders in <code>/tmp</code> have not been removed.</li>
+      <li>The review was done by AI reviewers directed by the builder. An outside review is still worth having before anyone relies on the tool.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>
