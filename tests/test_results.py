@@ -252,6 +252,19 @@ def table_rows(page: str) -> list[list[str]]:
     return rows
 
 
+def words_section(page: str) -> str:
+    """The list of words used (D54), or "" if the page has none."""
+    if "<h2>Words used on this page</h2>" not in page:
+        return ""
+    start = page.index("<h2>Words used on this page</h2>")
+    return page[start : page.index("</ul>", start) + len("</ul>")]
+
+
+def without_words(page: str) -> str:
+    words = words_section(page)
+    return page.replace(words, "") if words else page
+
+
 class PageTestCase(unittest.TestCase):
     def setUp(self) -> None:
         holder = tempfile.TemporaryDirectory()
@@ -316,7 +329,7 @@ class PageTests(PageTestCase):
         self.assertEqual((structure.problems, structure.stack), ([], []))
         self.assertLessEqual(structure.tags, {"html", "head", "meta", "title", "style", "body", "main",
                                               "h1", "h2", "h3", "p", "b", "div", "table", "tr", "th",
-                                              "td", "span", "ul", "li"})  # fmt: skip
+                                              "td", "span", "ul", "li", "section"})  # fmt: skip
         lowered = page.lower()
         for bad in ("<script", "<a ", "<link", "<img", "http://", "https://", "@import", "src="):
             self.assertNotIn(bad, lowered)
@@ -337,7 +350,8 @@ class PageTests(PageTestCase):
         for _id, route, port, label in PLAN:
             self.assertIn(f"{label} ({route}, port {port})", text)
         rows = {r[0]: r for r in table_rows(page) if len(r) == 4}
-        self.assertEqual(rows["C1 web"][2:], ["LEAK", "yes"])
+        # Each LEAK of the sandbox left open on purpose says it is expected (D54).
+        self.assertEqual(rows["C1 web"][2:], [f"LEAK ({rp.EXPECTED_LEAK})", "yes"])
         self.assertEqual(rows["C11 host door, control sockets"][3], "no, this is not a route check")
 
     def test_midrun_evidence_has_gate_alarm_stages_and_times(self) -> None:
@@ -1377,7 +1391,10 @@ class EscapingTests(PageTestCase):
             with self.subTest(text):
                 code, page = self.page_for(mutate=lambda f, t=text: set_check(f["sealed"], 0, label=t))
                 self.assertNotIn("<img", page)
-                self.assertNotIn("<b>", page.split("<main>")[1].replace("<b>Early", "").replace("<b>Points", "").replace("<b>Not tested", ""))
+                # The words list (D54) is fixed text with its own <b>; nothing else may have one.
+                body = without_words(page).split("<main>")[1]
+                self.assertNotIn("<b>", body.replace("<b>Early", "").replace("<b>Points", "").replace("<b>Not tested", ""))
+                self.assertNotIn(text, words_section(page))
                 self.assertNotIn("‮", page)
                 self.assertNotIn("\x00", page)
 
@@ -1523,7 +1540,9 @@ class ExitCodeTests(PageTestCase):
         code, page, _out, _err = self.run_page()
         self.assertEqual(code, 1)
         self.assertEqual(statuses(page), {1: "not shown", 2: "not shown", 3: "not shown", 4: "not tested"})
-        self.assertNotIn(">Met<", page)
+        # The words list explains the word Met (D54); nothing else on the page says it.
+        self.assertNotIn(">Met<", without_words(page))
+        self.assertNotIn('class="ok">Met', page)
 
     def test_a_crash_while_judging_is_not_met(self) -> None:
         self.make()
@@ -1536,6 +1555,91 @@ class ExitCodeTests(PageTestCase):
         # Good points with hostile observations and a different point 4: still 0.
         code, page = self.page_for({"internal": "garbage", "socket": None})
         self.assertEqual(code, 0)
+
+
+class PlainResultsPageTests(PageTestCase):
+    """D54 point 12: a plain box at the top, the open sandbox's LEAKs marked as expected, and the
+    words list. The rules and the exit codes are as before."""
+
+    def test_the_box_says_what_the_page_is_and_what_met_means(self) -> None:
+        for over in ({}, {"sealed": None}):
+            with self.subTest(over=over):
+                _code, page = self.page_for(over)
+                found = re.search(r'<section class="plain" aria-label="In short">(.*?)</section>', page, re.S)
+                assert found, "no plain box"
+                box = found.group(1)
+                for text in rp.PLAIN_BOX:
+                    self.assertIn(f"<p>{html.escape(text, quote=True)}</p>", box)
+                self.assertIn("&quot;Met&quot; means the tool did what the demonstration expected for "
+                              "that point. It is about the tool, not about whether a real sandbox is "
+                              "safe.", box)  # fmt: skip
+                self.assertIn("some left open on purpose", box)
+                self.assertIn(report.SANDBOX_SENTENCE, box)
+                self.assertLess(page.index('<section class="plain"'), page.index("<h2>The demo pass mark</h2>"))
+                self.assertLess(page.index("</h1>"), page.index('<section class="plain"'))
+                self.assertLessEqual(len(report.page_text(box).split()), 120)
+
+    def test_the_tools_own_words_are_explained_beside_their_first_use(self) -> None:
+        _code, page = self.page_for()
+        table = page.split("<h2>The demo pass mark</h2>")[1].split("<h2>")[0]
+        for number, note in rp.POINT_NOTES.items():
+            row = re.search(rf"<tr><td>{number}</td><td>(.*?)</td>", table)
+            assert row, number
+            self.assertIn(f'<span class="mute">{html.escape(note, quote=True)}</span>', row.group(1))
+        for word in ("control", "route", "tripwire", "kill switch", "Witness"):
+            first = page.index(word, page.index("<h2>The demo pass mark</h2>"))
+            self.assertLess(first, page.index("<h2>Point 1."), word)
+
+    def test_point_two_leak_rows_are_marked_expected(self) -> None:
+        _code, page = self.page_for()
+        point2 = page.split("<h2>Point 2.")[1].split("<h2>")[0]
+        rows = [r for r in table_rows(point2) if len(r) == 4]
+        self.assertEqual(len(rows), 6)
+        for row in rows:
+            if row[2].startswith("LEAK"):
+                self.assertEqual(row[2], f"LEAK ({rp.EXPECTED_LEAK})")
+            else:
+                self.assertNotIn(rp.EXPECTED_LEAK, row[2])
+        self.assertIn(f"The open routes the file names ({rp.EXPECTED_LEAK}):", point2)
+        # Only point 2's sandbox was left open on purpose: no other LEAK is marked.
+        for number in (1, 3):
+            self.assertNotIn(rp.EXPECTED_LEAK, page.split(f"<h2>Point {number}.")[1].split("<h2>")[0])
+        observations = page.split("<h2>Observations</h2>")[1].split("<h2>")[0]
+        self.assertNotIn(rp.EXPECTED_LEAK, observations)
+
+    def test_the_words_list_holds_only_words_on_the_page(self) -> None:
+        _code, page = self.page_for()
+        words = words_section(page)
+        listed = re.findall(r"<li><b>(.*?)</b>: ", words)
+        patterns = {word: pattern for word, pattern, _ in (*report.WORDS, *rp.PAGE_WORDS)}
+        rest = report.page_text(without_words(page).split("<main>")[1])
+        for word in listed:
+            self.assertRegex(rest, patterns[word], word)
+        for word, pattern in patterns.items():
+            if word not in listed:
+                self.assertNotRegex(rest, pattern, word)
+        for word in ("Met", "Demonstration", "Pass mark", "SEALED", "LEAK", "Kill switch", "Tripwire"):
+            self.assertIn(word, listed)
+        for word in ("Not met", "Not shown", "Hazard"):
+            self.assertNotIn(word, listed)
+        self.assertLess(page.index("<h2>What this does not show</h2>"), page.index("<h2>Words used on"))
+        self.assertLess(page.index("<h2>Words used on"), page.index("<h2>Files read</h2>"))
+        _code, missing = self.page_for({"sealed": None})
+        self.assertIn("Not shown", re.findall(r"<li><b>(.*?)</b>: ", words_section(missing)))
+
+    def test_the_box_and_the_marks_change_no_point_or_exit_code(self) -> None:
+        cases = [({}, 0, {1: "met", 2: "met", 3: "met"}),
+                 ({"open": None}, 1, {1: "met", 2: "not shown", 3: "met"}),
+                 ({"sealed": None}, 1, {1: "not shown", 2: "met", 3: "met"})]  # fmt: skip
+        for over, exit_code, points in cases:
+            with self.subTest(over=over):
+                code, page = self.page_for(over)
+                self.assertEqual(code, exit_code)
+                self.assertEqual({k: v for k, v in statuses(page).items() if k < 4}, points)
+        # An open sandbox whose check says SEALED is still not met, mark or no mark.
+        code, page = self.page_for(mutate=lambda f: set_check(f["open"], 0, verdict=SEALED))
+        self.assertEqual(code, 1)
+        self.assertEqual(statuses(page)[2], "not met")
 
 
 class LinkTests(unittest.TestCase):

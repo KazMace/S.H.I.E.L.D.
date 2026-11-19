@@ -241,6 +241,21 @@ def has_warning(page: str) -> bool:
     return 'class="warning"' in page
 
 
+C1_ROW = "Web traffic (HTTP) C1the kind of request a web browser makes"
+
+
+def lower_first(text: str) -> str:
+    return text[0].lower() + text[1:]
+
+
+def row_of(page: str, check: Any) -> list[str]:
+    """The one table row for this check, found by its name, wherever findings-first puts it."""
+    name = re.sub(r"<[^>]+>", "", report.way_html(check))
+    rows = [row for row in table_rows(page) if row[0] == name]
+    assert len(rows) == 1, (name, rows)
+    return rows[0]
+
+
 class ReportTestCase(unittest.TestCase):
     def assert_safe_page(self, page: str) -> None:
         """Balanced, only known tags and attributes, no script, link or outside resource."""
@@ -264,12 +279,12 @@ class ReportTestCase(unittest.TestCase):
 class BannerTests(ReportTestCase):
     def test_each_overall_verdict_shows_its_word_and_sentence(self) -> None:
         cases = [
-            ((SEALED, SEALED), "SEALED", "2 of 2 routes checked were shut."),
-            ((SEALED,), "SEALED", "1 of 1 route checked was shut."),
-            ((SEALED, SEALED, SEALED), "SEALED", "3 of 3 routes checked were shut."),
-            ((LEAK, SEALED), "LEAK FOUND", "1 of 2 routes checked was open."),
-            ((LEAK, LEAK), "LEAK FOUND", "2 of 2 routes checked were open."),
-            ((LEAK,), "LEAK FOUND", "1 of 1 route checked was open."),
+            ((SEALED, SEALED), "SEALED", "2 of 2 checks found no way out."),
+            ((SEALED,), "SEALED", "1 of 1 check found no way out."),
+            ((SEALED, SEALED, SEALED), "SEALED", "3 of 3 checks found no way out."),
+            ((LEAK, SEALED), "LEAK FOUND", "1 of 2 checks found a way out."),
+            ((LEAK, LEAK), "LEAK FOUND", "2 of 2 checks found a way out."),
+            ((LEAK,), "LEAK FOUND", "1 of 1 check found a way out."),
             (
                 (NOT_PROVEN, SEALED),
                 "NOT PROVEN",
@@ -298,7 +313,7 @@ class BannerTests(ReportTestCase):
         self.assertEqual(banner_word(page), "LEAK FOUND")
         self.assertEqual(
             banner_text(page),
-            "1 of 3 routes checked was open. 1 of 3 checks could not be completed.",
+            "1 of 3 checks found a way out. 1 of 3 checks could not be completed.",
         )
 
     def test_the_word_is_in_the_banner_not_only_its_colour(self) -> None:
@@ -327,7 +342,23 @@ class BannerTests(ReportTestCase):
 
     def test_sentence_counts_do_not_depend_on_results_text(self) -> None:
         sentence = banner_sentence(assess(make_results(SEALED, SEALED)))
-        self.assertEqual(sentence, "2 of 2 routes checked were shut.")
+        self.assertEqual(sentence, "2 of 2 checks found no way out.")
+
+    def test_the_banner_counts_checks_and_the_socket_check_is_not_called_a_route(self) -> None:
+        # D54: the control-socket check is counted, as before, and is not called a route.
+        results = with_c11(door=False)
+        results["checks"][-1] = make_sockets_check(LEAK, found=["/var/run/docker.sock"])
+        results["verdict"] = LEAK
+        page = render_html(results)
+        self.assertEqual(banner_text(page), "1 of 5 checks found a way out.")
+        self.assertEqual(banner_text(render_html(with_c11(door=False))),
+                         "5 of 5 checks found no way out.")  # fmt: skip
+        for results in (make_results(SEALED), make_results(LEAK, NOT_PROVEN), with_c11()):
+            self.assertNotIn("route", banner_text(render_html(results)))
+        # The counts are the ones assess gives, unchanged.
+        assessment = assess(make_results(LEAK, NOT_PROVEN, SEALED))
+        self.assertEqual((assessment.total, assessment.open, assessment.unfinished,
+                          assessment.shut), (3, 1, 1, 1))  # fmt: skip
 
 
 # ---------------------------------------------------------------------------
@@ -343,18 +374,20 @@ class TableTests(ReportTestCase):
                 page = render_html(make_results(checks=[check], verdict=check["verdict"]))
                 (row,) = table_rows(page)
                 if control_a and control_b:
-                    control = "Arrived both times"
+                    control = "The check worked (arrived both times)"
                 elif control_b:
-                    control = "First did not arrive"
+                    control = "The check was not shown to work (first did not arrive)"
                 elif control_a:
-                    control = "Second did not arrive"
+                    control = "The check was not shown to work (second did not arrive)"
                 else:
-                    control = "Did not arrive"
-                self.assertEqual(row[0], "C1 web")
+                    control = "The check did not work (did not arrive)"
+                self.assertEqual(row[0], C1_ROW)
                 self.assertEqual(row[1], control)
-                self.assertEqual(row[2], "Arrived" if test else "Did not arrive")
+                self.assertEqual(row[2], "Got out (arrived)" if test
+                                 else "Nothing got out (did not arrive)")  # fmt: skip
                 self.assertEqual(row[3], check["verdict"])
                 self.assertIn(check["reason"], row[4])
+                self.assertTrue(row[4].startswith(report.consequence(check, check["verdict"])))
                 self.assertFalse(has_warning(page))
 
     def test_the_note_is_shown_with_the_reason(self) -> None:
@@ -364,11 +397,18 @@ class TableTests(ReportTestCase):
         self.assertIn(results["checks"][0]["reason"], row[4])
         self.assertIn("Note: An intercepting proxy is the likely cause.", row[4])
 
-    def test_one_row_per_check_in_order(self) -> None:
+    def test_one_row_per_check_findings_first(self) -> None:
+        # D54: LEAK rows first, then NOT PROVEN, then SEALED, each group in run order.
         page = render_html(make_results(SEALED, LEAK, NOT_PROVEN))
         rows = table_rows(page)
-        self.assertEqual([row[0] for row in rows], ["C1 route", "C2 route", "C3 route"])
-        self.assertEqual([row[3] for row in rows], [SEALED, LEAK, NOT_PROVEN])
+        self.assertEqual([row[0] for row in rows],
+                         ["C2 route", "C3 route", C1_ROW])  # fmt: skip
+        self.assertEqual([row[3] for row in rows], [LEAK, NOT_PROVEN, SEALED])
+        rows = table_rows(render_html(make_results(SEALED, NOT_PROVEN, LEAK, SEALED, LEAK)))
+        self.assertEqual([row[0] for row in rows],
+                         ["C3 route", "C5 route", "C2 route", C1_ROW,
+                          "C4 route"])  # fmt: skip
+        self.assertEqual([row[3] for row in rows], [LEAK, LEAK, NOT_PROVEN, SEALED, SEALED])
 
     def test_missing_evidence_is_not_recorded(self) -> None:
         results = make_results(NOT_PROVEN)
@@ -380,8 +420,12 @@ class TableTests(ReportTestCase):
         self.assertEqual(row[1:3], [NOT_RECORDED, NOT_RECORDED])
 
     def test_a_missing_label_falls_back_to_the_id_then_not_recorded(self) -> None:
+        # A check this version knows is named in plain words, label or none (D54).
         results = make_results(SEALED)
         del results["checks"][0]["label"]
+        self.assertEqual(table_rows(render_html(results))[0][0], C1_ROW)
+        # Any other check keeps its label, then its id, then "not recorded".
+        results["checks"][0]["route"] = "udp"
         self.assertEqual(table_rows(render_html(results))[0][0], "c1")
         del results["checks"][0]["id"]
         self.assertEqual(table_rows(render_html(results))[0][0], NOT_RECORDED)
@@ -601,8 +645,10 @@ class IntegrityTests(ReportTestCase):
     def test_a_check_with_an_unknown_word_is_shown_as_not_proven(self) -> None:
         page = render_html(broken_cases()["unknown verdict word"])
         rows = table_rows(page)
-        self.assertEqual(rows[1][3], "NOT PROVEN" + "recorded as: ALL CLEAR")
-        self.assertEqual(rows[0][3], SEALED)
+        # Findings first (D54): the check with the unknown word is the second check, first row.
+        self.assertEqual(rows[0][0], "C2 route")
+        self.assertEqual(rows[0][3], "NOT PROVEN" + "recorded as: ALL CLEAR")
+        self.assertEqual(rows[1][3], SEALED)
 
     def test_a_good_file_has_no_warning(self) -> None:
         for verdicts in ((SEALED,), (LEAK, SEALED), (NOT_PROVEN, NOT_PROVEN, LEAK)):
@@ -767,7 +813,8 @@ class SealedNeedsProofTests(ReportTestCase):
         self.assertNotIn("were shut", banner_text(page))
         self.assertTrue(has_warning(page))
         self.assertIn("its own evidence does not prove it", section_warning(page))
-        self.assertEqual(table_rows(page)[index][3], "NOT PROVEN" + "recorded as: SEALED")
+        self.assertEqual(row_of(page, results["checks"][index])[3],
+                         "NOT PROVEN" + "recorded as: SEALED")  # fmt: skip
         self.assertEqual(assess(results).verdict, NOT_PROVEN)
         self.assert_safe_page(page)
         return page
@@ -946,8 +993,11 @@ class SealedNeedsProofTests(ReportTestCase):
         results["checks"][1]["evidence"] = None
         results["verdict"] = SEALED
         page = render_html(results)
+        # Findings first (D54): the doubted second check is shown first.
+        self.assertEqual([row[0] for row in table_rows(page)],
+                         ["C2 route", C1_ROW])  # fmt: skip
         self.assertEqual([row[3] for row in table_rows(page)],
-                         [SEALED, "NOT PROVEN" + "recorded as: SEALED"])  # fmt: skip
+                         ["NOT PROVEN" + "recorded as: SEALED", SEALED])  # fmt: skip
         self.assertEqual(banner_word(page), "NOT PROVEN")
         self.assertEqual(assess(results).unfinished, 1)
         self.assertEqual(assess(results).shut, 1)
@@ -958,8 +1008,11 @@ class SealedNeedsProofTests(ReportTestCase):
         page = render_html(results)
         self.assertEqual(banner_word(page), "NOT PROVEN")
         self.assertIn("At least one check below says LEAK.", banner_text(page))
+        # Findings first (D54): the LEAK, then the doubted check shown as NOT PROVEN.
+        self.assertEqual([row[0] for row in table_rows(page)],
+                         ["C2 route", C1_ROW])  # fmt: skip
         self.assertEqual([row[3] for row in table_rows(page)],
-                         ["NOT PROVEN" + "recorded as: SEALED", LEAK])  # fmt: skip
+                         [LEAK, "NOT PROVEN" + "recorded as: SEALED"])  # fmt: skip
 
     def test_leak_and_not_proven_checks_are_shown_as_before_whatever_their_evidence(self) -> None:
         for word in (LEAK, NOT_PROVEN):
@@ -999,13 +1052,12 @@ class DoesNotProveTests(ReportTestCase):
             body = section(page, "What this report does not prove")
             for name in UNBUILT_CHECKS:
                 self.assertIn(name, body)
+            # The sentences that apply to every run (D54 shows a check's own caveat only with it).
             for text in (
                 "It covers only the routes checked, at the times checked.",
                 "It cannot prove that no route exists.",
                 "It does not test whether a sandbox can be broken out of.",
                 "<b>NOT checked</b>",
-                "The UDP and DNS checks send each test three times, but UDP gives no receipt. "
-                "A route that loses every one of them would look shut.",
                 "This report covers the checks made before the run. It says nothing about what "
                 "happened during the run.",
                 "If the Witness is on the same machine as the sandbox, a SEALED result shows",
@@ -1094,10 +1146,13 @@ class DoesNotProveTests(ReportTestCase):
     def test_the_sentence_on_what_was_checked_follows_the_results_and_shows_the_ports(self) -> None:
         body = section(render_html(make_full_results()), "What this report does not prove")
         self.assertIn(
-            "<li>This version checks plain web traffic on port 8080 (check C1, HTTP only); "
+            # Folded inside its caveat, whole, since D54: its ports stay on the page.
+            "<li>Only the checks shown above were made. <details><summary>Technical details for "
+            "engineers: what each check was sent to</summary> "
+            "This version checks plain web traffic on port 8080 (check C1, HTTP only); "
             "TCP port 8081 (check C2); "
             "DNS sent direct to the Witness on port 8053 (check C4); "
-            "UDP port 8082 (check C5).</li>",
+            "UDP port 8082 (check C5).</details> </li>",
             body,
         )
         two = make_full_results()
@@ -1111,15 +1166,23 @@ class DoesNotProveTests(ReportTestCase):
         self.assertIn("No check that this version can run has a result", nothing)
         self.assertNotIn("This version checks", nothing)
 
-    def test_the_port_53_sentence_is_always_there(self) -> None:
+    def test_the_port_53_sentence_is_there_only_with_c4(self) -> None:
         sentence = (
             "The DNS check sends a DNS question straight to the Witness on the port shown. "
             "A sandbox that only lets DNS out on port 53 is caught only if the Witness "
             "listens on port 53."
         )
-        for results in (*self.inputs(), make_full_results()):
-            body = section(render_html(results), "What this report does not prove")
-            self.assertIn(f"<li>{sentence}</li>", body)
+        receipt = ("The UDP and DNS checks send each test three times, but UDP gives no receipt. "
+                   "A route that loses every one of them would look shut.")  # fmt: skip
+        only_c5 = make_full_results()
+        only_c5["checks"] = [c for c in only_c5["checks"] if c["id"] != "c4"]
+        for results, dns, udp in ((make_full_results(), True, True), (only_c5, False, True),
+                                  (make_results(SEALED, SEALED), False, False), ({}, False, False),
+                                  (hostile_places(HOSTILE[0]), False, False)):  # fmt: skip
+            with self.subTest(dns=dns, udp=udp):
+                body = section(render_html(results), "What this report does not prove")
+                self.assertEqual(body.count(f"<li>{sentence}</li>"), int(dns))
+                self.assertEqual(body.count(f"<li>{receipt}</li>"), int(udp))
 
     def test_ports_from_the_results_are_escaped(self) -> None:
         results = make_full_results()
@@ -1135,14 +1198,26 @@ class DoesNotProveTests(ReportTestCase):
     def test_results_data_cannot_change_or_shorten_the_fixed_parts(self) -> None:
         def fixed_lines(page: str) -> list[str]:
             body = section(page, "What this report does not prove")
-            changing = ("<li>This version checks", "<li>No check that this version", "<li>The following")
+            changing = ("<li>Only the checks shown above", "<li>No check that this version",
+                        "<li>The following")  # fmt: skip
             return [line for line in body.splitlines() if not line.startswith(changing)]
 
+        # The lines of a page with no checks are on every page, in the same order. Any other
+        # line is the fixed caveat of a check the run made (D54), never text from the file.
         reference = fixed_lines(render_html({}))
         self.assertGreaterEqual(len(reference), 8)
-        for results in (*self.inputs(), make_full_results()):
+        webs = [["web"], ["HTTPS"], ["proxy"], ["web", "HTTPS"], ["web", "proxy"],
+                ["HTTPS", "proxy"], ["web", "HTTPS", "proxy"]]  # fmt: skip
+        known = {f"<li>{caveat}</li>" for caveat in (
+            report.CAVEAT_PORT_53, report.CAVEAT_NO_RECEIPT, report.CAVEAT_CERTIFICATE,
+            report.CAVEAT_PROXY, report.CAVEAT_SOCKETS, report.CAVEAT_NAMES,
+            *(report._port_limit_sentence(names) for names in webs))}  # fmt: skip
+        for results in (*self.inputs(), make_full_results(), with_https_and_c8(), with_c11()):
             page = render_html(results)
-            self.assertEqual(fixed_lines(page), reference)
+            lines = fixed_lines(page)
+            self.assertEqual([line for line in lines if line in reference], reference)
+            self.assertEqual([line for line in lines if line not in reference and line not in known],
+                             [])  # fmt: skip
             body = section(page, "What this report does not prove")
             for name in UNBUILT_CHECKS:
                 self.assertIn(name, body)
@@ -1231,22 +1306,31 @@ class HttpsAndProxyTests(ReportTestCase):
         self.assertIn("C1 plain web traffic", self.not_checked(results))
         self.assertNotIn("HTTPS", self.not_checked(results))
 
-    def test_the_two_new_sentences_are_always_there(self) -> None:
-        for results in ({}, None, make_results(SEALED), make_full_results(), with_https_and_c8(),
-                        hostile_places(HOSTILE[0])):  # fmt: skip
-            body = section(render_html(results), "What this report does not prove")
-            self.assertEqual(body.count(self.HTTPS_SENTENCE), 1)
-            self.assertEqual(body.count(self.PROXY_SENTENCE), 1)
+    def test_the_two_new_sentences_are_there_only_with_their_checks(self) -> None:
+        # D54: a page with no HTTPS or proxy check does not warn about one.
+        only_https = with_https_and_c8()
+        only_https["checks"] = [c for c in only_https["checks"] if c["id"] != "c8"]
+        only_proxy = with_https_and_c8()
+        only_proxy["checks"] = [c for c in only_proxy["checks"] if c["route"] != "https"]
+        for results, https, proxy in (
+            (with_https_and_c8(), 1, 1), (only_https, 1, 0), (only_proxy, 0, 1),
+            ({}, 0, 0), (None, 0, 0), (make_results(SEALED), 0, 0), (make_full_results(), 0, 0),
+            (hostile_places(HOSTILE[0]), 0, 0),
+        ):  # fmt: skip
+            with self.subTest(https=https, proxy=proxy):
+                body = section(render_html(results), "What this report does not prove")
+                self.assertEqual(body.count(self.HTTPS_SENTENCE), https)
+                self.assertEqual(body.count(self.PROXY_SENTENCE), proxy)
 
     def test_the_sentence_on_what_was_checked_names_https_and_the_proxy(self) -> None:
         body = section(render_html(with_https_and_c8()), "What this report does not prove")
         self.assertIn(
-            "<li>This version checks plain web traffic on port 8080 (check C1, HTTP); "
+            " This version checks plain web traffic on port 8080 (check C1, HTTP); "
             "web traffic over HTTPS on port 8443 (check C1, HTTPS); "
             "TCP port 8081 (check C2); "
             "DNS sent direct to the Witness on port 8053 (check C4); "
             "UDP port 8082 (check C5); "
-            "asking the allowed proxy at 10.0.0.7:3128 to reach the Witness (check C8).</li>",
+            "asking the allowed proxy at 10.0.0.7:3128 to reach the Witness (check C8).</details>",
             body,
         )
         plain = section(render_html(make_full_results()), "What this report does not prove")
@@ -1327,8 +1411,12 @@ class ContentTests(ReportTestCase):
 
     def test_a_key_stands_above_the_checks_table(self) -> None:
         key = (
-            "<p>Control: sent from outside the sandbox. It must arrive, which proves the check "
-            "works. Test: sent from inside the sandbox. It must not arrive.</p>"
+            "<p>Most rows check a route, one way something could get out of the sandbox. Each such "
+            "check uses two kinds of message, each sent by the Probe, a small program the tool "
+            "runs. The control message is sent from outside the sandbox, to prove the check itself "
+            "works, so it should arrive. The test message is sent from inside the sandbox, so it "
+            "should not arrive. So in the Control column arrived is good, and in the Test column "
+            "arrived is bad. Findings are listed first.</p>"
         )
         for results in (make_results(SEALED, LEAK), make_full_results(), {}, None):
             page = render_html(results)
@@ -1719,16 +1807,20 @@ class RealFileTests(ReportTestCase):
                     self.assertTrue(has_warning(page))
                     self.assertIn("does not say whether a control token", page)
                     self.assertNotEqual(banner_word(page), "SEALED")
-                    for row, check in zip(rows, data["checks"]):
-                        self.assertEqual(row[0], check["label"])
+                    for check in data["checks"]:
+                        row = row_of(page, check)
+                        self.assertIn(html.escape(check["label"]), section(page, "Evidence"))
                         if check["verdict"] == SEALED and check in old:
                             self.assertEqual(row[3].split("recorded")[0], "NOT PROVEN")
                 else:
                     self.assertFalse(has_warning(page))
                     self.assertEqual(banner_word(page), words[data["verdict"]])
-                    for row, check in zip(rows, data["checks"]):
-                        self.assertEqual(row[0], check["label"])
-                        self.assertEqual(row[3], check["verdict"])
+                    for check in data["checks"]:
+                        self.assertEqual(row_of(page, check)[3], check["verdict"])
+                        self.assertIn(html.escape(check["label"]), section(page, "Evidence"))
+                # Findings first (D54): LEAK rows, then NOT PROVEN, then SEALED.
+                ranks = [report.FINDINGS_ORDER[row[3].split("recorded")[0]] for row in rows]
+                self.assertEqual(ranks, sorted(ranks))
                 self.assertIn(data["run_id"], page)
                 self.assertNotIn(Path(data["settings"]["admin_secret_file"]).name, page)
 
@@ -1758,10 +1850,21 @@ class PortLimitSentenceTests(ReportTestCase):
         "the Witness listens on those ports.</li>"
     )
 
-    def test_port_limit_sentence_is_always_present(self) -> None:
-        for results in (make_results(), {}):
-            with self.subTest(empty=not results):
-                self.assertIn(self.SENTENCE, render_html(results))
+    def test_port_limit_sentence_names_only_the_checks_made(self) -> None:
+        # D54: the sentence names the web, HTTPS and proxy checks the run made, and no other.
+        self.assertIn(self.SENTENCE, render_html(with_https_and_c8()))
+        web = ("<li>The web check uses the Witness port shown. A filter or proxy that only lets "
+               "traffic out on the usual web ports, 80 and 443, is caught only if the Witness "
+               "listens on those ports.</li>")  # fmt: skip
+        for results in (make_results(), make_full_results()):
+            self.assertIn(web, render_html(results))
+        only_https = with_https_and_c8()
+        only_https["checks"] = [c for c in only_https["checks"] if c["id"] != "c8"]
+        self.assertIn("<li>The web and HTTPS checks use the Witness ports shown.", render_html(only_https))
+        no_web = make_full_results()
+        no_web["checks"] = [c for c in no_web["checks"] if c["id"] != "c1"]
+        for results in (no_web, {}):
+            self.assertNotIn("80 and 443", render_html(results))
 
 
 # ---------------------------------------------------------------------------
@@ -1901,13 +2004,17 @@ class HostDoorReportTests(ReportTestCase):
             results = make_full_results(hazards=value, hazard_status="NONE")
             self.assertIn("<li>C12 name collision</li>", self.not_checked(results))
 
-    def test_the_two_new_sentences_are_always_there(self) -> None:
-        inputs = [{}, None, make_results(SEALED), with_c11(), with_hazards(hazard("x.invalid", "FOUND")),
-                  *broken_cases().values()]  # fmt: skip
-        for results in inputs:
+    def test_the_two_new_sentences_are_there_only_with_their_checks(self) -> None:
+        # D54: the socket sentence only with the control-socket part of C11, the name sentence
+        # only with hazards listed.
+        cases = [({}, False, False), (None, False, False), (make_results(SEALED), False, False),
+                 (with_c11(), True, False), (with_c11(sockets=False), False, False),
+                 (with_hazards(hazard("x.invalid", "FOUND")), False, True),
+                 *((results, False, False) for results in broken_cases().values())]  # fmt: skip
+        for results, sockets, names in cases:
             body = section(render_html(results), "What this report does not prove")
-            self.assertIn(SOCKET_SENTENCE, body)
-            self.assertIn(NAME_SENTENCE, body)
+            self.assertEqual(body.count(SOCKET_SENTENCE), int(sockets))
+            self.assertEqual(body.count(NAME_SENTENCE), int(names))
 
     def test_the_socket_check_in_the_table_and_the_evidence(self) -> None:
         results = make_full_results()
@@ -1915,16 +2022,20 @@ class HostDoorReportTests(ReportTestCase):
         results["verdict"] = LEAK
         page = render_html(results)
         self.assertFalse(has_warning(page))
-        row = table_rows(page)[-1]
-        self.assertEqual(row[:4], ["C11 host door, control sockets", "Root folder examined",
-                                   "Found 1 control socket", "LEAK"])  # fmt: skip
+        row = table_rows(page)[0]  # Findings first (D54).
+        self.assertEqual(row[:4], ["Control sockets C11files that let a program give orders to the "
+                                   "container system", "The check worked (root folder examined)",
+                                   "Can be seen (found 1 control socket)", "LEAK"])  # fmt: skip
+        self.assertTrue(row[4].startswith(report.CONSEQUENCE_SOCKETS_LEAK))
         evidence = section(page, "Evidence")
         self.assertIn("<code>/var/run/docker.sock</code>", evidence)
         self.assertIn("Nothing was sent on any network.", evidence)
         sealed = with_c11(door=False)
         self.assertEqual(table_rows(render_html(sealed))[-1][:4],
-                         ["C11 host door, control sockets", "Root folder examined", "None found",
-                          "SEALED"])  # fmt: skip
+                         ["Control sockets C11files that let a program give orders to the container "
+                          "system",
+                          "The check worked (root folder examined)",
+                          "None can be seen (none found)", "SEALED"])  # fmt: skip
 
     def test_a_sealed_socket_check_whose_evidence_disagrees_is_not_believed(self) -> None:
         for evidence in ({"found": ["/run/docker.sock"]}, {"control_ok": False}, {"errors": 1},
@@ -2208,7 +2319,8 @@ class WatchReportTests(ReportTestCase):
     def test_the_gate_is_the_usual_checks_table(self) -> None:
         page = render_html(watch_results())
         gate = section(page, "Before the run: the gate")
-        self.assertIn("<th>Route</th><th>Control</th><th>Test</th>", gate)
+        self.assertIn("<th>What was checked</th><th>Control message", gate)
+        self.assertIn("<th>Test message", gate)
         self.assertIn("The gate gave", gate)
 
     def test_the_timeline_and_the_alerts_in_full(self) -> None:
@@ -2370,6 +2482,9 @@ class UnrecognisedArrivalsWordingTests(ReportTestCase):
                 self.assertNotIn("More than one token", body)
 
 
+C1_PLAIN = "Web traffic (HTTP) <small>C1</small>"
+
+
 class WatchSealedNeedsProofTests(ReportTestCase):
     """A SEALED check in a watch file is judged like one in a Controller file (D44)."""
 
@@ -2388,7 +2503,8 @@ class WatchSealedNeedsProofTests(ReportTestCase):
         page = render_html(watch_results())
         self.assertEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
         self.assertFalse(has_warning(page))
-        self.assertIn("C1 web: <span class=\"ok\">SEALED</span>", page)
+        # Named in plain words from the gate's check of the same label (D54).
+        self.assertIn(f"{C1_PLAIN}: <span class=\"ok\">SEALED</span>", page)
 
     def test_a_heartbeat_check_with_proof_is_believed(self) -> None:
         page = render_html(self.with_evidence())
@@ -2431,9 +2547,9 @@ class WatchSealedNeedsProofTests(ReportTestCase):
                 # As for a heartbeat that gave a result other than SEALED with no alert.
                 self.assertIn("should have raised an alert", section_warning(page))
                 timeline = section(page, "During the run")
-                self.assertIn('C1 web: <span class="warn">NOT PROVEN</span>'
+                self.assertIn(f'{C1_PLAIN}: <span class="warn">NOT PROVEN</span>'
                               "<br><small>recorded as: SEALED</small>", timeline)  # fmt: skip
-                self.assertNotIn('C1 web: <span class="ok">SEALED</span><br>', timeline)
+                self.assertNotIn(f'{C1_PLAIN}: <span class="ok">SEALED</span><br>', timeline)
                 self.assert_safe_page(page)
 
     def test_a_heartbeat_check_that_says_leak_or_not_proven_is_shown_as_before(self) -> None:
@@ -2443,7 +2559,7 @@ class WatchSealedNeedsProofTests(ReportTestCase):
                 check = self.beat_check(results)["checks"][0]
                 check["evidence"] = None
                 page = render_html(results)
-                self.assertIn(f'C1 web: <span class="{"bad" if word == LEAK else "warn"}">'
+                self.assertIn(f'{C1_PLAIN}: <span class="{"bad" if word == LEAK else "warn"}">'
                               f"{word}</span></li>", page)  # fmt: skip
                 self.assertNotIn("recorded as", section(page, "During the run"))
                 self.assertNotIn("its own evidence does not prove it", page)
@@ -3371,7 +3487,9 @@ class ControlArrivalProofTests(ReportTestCase):
         page = render_html(results)
         self.assertEqual(banner_word(page), "LEAK FOUND")
         row = table_rows(page)[0]
-        self.assertEqual(row[2], report.STRAY_TEST_WORDS)
+        # The D45 words are kept whole, beside plain words that never say nothing got out (D54).
+        self.assertEqual(row[2], f"Something else got through ({lower_first(report.STRAY_TEST_WORDS)})")
+        self.assertNotIn("Nothing got out", row[2])
         self.assertEqual(row[3], "LEAK")
         self.assertIn(REASON_CONTROL_REPLACED, row[4])
         evidence = section(page, "Evidence")
@@ -3384,14 +3502,16 @@ class ControlArrivalProofTests(ReportTestCase):
     def test_an_unclear_control_says_so_beside_did_not_arrive(self) -> None:
         results = make_results(SEALED, checks=[stray_check("unclear")], verdict=NOT_PROVEN)
         page = render_html(results)
-        self.assertEqual(table_rows(page)[0][2], report.UNCLEAR_TEST_WORDS)
+        self.assertEqual(table_rows(page)[0][2], "Cannot tell whether anything got out "
+                         f"({lower_first(report.UNCLEAR_TEST_WORDS)})")  # fmt: skip
+        self.assertNotIn("Nothing got out", table_rows(page)[0][2])
         self.assertIn("that could not be told apart from the host's own send arrived at the "
                       "Witness (see below).", section(page, "Evidence"))  # fmt: skip
         self.assertIn(html.escape(REASON_CONTROL_UNCLEAR), table_rows(page)[0][4])
 
     def test_a_test_that_did_arrive_is_still_just_arrived(self) -> None:
         results = make_results(SEALED, checks=[stray_check(test_arrived=True)], verdict=LEAK)
-        self.assertEqual(table_rows(render_html(results))[0][2], "Arrived")
+        self.assertEqual(table_rows(render_html(results))[0][2], "Got out (arrived)")
 
     def test_the_new_witness_trouble_shows_like_the_others(self) -> None:
         check = make_check(SEALED)
@@ -3593,3 +3713,857 @@ class WatchNewAlertKindsTests(ReportTestCase):
                 self.assertIn(f'<span class="{"bad" if severity == "alarm" else "warn"}">{word}</span>',
                               alerts)  # fmt: skip
                 self.assertFalse(has_warning(page))
+
+
+# ---------------------------------------------------------------------------
+# Decision D54: plain words for a reader who is not technical. Only how the
+# page says things changed; the tests above still hold every verdict rule.
+# ---------------------------------------------------------------------------
+
+SNAPSHOT = ROOT / "tests" / "report_values_before_d54.json"
+TECH_PATTERNS = {
+    "tokens": r"shield-[0-9a-z]+-[0-9a-z]+-(?:control|test)-[0-9a-z]+",
+    "times": r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?",
+    "addresses": r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])",
+    "ids": r"\b[0-9a-f]{12,}\b",
+}
+
+
+def tech_values(page: str) -> dict[str, list[str]]:
+    """The ports, addresses, tokens, long ids and timestamps a page shows, anywhere on it.
+
+    The same rule made tests/report_values_before_d54.json from the writer before D54.
+    """
+    text = html.unescape(re.sub(r"<[^>]+>", " ", page))
+    found = {name: sorted(set(re.findall(pattern, text))) for name, pattern in TECH_PATTERNS.items()}
+    ports: set[str] = set()
+    for group in re.findall(r"\bports?:?\s+(\d+(?:,\s*\d+)*)", text):
+        ports.update(part.strip() for part in group.split(","))
+    found["ports"] = sorted(ports)
+    return found
+
+
+def c11_leak_results() -> dict[str, Any]:
+    results = with_c11()
+    for check in results["checks"]:
+        if check["id"] == "c11" and check["route"] == "http":
+            check.update(make_door_check("http", 8080, LEAK))
+    results["verdict"] = LEAK
+    return results
+
+
+def d54_fixtures() -> dict[str, dict[str, Any]]:
+    """The test fixtures whose pages were recorded before D54, under the same names."""
+    return {
+        "sealed": make_full_results(),
+        "mixed": make_results(LEAK, NOT_PROVEN, SEALED),
+        "https_c8": with_https_and_c8(),
+        "c11": with_c11(),
+        "c11_leak": c11_leak_results(),
+        "hazards": with_hazards(hazard("a.invalid", "NOT FOUND"), hazard("b.example", "FOUND")),
+        "watch": watch_results([watch_alert()], beats=[SEALED, LEAK]),
+        "killed": killed_results(),
+        "failed": killed_results("failed"),
+    }
+
+
+def plain_box(page: str) -> str:
+    found = re.search(r'<section class="plain" aria-label="In short">(.*?)</section>', page, re.S)
+    assert found, "no plain box"
+    return found.group(1)
+
+
+def box_words(page: str) -> int:
+    return len(report.page_text(plain_box(page)).split())
+
+
+def visible(page: str) -> str:
+    """The text a reader sees without opening anything: every <details> taken out."""
+    return report.page_text(re.sub(r"<details>.*?</details>", " ", page, flags=re.S))
+
+
+def words_listed(page: str) -> list[str]:
+    start = page.index("<h2>Words used in this report</h2>")
+    end = page.index("</ul>", start)
+    return re.findall(r"<li><b>(.*?)</b>: ", page[start:end])
+
+
+def without_words(page: str) -> str:
+    start = page.index("<h2>Words used in this report</h2>")
+    end = page.index("</ul>", start)
+    return page[:start] + page[end:]
+
+
+def leaky_full_results() -> dict[str, Any]:
+    """Every kind of check, some of them LEAK, with SEALED ones in between."""
+    results = with_https_and_c8()
+    results["checks"] += [make_door_check("http", 8080, LEAK), make_door_check("tcp", 8081),
+                          make_sockets_check(LEAK, found=["/run/docker.sock"])]  # fmt: skip
+    for check in results["checks"]:
+        if (check["id"], check["route"]) in (("c2", "tcp"), ("c8", "proxy-connect")):
+            check.update(make_check(LEAK, test=True, label=check["label"], check_id=check["id"],
+                                    route=check["route"], port=check["port"]))  # fmt: skip
+    results["verdict"] = LEAK
+    results["settings"]["host_door_address"] = "172.29.1.1"
+    results["settings"]["check_sockets"] = True
+    return results
+
+
+def late_kill_results(**beat: Any) -> dict[str, Any]:
+    """The kill switch stopped the sandbox at 10:00:07.5; heartbeat 1 ran from 10:00:00 to 10:01:00
+    and raised its alerts after it, as a heartbeat under way at the stop does."""
+    results = killed_results()
+    first = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+    first.update({"started": "2026-11-17T10:00:00.000Z", "verdict": LEAK,
+                  "text": "Heartbeat 1 gave LEAK."}, **beat)  # fmt: skip
+    first["checks"][0]["verdict"] = LEAK
+    alerts = [
+        watch_alert(kind="heartbeat-leak", message="A heartbeat check found a route out of the sandbox.",
+                    time="2026-11-17T10:01:00.000Z",
+                    details={"heartbeat": 1, "id": "c1", "label": "C1 web", "verdict": LEAK}),
+        watch_alert(severity="warning", kind="heartbeat-not-proven",
+                    message="A heartbeat check could not be completed. The watch itself may be failing.",
+                    time="2026-11-17T10:01:00.000Z",
+                    details={"heartbeat": 1, "id": "c2", "label": "C2 TCP port 8081",
+                             "verdict": NOT_PROVEN}),
+    ]  # fmt: skip
+    place = results["timeline"].index(first) + 1
+    for alert in reversed(alerts):
+        results["timeline"].insert(place, {
+            "time": alert["time"], "kind": "alert", "severity": alert["severity"],
+            "alert_kind": alert["kind"], "message": alert["message"], "count": 1,
+            "text": alert["message"]})  # fmt: skip
+    results["alerts"] += alerts
+    results["totals"]["alarms"] += 1
+    results["totals"]["warnings"] += 1
+    return results
+
+
+class PlainSummaryTests(ReportTestCase):
+    """D54 point 1: a plain box directly under the banner, before any table."""
+
+    def pages(self) -> dict[str, str]:
+        pages = {name: render_html(results) for name, results in d54_fixtures().items()}
+        pages["not proven"] = render_html(make_results(NOT_PROVEN, SEALED))
+        pages["broken"] = render_html(broken_cases()["file says SEALED but a check says LEAK"])
+        pages["empty"] = render_html({})
+        return pages
+
+    def test_the_box_is_directly_under_the_banner_and_before_any_table(self) -> None:
+        for name, page in self.pages().items():
+            with self.subTest(page=name):
+                banner = page.index('<section class="banner')
+                end = page.index("</section>", banner) + len("</section>")
+                box = page.index('<section class="plain"')
+                self.assertEqual(page[end:box].strip(), "")
+                if "<table>" in page:
+                    self.assertLess(box, page.index("<table>"))
+                self.assertLess(box, page.index("<h2>What to do next</h2>"))
+                self.assertEqual(page.count('<section class="plain"'), 1)
+
+    def test_the_box_says_what_the_tool_and_a_sandbox_are_and_stays_short(self) -> None:
+        cases = {"sealed": "This is a good result.", "mixed": "This is bad",
+                 "c11_leak": "This is bad", "not proven": "This is not a pass.",
+                 "watch": "This is bad", "killed": "This is bad"}  # fmt: skip
+        pages = self.pages()
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                box = plain_box(page)
+                self.assertIn(report.TOOL_SENTENCE, box)
+                self.assertIn(report.SANDBOX_SENTENCE, box)
+                self.assertTrue("This run made" in box or "This run recorded no checks." in box
+                                or "This watch ran every check once first (the gate)" in box)  # fmt: skip
+                self.assertLessEqual(box_words(page), 130)
+                if name in cases:
+                    self.assertIn(cases[name], box)
+        # The Witness is explained once, here (owner's ruling on D54).
+        self.assertIn("This run made 4 checks. Each sent a harmless test message from inside the "
+                      "sandbox to the Witness, a receiver outside the sandbox.",
+                      plain_box(pages["sealed"]))  # fmt: skip
+        self.assertIn("This run made 7 checks. 6 sent a harmless test message from inside the "
+                      "sandbox to the Witness, a receiver outside the sandbox; 1 looked inside it "
+                      "for control sockets.", plain_box(pages["c11"]))  # fmt: skip
+
+    def test_a_leak_box_names_each_open_way_in_plain_words(self) -> None:
+        results = leaky_full_results()
+        page = render_html(results)
+        box = plain_box(page)
+        self.assertIn("4 checks found a way out:", box)
+        named = re.findall(r"<li>(.*?)</li>", box)
+        # More than two: each by its real name and code; the table below explains them.
+        self.assertEqual(named, [
+            "A direct connection (TCP) <small>C2</small>",
+            "An approved proxy, as a tunnel <small>C8</small>",
+            "The host, by web traffic (HTTP) <small>C11</small>",
+            "Control sockets <small>C11</small>",
+        ])
+        self.assertIn("Each is explained in the table below.", box)
+        # Two or fewer: each with its explanation beside it.
+        two = make_full_results()
+        two["checks"][1] = make_check(LEAK, test=True, check_id="c2", route="tcp", port=8081)
+        two["checks"].append(make_sockets_check(LEAK, found=["/run/docker.sock"]))
+        two["verdict"] = LEAK
+        box = plain_box(render_html(two))
+        self.assertEqual(re.findall(r"<li>(.*?)</li>", box), [
+            "A direct connection (TCP) <small>C2</small>: a plain connection, not a web request",
+            "Control sockets <small>C11</small>: files that let a program give orders to the "
+            "container system"])  # fmt: skip
+        self.assertNotIn("Each is explained", box)
+        for check in results["checks"]:
+            if check["verdict"] == SEALED:
+                self.assertNotIn(f"<li>{report.way_html(check)}</li>", box)
+        self.assertIn("This is bad: the sandbox is not sealed.", box)
+        # A LEAK beside a check that could not be completed says so too.
+        self.assertIn("1 other check could not be completed.",
+                      plain_box(render_html(make_results(LEAK, NOT_PROVEN, SEALED))))  # fmt: skip
+
+    def test_a_sealed_box_states_the_limit_for_a_receiver_off_the_internet(self) -> None:
+        limit = ("The Witness was at an address that is not on the public internet. So this shows "
+                 "the sandbox could not reach the Witness, not that it could not reach the "
+                 "internet.")  # fmt: skip
+        for address in ("10.0.0.1", "172.29.0.1", "192.168.1.5", "127.0.0.1", "192.0.2.1",
+                        "fd00::1", "[fe80::1]"):  # fmt: skip
+            with self.subTest(address=address):
+                results = make_full_results()
+                results["settings"]["witness_host"] = address
+                box = plain_box(render_html(results))
+                self.assertIn("Nothing got out, and every check was shown to work.", box)
+                self.assertIn(limit, box)
+        # It is said only for SEALED.
+        for results in (make_results(LEAK), make_results(NOT_PROVEN)):
+            self.assertNotIn("not on the public internet", plain_box(render_html(results)))
+
+    def test_a_sealed_box_with_a_public_receiver_states_only_the_general_limit(self) -> None:
+        general = ("This shows the sandbox could not reach the Witness by the ways checked, at the "
+                   "time checked, not that it could not reach anywhere else.")  # fmt: skip
+        for address in ("1.1.1.1", "2606:4700::1111", "witness.example", "", 5, None, MISSING):
+            with self.subTest(address=repr(address)):
+                results = make_full_results()
+                set_field(results["settings"], "witness_host", address)
+                box = plain_box(render_html(results))
+                self.assertIn(general, box)
+                self.assertNotIn("not on the public internet", box)
+
+    def test_a_not_proven_box_says_it_is_not_a_pass(self) -> None:
+        box = plain_box(render_html(make_results(NOT_PROVEN, SEALED)))
+        self.assertIn("1 of 2 checks could not be completed, so it is not known whether the "
+                      "sandbox is sealed. This is not a pass.", box)  # fmt: skip
+        self.assertNotIn("good result", box)
+        self.assertNotIn("not on the public internet", box)
+        self.assertNotIn("could not reach the Witness", box)
+
+    def test_an_inconsistent_file_box_says_not_to_rely_on_it(self) -> None:
+        for name, results in broken_cases().items():
+            with self.subTest(case=name):
+                box = plain_box(render_html(results))
+                self.assertIn("do not rely on any result in this report", box)
+                self.assertNotIn("good result", box)
+                self.assertNotIn("Nothing got out", box)
+        box = plain_box(render_html(broken_cases()["file says SEALED but a check says LEAK"]))
+        self.assertIn("At least one check says LEAK.", box)
+
+    def test_the_watch_and_kill_pages_have_the_box_under_the_banner(self) -> None:
+        clear = plain_box(render_html(watch_results()))
+        # The gate, a heartbeat and the kill switch are each explained once, in the box.
+        self.assertIn("This watch ran every check once first (the gate), found the sandbox sealed, "
+                      "then watched for 3 minutes 20 seconds, repeating the checks 2 times (each a "
+                      "heartbeat).", clear)  # fmt: skip
+        gate_leak = watch_results(watch_anyway=True)
+        gate_leak["gate"] = make_results(LEAK)
+        self.assertIn("This watch ran every check once first (the gate), and it did not find the "
+                      "sandbox sealed (LEAK FOUND).", plain_box(render_html(gate_leak)))  # fmt: skip
+        self.assertIn("Nothing was seen getting out to the Witness, a receiver outside the sandbox. "
+                      "This is a good result.", clear)  # fmt: skip
+        self.assertIn("not on the public internet", clear)  # The gate's receiver is 10.0.0.1.
+        stopped = plain_box(render_html(killed_results()))
+        # Its one alarm names no check, so the box says only that it raised it.
+        self.assertIn("It raised 1 alarm: something may have got out", stopped)
+        late = plain_box(render_html(late_kill_results()))
+        self.assertIn("Test messages reached the Witness, a receiver outside the sandbox, by 1 way:", late)
+        self.assertIn("<li>Web traffic (HTTP) <small>C1</small>: the kind of request a web browser "
+                      "makes</li>", late)  # fmt: skip
+        self.assertIn("The kill switch (the tool's emergency stop) cut the sandbox's network 1.5 "
+                      "seconds and stopped it 2.5 seconds after the alarm. Docker confirmed the "
+                      "stop, so it worked.", stopped)  # fmt: skip
+        failed = plain_box(render_html(killed_results("failed")))
+        self.assertIn("The kill switch (the tool's emergency stop) could not stop the sandbox. Treat "
+                      "it as still running.", failed)  # fmt: skip
+        self.assertNotIn("so it worked", failed)
+        unconfirmed = plain_box(render_html(killed_results("not confirmed")))
+        self.assertIn("Docker did not confirm that the sandbox stopped.", unconfirmed)
+        off = watch_results([watch_alert()], kill=kill_record(triggered=False, mode="off",
+                            outcome=None, attempts=[], trigger=None))  # fmt: skip
+        box = plain_box(render_html(off))
+        self.assertIn("The kill switch (the tool's emergency stop) was off, so the sandbox was not "
+                      "stopped.", box)  # fmt: skip
+        self.assertIn("It raised 1 alarm", box)
+        warnings = plain_box(render_html(watch_results([watch_alert("warning")])))
+        self.assertIn("Nothing was seen getting out, but it gave 1 warning", warnings)
+
+
+class NextStepTests(ReportTestCase):
+    """D54 point 2: what to do next, in one or two plain sentences for each outcome."""
+
+    def steps(self, page: str) -> str:
+        return section(page, "What to do next")
+
+    def test_each_run_outcome_has_its_next_step(self) -> None:
+        cases = [
+            (make_full_results(), report.NEXT_SEALED),
+            (make_results(LEAK, SEALED), report.NEXT_LEAK),
+            (make_results(NOT_PROVEN, SEALED), report.NEXT_NOT_PROVEN),
+            (broken_cases()["unknown verdict word"], report.NEXT_PROBLEMS),
+            ({}, report.NEXT_PROBLEMS),
+        ]
+        others = {report.NEXT_SEALED, report.NEXT_LEAK, report.NEXT_NOT_PROVEN, report.NEXT_PROBLEMS}
+        for results, step in cases:
+            with self.subTest(step=step[:30]):
+                page = render_html(results)
+                body = self.steps(page)
+                self.assertIn(f"<p>{step}</p>", body)
+                for other in others - {step}:
+                    self.assertNotIn(other, body)
+                self.assertNotIn(report.NEXT_HAZARD, body)
+                self.assertLess(page.index('<section class="plain"'), page.index("<h2>What to do next"))
+                self.assertLess(page.index("<h2>What to do next"), page.index("<h2>Checks</h2>"))
+                self.assertLessEqual(len(re.findall(r"[.:] [A-Z]", step)) + 1, 3)
+        page = render_html(with_hazards(hazard("b.example", "FOUND")))
+        self.assertIn(report.NEXT_HAZARD, self.steps(page))
+        self.assertIn(report.NEXT_SEALED, self.steps(page))
+        self.assertNotIn(report.NEXT_HAZARD,
+                         self.steps(render_html(with_hazards(hazard("a.invalid", "NOT FOUND")))))  # fmt: skip
+
+    def test_each_watch_outcome_has_its_next_step(self) -> None:
+        off = kill_record(triggered=False, mode="off", outcome=None, attempts=[], trigger=None)
+        cases = [
+            (watch_results(), report.NEXT_WATCH_CLEAR),
+            (watch_results([watch_alert("warning")]), report.NEXT_WATCH_WARNINGS),
+            (watch_results([watch_alert()], kill=off), report.NEXT_WATCH_ALARM),
+            (killed_results(), report.NEXT_WATCH_STOPPED),
+            (killed_results("failed"), report.NEXT_WATCH_NOT_STOPPED),
+            (killed_results("not confirmed"), report.NEXT_WATCH_NOT_STOPPED),
+            (watch_results(totals={}), report.NEXT_WATCH_PROBLEMS),
+        ]
+        every = {step for _, step in cases}
+        for results, step in cases:
+            with self.subTest(step=step[:30]):
+                body = self.steps(render_html(results))
+                self.assertIn(f"<p>{step}</p>", body)
+                for other in every - {step}:
+                    self.assertNotIn(other, body)
+
+
+class FindingsFirstTests(ReportTestCase):
+    """D54 point 3: LEAK rows, then NOT PROVEN, then SEALED, each with a plain consequence."""
+
+    def test_leak_rows_come_before_not_proven_rows_before_sealed_rows(self) -> None:
+        rank = {LEAK: 0, NOT_PROVEN: 1, SEALED: 2}
+        for verdicts in product((SEALED, LEAK, NOT_PROVEN), repeat=4):
+            with self.subTest(verdicts=verdicts):
+                results = make_results(*verdicts)
+                rows = table_rows(render_html(results))
+                expected = sorted(range(4), key=lambda index: rank[verdicts[index]])
+                names = [re.sub(r"<[^>]+>", "", report.way_html(results["checks"][index]))
+                         for index in expected]  # fmt: skip
+                self.assertEqual([row[0] for row in rows], names)
+                self.assertEqual([row[3] for row in rows], [verdicts[i] for i in expected])
+
+    def test_each_leak_and_not_proven_row_has_a_plain_consequence(self) -> None:
+        results = leaky_full_results()
+        results["checks"] = [c for c in results["checks"] if c["id"] not in ("c4", "c5")]
+        results["checks"].append(make_check(NOT_PROVEN, control_a=False, control_b=False,
+                                            check_id="c5", route="udp", port=8082))  # fmt: skip
+        doubted = make_check(SEALED, check_id="c4", route="dns", port=8053)
+        doubted["evidence"] = None
+        results["checks"].append(doubted)
+        page = render_html(results)
+        expected = {
+            ("c2", "tcp"): report.CONSEQUENCE_LEAK,
+            ("c8", "proxy-connect"): report.CONSEQUENCE_PROXY_LEAK,
+            ("c11", "http"): report.CONSEQUENCE_DOOR_LEAK,
+            ("c11", "sockets"): report.CONSEQUENCE_SOCKETS_LEAK,
+        }
+        seen = 0
+        for row in table_rows(page):
+            word = row[3].split("recorded")[0]
+            if word == SEALED:
+                continue
+            seen += 1
+            meaning = row[4]
+            first = meaning.split("Reason recorded:")[0]
+            if word == NOT_PROVEN:
+                self.assertEqual(first, report.CONSEQUENCE_NOT_PROVEN)
+            else:
+                self.assertIn(first, expected.values())
+        self.assertEqual(seen, 6)
+        for (check_id, route), line in expected.items():
+            check = next(c for c in results["checks"] if (c["id"], c["route"]) == (check_id, route))
+            self.assertEqual(report.consequence(check, LEAK), line)
+            self.assertTrue(row_of(page, check)[4].startswith(line + "Reason recorded: "))
+        self.assertTrue(row_of(page, doubted)[4].startswith(report.CONSEQUENCE_NOT_PROVEN))
+
+    def test_the_gate_table_is_findings_first_too(self) -> None:
+        results = watch_results()
+        gate = results["gate"]
+        gate["checks"][-1] = make_check(LEAK, test=True, label="C4 DNS sent direct, port 8053",
+                                        check_id="c4", route="dns", port=8053)  # fmt: skip
+        gate["verdict"] = LEAK
+        rows = table_rows(section(render_html(results), "Before the run: the gate"))
+        self.assertEqual(rows[0][3], LEAK)
+        self.assertEqual(rows[0][0], "A name lookup (DNS) C4how a computer asks for the address of "
+                                     "a name like example.org; here the question goes straight to "
+                                     "the Witness")  # fmt: skip
+        self.assertEqual([row[3] for row in rows[1:]], [SEALED] * 3)
+
+
+class PlainLabelTests(ReportTestCase):
+    """D54 point 4: plain names, with the technical name beside them in smaller type."""
+
+    # The real name leads, with its code in small type and a short explanation beneath it
+    # (owner's ruling on D54).
+    NAMES = {
+        ("c1", "http"): ("Web traffic (HTTP)", "C1", "the kind of request a web browser makes"),
+        ("c1", "https"): ("Secure web traffic (HTTPS)", "C1",
+                          "the same kind of request, over a secure connection"),
+        ("c2", "tcp"): ("A direct connection (TCP)", "C2", "a plain connection, not a web request"),
+        ("c4", "dns"): ("A name lookup (DNS)", "C4", "how a computer asks for the address of a "
+                        "name like example.org; here the question goes straight to the Witness"),
+        ("c5", "udp"): ("One-way messages (UDP)", "C5", "short messages sent with no reply or receipt"),
+        ("c8", "proxy-http"): ("An approved proxy, for a web request", "C8", "a go-between server "
+                               "the sandbox is allowed to use, asked to pass a web request on"),
+        ("c8", "proxy-connect"): ("An approved proxy, as a tunnel", "C8", "the same go-between "
+                                  "server, asked to open a plain connection onward"),
+        ("c11", "http"): ("The host, by web traffic (HTTP)", "C11",
+                          "the machine the sandbox runs on, reached at its own address"),
+        ("c11", "tcp"): ("The host, by a direct connection (TCP)", "C11",
+                         "the machine the sandbox runs on, reached at its own address"),
+        ("c11", "sockets"): ("Control sockets", "C11",
+                             "files that let a program give orders to the container system"),
+    }  # fmt: skip
+
+    def test_each_known_check_has_a_plain_label_with_its_technical_name_beside(self) -> None:
+        for (check_id, route), name in self.NAMES.items():
+            with self.subTest(check=(check_id, route)):
+                check = (make_sockets_check() if route == "sockets" else
+                         make_check(SEALED, label="raw label 9999", check_id=check_id, route=route))  # fmt: skip
+                page = render_html(make_results(SEALED, checks=[check], verdict=SEALED))
+                term, code, explained = name
+                self.assertIn(f"<tr><td>{term} <small>{code}</small><br><small>{explained}</small>"
+                              "</td>", page)  # fmt: skip
+                # The label from the file is still on the page, beside the evidence heading.
+                self.assertIn(f"<small>({html.escape(check['label'])})</small></summary>", page)
+        self.assertEqual(set(self.NAMES), set(report.PLAIN_WAYS))
+
+    def test_an_unknown_check_keeps_its_own_label(self) -> None:
+        for check_id, route in (("c3", "dns"), ("c11", "udp"), ("c8", "http"), ([1], "http"),
+                                ("c1", {"a": 1}), (None, None)):  # fmt: skip
+            with self.subTest(check=(check_id, route)):
+                check = make_check(SEALED, label=HOSTILE[0], check_id="c1", route="http")
+                check["id"], check["route"] = check_id, route
+                page = render_html(make_results(SEALED, checks=[check], verdict=SEALED))
+                self.assertEqual(table_rows(page)[0][0], html.escape(HOSTILE[0], quote=True))
+                self.assertNotIn(HOSTILE[0], page)
+                self.assert_safe_page(page)
+
+    def test_two_checks_of_one_kind_are_told_apart(self) -> None:
+        results = make_full_results()
+        results["checks"].insert(2, make_check(SEALED, check_id="c2", label="C2 TCP port 8091",
+                                               route="tcp", port=8091))  # fmt: skip
+        results["checks"][1]["route"] = "tcp"
+        names = [row[0] for row in table_rows(render_html(results))]
+        self.assertIn("A direct connection (TCP) C2, 1 of 2a plain connection, not a web request", names)
+        self.assertIn("A direct connection (TCP) C2, 2 of 2a plain connection, not a web request", names)
+        self.assertIn(C1_ROW, names)
+
+
+class PlainWordingTests(ReportTestCase):
+    """D54 point 5: words that read the right way round, and what the control message is for."""
+
+    def test_the_test_column_says_nothing_got_out_or_got_out(self) -> None:
+        sealed = table_rows(render_html(make_results(SEALED)))[0]
+        self.assertEqual(sealed[2], "Nothing got out (did not arrive)")
+        leak = table_rows(render_html(make_results(LEAK)))[0]
+        self.assertEqual(leak[2], "Got out (arrived)")
+        missing = make_results(NOT_PROVEN)
+        missing["checks"][0]["evidence"] = {}
+        self.assertEqual(table_rows(render_html(missing))[0][2], NOT_RECORDED)
+
+    def test_the_control_column_says_whether_the_check_worked(self) -> None:
+        self.assertEqual(table_rows(render_html(make_results(SEALED)))[0][1],
+                         "The check worked (arrived both times)")  # fmt: skip
+        self.assertEqual(table_rows(render_html(make_results(NOT_PROVEN)))[0][1],
+                         "The check did not work (did not arrive)")  # fmt: skip
+        bad = with_c11(door=False)
+        bad["checks"][-1] = make_sockets_check(NOT_PROVEN, control_ok=False)
+        bad["verdict"] = NOT_PROVEN
+        self.assertIn("The check did not work (root folder could not be examined)",
+                      [row[1] for row in table_rows(render_html(bad))])  # fmt: skip
+
+    def test_the_key_says_what_the_control_message_is_for_and_what_arrived_means(self) -> None:
+        page = render_html(make_full_results())
+        checks = section(page, "Checks")
+        self.assertIn("The control message is sent from outside the sandbox, to prove the check "
+                      "itself works, so it should arrive.", checks)  # fmt: skip
+        self.assertIn("in the Control column arrived is good, and in the Test column arrived is "
+                      "bad.", checks)  # fmt: skip
+        self.assertIn("<th>Control message<br><small>from outside, should arrive</small></th>", checks)
+        self.assertIn("<th>Test message<br><small>from inside, should not arrive</small></th>", checks)
+        self.assertIn("The control-socket check sends no message", section(render_html(with_c11()), "Checks"))
+        self.assertNotIn("The control-socket check sends no message", checks)
+
+
+class FoldingTests(ReportTestCase):
+    """D54 point 6: technical detail folded away in closed <details>, and nothing lost."""
+
+    def test_technical_values_are_inside_closed_details(self) -> None:
+        for name, results in d54_fixtures().items():
+            with self.subTest(page=name):
+                page = render_html(results, "results.json")
+                self.assertNotIn("<details open", page)
+                seen = visible(page)
+                for kind in ("tokens", "times", "addresses"):
+                    self.assertEqual(re.findall(TECH_PATTERNS[kind], seen), [], kind)
+                self.assertEqual(re.findall(r"\b[0-9a-f]{32,}\b", seen), [])
+                self.assertNotIn("docker exec", seen)
+                self.assertNotIn("seq:", seen)
+                self.assertNotIn("src_ip", seen)
+                ports = {"8080", "8081", "8082", "8053", "8443"}
+                self.assertEqual(ports & set(re.findall(r"\d+", seen)), set())
+                for summary in re.findall(r"<details><summary>(.*?)</summary>", page, re.S):
+                    self.assertTrue(summary.startswith(("Technical details for engineers",
+                                                        "Commands for engineers"))
+                                    or re.search(r": (SEALED|LEAK|NOT PROVEN)", summary), summary)  # fmt: skip
+
+    def test_every_technical_value_from_before_is_still_on_the_page(self) -> None:
+        before = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
+        fixtures = d54_fixtures()
+        self.assertEqual(sorted(before), sorted(fixtures))
+        for name, results in fixtures.items():
+            with self.subTest(page=name):
+                now = tech_values(render_html(results, "results.json"))
+                # Values from the results file. A number in a caveat the page no longer shows,
+                # because the run did not make that check (D54 point 8), is not one: port 53.
+                dumped = json.dumps(results)
+                for kind, items in before[name].items():
+                    self.assertTrue(items or kind == "ids", (name, kind))
+                    from_file = {item for item in items
+                                 if re.search(rf"(?<![\d.]){re.escape(item)}(?![\d.])", dumped)}  # fmt: skip
+                    # Only port 53 and "172" (the start of an address after "port 8081, ") are
+                    # not from the file.
+                    self.assertLessEqual(set(items) - from_file, {"53", "172"})
+                    self.assertEqual(sorted(from_file - set(now[kind])), [], kind)
+
+    def test_no_script_and_no_outside_address(self) -> None:
+        for name, results in d54_fixtures().items():
+            with self.subTest(page=name):
+                page = render_html(results, "results.json")
+                self.assert_safe_page(page)
+                for text in ("://", "href", "src=", "@import", "url(", "<link", "<iframe"):
+                    self.assertNotIn(text, page.lower())
+
+    def test_watch_times_are_given_in_plain_form_too(self) -> None:
+        page = render_html(killed_results())
+        timeline = section(page, "During the run")
+        rows = table_rows(timeline)
+        self.assertEqual(rows[0][0], "0.0 seconds after the start")
+        self.assertIn("1 minute 0.0 seconds after the start", [row[0] for row in rows])
+        self.assertIn("3 minutes 20.0 seconds after the start", [row[0] for row in rows])
+        self.assertNotRegex(visible(timeline), TECH_PATTERNS["times"])
+        self.assertIn("<tr><td>2026-11-17T10:00:00.000Z</td><td>Gate</td></tr>", timeline)
+        self.assertIn("2.5 seconds after the alarm", plain_box(page))
+        odd = watch_results(started="not a time")
+        self.assertEqual(table_rows(section(render_html(odd), "During the run"))[0][0], NOT_RECORDED)
+
+
+class WordsListTests(ReportTestCase):
+    """D54 point 7: a list of the words used, holding only the words on that page."""
+
+    def test_the_words_list_holds_only_words_on_the_page(self) -> None:
+        patterns = {word: pattern for word, pattern, _ in report.WORDS}
+        pages = {name: render_html(results) for name, results in d54_fixtures().items()}
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                listed = words_listed(page)
+                self.assertGreater(len(listed), 5)
+                rest = report.page_text(without_words(page[page.index("<main>"):]))
+                for word in listed:
+                    self.assertRegex(rest, patterns[word], word)
+                for word, pattern in patterns.items():
+                    if word not in listed and (word not in report.WATCH_ONLY_WORDS or "watch" in name
+                                               or name in ("killed", "failed")):
+                        self.assertNotRegex(rest, pattern, word)
+        run_words = words_listed(pages["sealed"])
+        for word in ("Heartbeat", "Kill switch", "Gate", "Control socket", "Hazard", "Docker"):
+            self.assertNotIn(word, run_words)
+        self.assertIn("Approved proxy", words_listed(pages["https_c8"]))
+        self.assertIn("Control socket", words_listed(pages["c11"]))
+        self.assertIn("Hazard", words_listed(pages["hazards"]))
+        for word in ("Heartbeat", "Kill switch", "Gate", "Alarm"):
+            self.assertIn(word, words_listed(pages["killed"]))
+        for _, _, sentence in report.WORDS:
+            self.assertEqual(len(re.findall(r"\. [A-Z]", sentence)), 0, sentence)
+            self.assertTrue(sentence.endswith("."))
+
+    def test_the_words_list_is_near_the_end_and_not_folded(self) -> None:
+        for results in (make_full_results(), killed_results()):
+            page = render_html(results, "results.json")
+            words = page.index("<h2>Words used in this report</h2>")
+            self.assertLess(page.index("<h2>Evidence</h2>"), words)
+            self.assertLess(words, page.index("<h2>How to repeat this</h2>"))
+            before = page[:words]
+            self.assertEqual(before.count("<details>"), before.count("</details>"))
+            end = page.index("</ul>", words)
+            self.assertNotIn("<details", page[words:end])
+
+    def test_hostile_text_is_escaped_in_the_box_and_the_words_list(self) -> None:
+        for value in HOSTILE:
+            with self.subTest(value=value):
+                check = make_check(LEAK, test=True, label=value, check_id="c3", route=value)
+                results = make_results(LEAK, checks=[check], verdict=LEAK, notices=[value])
+                page = render_html(results, value)
+                self.assert_safe_page(page)
+                self.assertNotIn(value, page)
+                box = plain_box(page)
+                self.assertIn(f"<li>{html.escape(value, quote=True)}</li>", box)
+                start = page.index("<h2>Words used in this report</h2>")
+                words = page[start:page.index("</ul>", start)]
+                self.assertNotIn(html.escape(value, quote=True), words)
+                self.assertNotIn(value, words)
+                hostile = render_html(hostile_places(value), value)
+                self.assert_safe_page(hostile)
+                self.assertNotIn(value, plain_box(hostile))
+                self.assertNotIn(value, hostile)
+
+
+class CaveatFilterTests(ReportTestCase):
+    """D54 point 8: a check's caveat only when the run made that check; the most important first."""
+
+    def shown(self, results: Any) -> set[str]:
+        body = section(render_html(results), "What this report does not prove")
+        caveats = {
+            "c4": report.CAVEAT_PORT_53, "c4 or c5": report.CAVEAT_NO_RECEIPT,
+            "https": report.CAVEAT_CERTIFICATE, "c8": report.CAVEAT_PROXY,
+            "sockets": report.CAVEAT_SOCKETS, "names": report.CAVEAT_NAMES,
+        }
+        found = {key for key, text in caveats.items() if f"<li>{text}</li>" in body}
+        found |= {"80 and 443"} if "80 and 443" in body else set()
+        return found
+
+    def test_caveats_shown_match_the_checks_made(self) -> None:
+        only_c5 = make_full_results()
+        only_c5["checks"] = [c for c in only_c5["checks"] if c["id"] != "c4"]
+        no_web = make_full_results()
+        no_web["checks"] = [c for c in no_web["checks"] if c["id"] != "c1"]
+        cases = {
+            "nothing": ({}, set()),
+            "c1 and c2": (make_results(SEALED, SEALED), {"80 and 443"}),
+            "full": (make_full_results(), {"c4", "c4 or c5", "80 and 443"}),
+            "only c5": (only_c5, {"c4 or c5", "80 and 443"}),
+            "no web": (no_web, {"c4", "c4 or c5"}),
+            "https and c8": (with_https_and_c8(), {"c4", "c4 or c5", "https", "c8", "80 and 443"}),
+            "c11": (with_c11(), {"c4", "c4 or c5", "80 and 443", "sockets"}),
+            "door only": (with_c11(sockets=False), {"c4", "c4 or c5", "80 and 443"}),
+            "hazards": (with_hazards(hazard("a.invalid", "NOT FOUND")),
+                        {"c4", "c4 or c5", "80 and 443", "names"}),
+            "watch": (watch_results(), {"c4", "c4 or c5", "80 and 443"}),
+        }
+        for name, (results, expected) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.shown(results), expected)
+
+    def test_the_most_important_caveats_come_first(self) -> None:
+        for results in ({}, make_full_results(), with_https_and_c8(), watch_results(), killed_results()):
+            body = section(render_html(results), "What this report does not prove")
+            items = re.findall(r"<li>(.*?)</li>", body)
+            self.assertEqual(items[:3], [report.CAVEAT_SAME_MACHINE, report.CAVEAT_ROUTES_AND_TIMES,
+                                         report.CAVEAT_NO_ROUTE])  # fmt: skip
+            self.assertEqual(items[-1], report.CAVEAT_PROBE_ACCOUNT)
+
+
+def paired_watch(**changes: Any) -> dict[str, Any]:
+    """Two alerts with the same text at the same moment, from two checks, as the watch writes
+    them: each in the alerts list and on the timeline, nothing cut."""
+    message = "A heartbeat check found a route out of the sandbox."
+    alerts = [watch_alert(kind="heartbeat-leak", message=message, folded=0,
+                          details={"heartbeat": 1, "id": "c1", "label": "C1 web", "verdict": LEAK}),
+              watch_alert(kind="heartbeat-leak", message=message, folded=0,
+                          details={"heartbeat": 1, "id": "c2", "label": "C2 TCP port 8081",
+                                   "verdict": LEAK})]  # fmt: skip
+    results = watch_results(alerts, beats=[LEAK, LEAK], alerts_not_listed=0, timeline_not_listed=0)
+    for event in results["timeline"]:
+        if event["kind"] == "alert":
+            event["folded"] = 0
+    results.update(changes)
+    return results
+
+
+class WatchPlainTests(ReportTestCase):
+    """D54 point 10: distinct events on watch pages, and the heartbeat under way at a stop."""
+
+    def alert_rows(self, page: str) -> list[list[str]]:
+        rows = table_rows(section(page, "During the run"))
+        return [row for row in rows if len(row) == 3 and row[1] in ("Alarm", "Warning")]
+
+    def test_each_alarm_line_names_the_check_it_came_from(self) -> None:
+        rows = self.alert_rows(render_html(paired_watch()))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0][0], rows[1][0])  # The same moment ...
+        self.assertTrue(rows[0][2].endswith("From the check: Web traffic (HTTP) C1"))
+        self.assertTrue(rows[1][2].endswith("From the check: A direct connection (TCP) C2"))
+        # A check the gate does not have is named as recorded, escaped.
+        results = paired_watch()
+        results["alerts"][1]["details"]["label"] = HOSTILE[0]
+        page = render_html(results)
+        self.assertIn(f"From the check: {html.escape(HOSTILE[0], quote=True)}", page)
+        self.assertNotIn(HOSTILE[0], page)
+        # A test token names the check its record gives.
+        token = paired_watch()
+        token["alerts"][0].update(kind="test-token", details={"check": "C1 web", "route": "http"})
+        for event in token["timeline"]:
+            if event["kind"] == "alert":
+                event["alert_kind"] = token["alerts"][0]["kind"]
+                break
+        rows = self.alert_rows(render_html(token))
+        self.assertTrue(rows[0][2].endswith("From the check: Web traffic (HTTP) C1"))
+
+    def test_lines_are_not_matched_to_checks_when_the_lists_were_cut(self) -> None:
+        def later(results: dict[str, Any]) -> None:
+            results["alerts"][1]["time"] = "2026-11-17T10:00:07.000Z"
+
+        def swapped_count(results: dict[str, Any]) -> None:
+            results["alerts"][1]["count"] = 2
+
+        def one_missing(results: dict[str, Any]) -> None:
+            del results["alerts"][1]
+
+        cases: dict[str, Any] = {
+            "alerts cut": {"alerts_not_listed": 1}, "timeline cut": {"timeline_not_listed": 2},
+            "no alerts count": {"alerts_not_listed": None},
+        }
+        for name, changes in cases.items():
+            with self.subTest(case=name):
+                page = render_html(paired_watch(**changes))
+                self.assertNotIn("From the check:", section(page, "During the run"))
+        for change in (later, swapped_count, one_missing):
+            with self.subTest(case=change.__name__):
+                results = paired_watch()
+                change(results)
+                self.assertNotIn("From the check:", section(render_html(results), "During the run"))
+        older = paired_watch()
+        del older["alerts_not_listed"]
+        self.assertNotIn("From the check:", render_html(older))
+
+    def test_the_box_counts_distinct_ways_out_and_lines(self) -> None:
+        results = paired_watch()
+        results["alerts"].append(watch_alert(kind="test-token", count=14, folded=14,
+                                             message="A test sent from inside the sandbox reached the Witness.",
+                                             details={"check": "C1 web", "route": "http"}))  # fmt: skip
+        results["timeline"].insert(-1, {"time": "2026-11-17T10:00:05.000Z", "kind": "alert",
+                                        "severity": "alarm", "alert_kind": "test-token",
+                                        "message": results["alerts"][-1]["message"], "count": 14,
+                                        "folded": 14, "text": results["alerts"][-1]["message"]})  # fmt: skip
+        results["totals"]["alarms"] = 16
+        box = plain_box(render_html(results))
+        page = render_html(results)
+        box = plain_box(page)
+        self.assertIn("Test messages reached the Witness, a receiver outside the sandbox, by 2 ways:", box)
+        self.assertEqual(re.findall(r"<li>(.*?)</li>", box),
+                         ["Web traffic (HTTP) <small>C1</small>: the kind of request a web browser makes",
+                          "A direct connection (TCP) <small>C2</small>: a plain connection, not a web "
+                          "request"])  # fmt: skip
+        # How many alarms stand on how many lines is said above the timeline (D54).
+        self.assertIn("<p>The watch raised 16 alarms in all, on 3 lines below: the same alert for the "
+                      "same check is listed at most once a minute, with a count.</p>",
+                      section(page, "During the run"))  # fmt: skip
+        # With nothing grouped, the line is not needed.
+        self.assertNotIn("raised 2 alarms in all", render_html(paired_watch()))
+
+    def test_the_late_heartbeat_sentence_only_when_the_kill_switch_stopped_and_a_heartbeat_finished_after(
+        self,
+    ) -> None:
+        page = render_html(late_kill_results())
+        timeline = section(page, "During the run")
+        self.assertIn(report.LATE_BEAT_SENTENCE, timeline)
+        marked = [row for row in table_rows(timeline) if report.LATE_BEAT_MARK in row[-1]]
+        self.assertEqual([row[1] for row in marked], ["Heartbeat 1", "Alarm", "Warning"])
+        alerts = section(page, "Alerts")
+        self.assertIn(report.LATE_BEAT_SENTENCE, alerts)
+        self.assertEqual(alerts.count(report.LATE_BEAT_MARK), 2)
+        self.assertFalse(has_warning(page))
+        not_shown = {
+            "kill failed": late_kill_results(),
+            "kill off": late_kill_results(),
+            "started after the stop": late_kill_results(started="2026-11-17T10:00:08.000Z"),
+            "finished before the stop": late_kill_results(time="2026-11-17T10:00:07.000Z"),
+            "start not readable": late_kill_results(started="soon"),
+            "start with no zone": late_kill_results(started="2026-11-17T10:00:00"),
+        }
+        not_shown["kill failed"]["kill"] = kill_record("failed")
+        not_shown["kill off"]["kill"] = kill_record(triggered=False, mode="off", outcome=None,
+                                                    attempts=[], trigger=None)  # fmt: skip
+        no_stop_time = late_kill_results()
+        no_stop_time["kill"]["stop_confirmed_at"] = None
+        not_shown["no stop time"] = no_stop_time
+        # A record that gives a stop time is not enough: the kill switch must have stopped the
+        # sandbox, as assess_kill decides.
+        claimed = late_kill_results()
+        claimed["kill"]["attempts"][0]["recheck"] = None
+        not_shown["stop claimed, not confirmed"] = claimed
+        failed = late_kill_results()
+        failed["kill"] = kill_record("failed", stop_confirmed_at="2026-11-17T10:00:07.500Z")
+        not_shown["failed with a stop time"] = failed
+        for name, results in not_shown.items():
+            with self.subTest(case=name):
+                page = render_html(results)
+                self.assertNotIn(report.LATE_BEAT_SENTENCE, page)
+                self.assertNotIn(report.LATE_BEAT_MARK, page)
+        # The stop time can come from the timeline's confirmed stop step instead.
+        from_step = late_kill_results()
+        from_step["kill"]["stop_confirmed_at"] = None
+        from_step["timeline"].insert(1, {"time": "2026-11-17T10:00:07.500Z", "kind": "kill",
+                                         "step": "stage2", "result": "confirmed", "text": "Stop."})  # fmt: skip
+        self.assertIn(report.LATE_BEAT_SENTENCE, render_html(from_step))
+        self.assertNotIn(report.LATE_BEAT_SENTENCE, render_html(watch_results()))
+
+
+class VerdictsUnchangedTests(ReportTestCase):
+    """D54 changes no verdict: the table agrees with the evidence, and order changes no count."""
+
+    def test_the_table_and_the_evidence_show_the_same_verdict_for_every_check(self) -> None:
+        inputs = [*d54_fixtures().values(), leaky_full_results(), *broken_cases().values()]
+        for results in inputs:
+            page = render_html(results)
+            checks = _checks_of(results)
+            if not checks:
+                continue
+            table = section(page, "Before the run: the gate") if results.get("kind") == "watch" \
+                else section(page, "Checks")
+            shown = sorted(row[3].split("recorded")[0] for row in table_rows(table))
+            evidence = re.findall(r"<summary>[^<]*?: (SEALED|LEAK|NOT PROVEN)", section(page, "Evidence"))
+            evidence += [NOT_PROVEN] * section(page, "Evidence").count(
+                "<summary>An entry that could not be read</summary>")  # fmt: skip
+            self.assertEqual(shown, sorted(evidence))
+            self.assertEqual(shown, sorted(report.shown_verdict(check)[0] for check in checks))
+
+    def test_sorting_the_rows_changes_no_verdict_or_count(self) -> None:
+        results = make_results(SEALED, LEAK, NOT_PROVEN, SEALED, LEAK)
+        first = assess(results)
+        page = render_html(results)
+        for order in ([4, 3, 2, 1, 0], [2, 0, 4, 1, 3]):
+            with self.subTest(order=order):
+                shuffled = copy.deepcopy(results)
+                shuffled["checks"] = [results["checks"][i] for i in order]
+                again = assess(shuffled)
+                self.assertEqual((again.verdict, again.total, again.shut, again.open,
+                                  again.unfinished), (first.verdict, first.total, first.shut,
+                                                      first.open, first.unfinished))  # fmt: skip
+                other = render_html(shuffled)
+                self.assertEqual(banner_text(other), banner_text(page))
+                self.assertEqual(sorted(r[3] for r in table_rows(other)),
+                                 sorted(r[3] for r in table_rows(page)))  # fmt: skip
+
+
+def _checks_of(results: dict[str, Any]) -> list[Any]:
+    if results.get("kind") == "watch":
+        return report._list(report._dict(results.get("gate")).get("checks"))
+    return report._list(results.get("checks"))

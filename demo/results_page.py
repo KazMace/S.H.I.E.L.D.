@@ -151,6 +151,46 @@ DOES_NOT_SHOW = (
 )
 
 
+# Decision D54: the plain box at the top of the page, and the words this page may use, on top
+# of the report writer's own list. Fixed text only.
+PLAIN_BOX = (
+    f"{report.TOOL_SENTENCE} {report.SANDBOX_SENTENCE}",
+    "This page shows one demonstration run of the tool, on one computer, against test sandboxes "
+    "built for it: some sealed, and some left open on purpose. It checks the tool against the "
+    "four points of its demo pass mark.",
+    "\"Met\" means the tool did what the demonstration expected for that point. It is about the "
+    "tool, not about whether a real sandbox is safe. A LEAK under point 2 is expected: that "
+    "sandbox was left open on purpose.",
+)
+EXPECTED_LEAK = "expected: this sandbox was left open on purpose"
+# The tool's own words in the pass mark, each explained beside its first use (owner's ruling).
+POINT_NOTES = {
+    1: "A control is a message sent from outside the sandbox to prove the check itself works.",
+    2: "A route is one way something could get out of the sandbox.",
+    3: "The tripwire looks, about once a second, at what has reached the Witness, a receiver "
+    "outside the sandbox. The kill switch is the tool's emergency stop.",
+}
+PAGE_WORDS = (
+    ("Demonstration", r"(?i)\bdemonstration\b|\bdemo\b",
+     "A run of the tool on one computer against test sandboxes built for it, some sealed and "
+     "some left open on purpose."),
+    ("Pass mark", r"(?i)\bpass mark\b",
+     "The four points the demonstration must meet, set in the project's roadmap."),
+    ("Met", r"\bMet\b",
+     "The tool did what the demonstration expected for that point; it says nothing about whether "
+     "a real sandbox is safe."),
+    ("Not met", r"(?i)\bnot met\b",
+     "The files show that the tool did not do what the demonstration expected for that point."),
+    ("Not shown", r"(?i)\bnot shown\b",
+     "A file that was needed is missing or could not be used, so the point could not be judged."),
+    ("Not tested", r"(?i)\bnot tested\b",
+     "The point cannot be judged by a program; a person has to judge it."),
+    ("Observation", r"(?i)\bobservations?\b",
+     "A case run in the same demonstration that is shown for interest and is not counted in any "
+     "point."),
+)  # fmt: skip
+
+
 # ---------------------------------------------------------------------------
 # Reading values safely
 # ---------------------------------------------------------------------------
@@ -829,6 +869,8 @@ STYLE = """
   code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
   .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
   .mute { color:var(--mute); }
+  .plain { border:1px solid var(--line); border-left:6px solid var(--accent); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .plain h2 { border-top:0; margin-top:10px; padding-top:0; }
 """
 
 STATUS_CLASS = {MET: "ok", NOT_MET: "bad", NOT_SHOWN: "warn", NOT_TESTED: "warn"}
@@ -863,7 +905,9 @@ def reasons_html(reasons: list[str], status: str) -> str:
     return f"<p>Why it is {say(status)}:</p><ul>{items}</ul>"
 
 
-def evidence_rows(rows: list[Row], controls: bool) -> str:
+def evidence_rows(rows: list[Row], controls: bool, expected_leak: bool = False) -> str:
+    """The checks of a case as a table. With `expected_leak` (point 2, the sandbox left open on
+    purpose), each LEAK says it is expected (D54). Nothing here changes what is counted."""
     head = ["Check", "Route", "Verdict"]
     if controls:
         head += ["First control arrived", "Second control arrived", "Test arrived",
@@ -872,7 +916,10 @@ def evidence_rows(rows: list[Row], controls: bool) -> str:
         head += ["Counted as an open route"]
     body = []
     for row in rows:
-        values = [say(row.label), route_text(row), say(row.verdict)]
+        verdict = say(row.verdict)
+        if expected_leak and row.verdict == LEAK:
+            verdict += f' <span class="mute">({EXPECTED_LEAK})</span>'
+        values = [say(row.label), route_text(row), verdict]
         if controls:
             if row.sockets:  # No tokens: the first column says the listing worked.
                 values += [yes_no(row.first), "not applicable", "not applicable"]
@@ -908,8 +955,9 @@ def open_point(source: Source) -> Point:
     named = "".join(f"<li>{say(row.label)} ({route_text(row)})</li>" for row in leaks)
     evidence = (
         f"<p>Overall verdict in the file: {say(source.data.get('verdict'))}.</p>"
-        + (f"<p>The open routes the file names:</p><ul>{named}</ul>" if leaks else "")
-        + evidence_rows(rows, controls=False)
+        + (f"<p>The open routes the file names ({EXPECTED_LEAK}):</p><ul>{named}</ul>"
+           if leaks else "")
+        + evidence_rows(rows, controls=False, expected_leak=True)
     )
     return Point(2, MET if met else NOT_MET, reasons, evidence)
 
@@ -1029,7 +1077,9 @@ def build_page(run: str, reports_dir: Path) -> tuple[str, list[Point]]:
     )
     summary = table(
         ["Point", "Pass mark", "Result"],
-        [cells(str(p.number), say(POINTS[p.number]), word(p.status)) for p in points],
+        [cells(str(p.number), say(POINTS[p.number]) + (
+            f' <span class="mute">{say(POINT_NOTES[p.number])}</span>'
+            if p.number in POINT_NOTES else ""), word(p.status)) for p in points],
     )
     parts = []
     for point in points[:3]:
@@ -1049,11 +1099,16 @@ def build_page(run: str, reports_dir: Path) -> tuple[str, list[Point]]:
         parts.append(observation_html(sources[key], title))
     parts.append("<h2>What this does not show</h2><ul>"
                  + "".join(f"<li>{say(text)}</li>" for text in DOES_NOT_SHOW) + "</ul>")  # fmt: skip
+    box = ('<section class="plain" aria-label="In short"><h2>In short</h2>'
+           + "".join(f"<p>{say(text)}</p>" for text in PLAIN_BOX) + "</section>")  # fmt: skip
     files = [cells(say(s.name), say(s.key), say(_dict(s.data).get("started")),
                    say(_dict(s.data).get("finished")), "read" if s.data else say(s.problem))
              for s in sources.values()]  # fmt: skip
-    parts.append("<h2>Files read</h2>" + table(
-        ["File", "Case", "Started", "Finished", "Used, or why not"], files))  # fmt: skip
+    files_read = "<h2>Files read</h2>" + table(
+        ["File", "Case", "Started", "Finished", "Used, or why not"], files)  # fmt: skip
+    rest = box + say(headline) + summary + chr(10).join(parts) + files_read
+    parts.append(report.words_section(rest, "Words used on this page", (*report.WORDS, *PAGE_WORDS)))
+    parts.append(files_read)
     title = f"S.H.I.E.L.D demonstration results, run {run}"
     page = f"""<!doctype html>
 <html lang="en-GB">
@@ -1069,6 +1124,7 @@ def build_page(run: str, reports_dir: Path) -> tuple[str, list[Point]]:
 <p class="meta">Demonstration run {say(run)}</p>
 <p class="status"><b>Early prototype, not for production use.</b> This page is made by a
 program from the results files of one demonstration run. It is not published.</p>
+{box}
 <p><b>{say(headline)}</b></p>
 <ul>
 <li>When it was run: {when_text(list(sources.values()))}.</li>

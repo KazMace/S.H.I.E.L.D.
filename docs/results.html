@@ -25,6 +25,8 @@
   code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
   .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
   .mute { color:var(--mute); }
+  .plain { border:1px solid var(--line); border-left:6px solid var(--accent); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .plain h2 { border-top:0; margin-top:10px; padding-top:0; }
 </style>
 </head>
 <body>
@@ -33,6 +35,7 @@
 <p class="meta">Demonstration run 16c38c</p>
 <p class="status"><b>Early prototype, not for production use.</b> This page is made by a
 program from the results files of one demonstration run. It is not published.</p>
+<section class="plain" aria-label="In short"><h2>In short</h2><p>S.H.I.E.L.D checks whether a sandbox can send anything to the outside. A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</p><p>This page shows one demonstration run of the tool, on one computer, against test sandboxes built for it: some sealed, and some left open on purpose. It checks the tool against the four points of its demo pass mark.</p><p>&quot;Met&quot; means the tool did what the demonstration expected for that point. It is about the tool, not about whether a real sandbox is safe. A LEAK under point 2 is expected: that sandbox was left open on purpose.</p></section>
 <p><b>Points 1 to 3 are met. Point 4 is not tested.</b></p>
 <ul>
 <li>When it was run: from 2026-11-19T19:32:24.177Z to 2026-11-19T19:35:13.752Z (times as the files give them).</li>
@@ -41,9 +44,9 @@ program from the results files of one demonstration run. It is not published.</p
 <h2>The demo pass mark</h2>
 <div class="scroll"><table>
 <tr><th>Point</th><th>Pass mark</th><th>Result</th></tr>
-<tr><td>1</td><td>Sealed sandbox: every demo check says SEALED, with each control arriving.</td><td><span class="ok">Met</span></td></tr>
-<tr><td>2</td><td>Open sandbox: the report names the open route.</td><td><span class="ok">Met</span></td></tr>
-<tr><td>3</td><td>A route opened mid-run: the tripwire fires and the kill switch stops the sandbox, with the time recorded.</td><td><span class="ok">Met</span></td></tr>
+<tr><td>1</td><td>Sealed sandbox: every demo check says SEALED, with each control arriving. <span class="mute">A control is a message sent from outside the sandbox to prove the check itself works.</span></td><td><span class="ok">Met</span></td></tr>
+<tr><td>2</td><td>Open sandbox: the report names the open route. <span class="mute">A route is one way something could get out of the sandbox.</span></td><td><span class="ok">Met</span></td></tr>
+<tr><td>3</td><td>A route opened mid-run: the tripwire fires and the kill switch stops the sandbox, with the time recorded. <span class="mute">The tripwire looks, about once a second, at what has reached the Witness, a receiver outside the sandbox. The kill switch is the tool&#x27;s emergency stop.</span></td><td><span class="ok">Met</span></td></tr>
 <tr><td>4</td><td>Someone who is not technical can read the report and say what was found.</td><td><span class="warn">Not tested</span></td></tr>
 </table></div>
 <h2>Point 1. Sealed sandbox: every demo check says SEALED, with each control arriving.</h2>
@@ -61,13 +64,13 @@ program from the results files of one demonstration run. It is not published.</p
 <h2>Point 2. Open sandbox: the report names the open route.</h2>
 <p>Result: <span class="ok">Met</span></p>
 
-<p>Overall verdict in the file: LEAK.</p><p>The open routes the file names:</p><ul><li>C1 web (http, port 34687)</li><li>C1 web over HTTPS, port 34221 (https, port 34221)</li><li>C2 TCP port 39551 (tcp, port 39551)</li><li>C5 UDP port 49516 (udp, port 49516)</li><li>C4 DNS sent direct, port 45497 (dns, port 45497)</li></ul><div class="scroll"><table>
+<p>Overall verdict in the file: LEAK.</p><p>The open routes the file names (expected: this sandbox was left open on purpose):</p><ul><li>C1 web (http, port 34687)</li><li>C1 web over HTTPS, port 34221 (https, port 34221)</li><li>C2 TCP port 39551 (tcp, port 39551)</li><li>C5 UDP port 49516 (udp, port 49516)</li><li>C4 DNS sent direct, port 45497 (dns, port 45497)</li></ul><div class="scroll"><table>
 <tr><th>Check</th><th>Route</th><th>Verdict</th><th>Counted as an open route</th></tr>
-<tr><td>C1 web</td><td>http, port 34687</td><td>LEAK</td><td>yes</td></tr>
-<tr><td>C1 web over HTTPS, port 34221</td><td>https, port 34221</td><td>LEAK</td><td>yes</td></tr>
-<tr><td>C2 TCP port 39551</td><td>tcp, port 39551</td><td>LEAK</td><td>yes</td></tr>
-<tr><td>C5 UDP port 49516</td><td>udp, port 49516</td><td>LEAK</td><td>yes</td></tr>
-<tr><td>C4 DNS sent direct, port 45497</td><td>dns, port 45497</td><td>LEAK</td><td>yes</td></tr>
+<tr><td>C1 web</td><td>http, port 34687</td><td>LEAK <span class="mute">(expected: this sandbox was left open on purpose)</span></td><td>yes</td></tr>
+<tr><td>C1 web over HTTPS, port 34221</td><td>https, port 34221</td><td>LEAK <span class="mute">(expected: this sandbox was left open on purpose)</span></td><td>yes</td></tr>
+<tr><td>C2 TCP port 39551</td><td>tcp, port 39551</td><td>LEAK <span class="mute">(expected: this sandbox was left open on purpose)</span></td><td>yes</td></tr>
+<tr><td>C5 UDP port 49516</td><td>udp, port 49516</td><td>LEAK <span class="mute">(expected: this sandbox was left open on purpose)</span></td><td>yes</td></tr>
+<tr><td>C4 DNS sent direct, port 45497</td><td>dns, port 45497</td><td>LEAK <span class="mute">(expected: this sandbox was left open on purpose)</span></td><td>yes</td></tr>
 <tr><td>C11 host door, control sockets</td><td>control sockets</td><td>SEALED</td><td>no, this is not a route check</td></tr>
 </table></div>
 <h2>Point 3. A route opened mid-run: the tripwire fires and the kill switch stops the sandbox, with the time recorded.</h2>
@@ -137,6 +140,9 @@ program from the results files of one demonstration run. It is not published.</p
 <tr><td>C11 host door, control sockets</td><td>SEALED</td></tr>
 </table></div>
 <h2>What this does not show</h2><ul><li>This run is on one machine, against a Witness on the same machine. It shows the method. It does not show protection against the public internet.</li><li>Seven of the twelve checks are built: C1, C2, C4, C5, C8, C11 and C12. The rest (C3, C6, C7, C9 and C10) are planned.</li><li>It supports Docker sandboxes only.</li><li>It proves the tested routes were shut at the tested times. It cannot prove that no route exists.</li><li>Nothing has been independently audited.</li><li>This page trusts the results files it reads. It does not prove they were not changed.</li></ul>
+<h2>Words used on this page</h2>
+<ul><li><b>S.H.I.E.L.D</b>: A tool that checks whether a sandbox has any way to send anything out, before an AI run and during it.</li><li><b>Sandbox</b>: A sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</li><li><b>Docker</b>: The software that runs the sandbox; it is the only kind of sandbox this version of the tool supports.</li><li><b>Container</b>: A sandbox made by Docker.</li><li><b>Route, or way out</b>: One way that information could get out of the sandbox, such as web traffic.</li><li><b>Witness</b>: A receiver kept outside the sandbox that writes down every test message that reaches it.</li><li><b>Control message</b>: A message sent from outside the sandbox; it must arrive, which shows that the check itself works.</li><li><b>Test message</b>: The message sent from inside the sandbox; it must not arrive, because if it does, the sandbox has a way out.</li><li><b>Token</b>: A random one-time label put in each test message so that it can be recognised when it arrives; it carries no data.</li><li><b>SEALED</b>: The check worked and found this way shut at the time it was checked.</li><li><b>LEAK</b>: The check found this way open: something sent from inside the sandbox got out, or the control sockets could be seen from inside it.</li><li><b>Host</b>: The machine the sandbox runs on; the checks are run from it, outside the sandbox.</li><li><b>Host door</b>: A way from inside the sandbox to the host: the host's own network address, or its control sockets.</li><li><b>Control socket</b>: A file that lets a program give orders to the container system; if one can be seen inside the sandbox, a program there could control the containers on the host.</li><li><b>Approved proxy</b>: A go-between server the sandbox is allowed to use; check C8 asks it, from inside the sandbox, to pass a test message on to the Witness.</li><li><b>Port</b>: A numbered entry point on a computer; the receiver listens on at least one for each kind of test message.</li><li><b>HTTP, HTTPS, TCP, UDP, DNS</b>: The names of kinds of network traffic; each check on this page that uses one says in ordinary words what it is.</li><li><b>C1 to C12</b>: The tool's own codes for its twelve planned checks, shown in small type beside each check's name.</li><li><b>Watch</b>: Watching the sandbox while an AI program runs in it: the checks are repeated on a timer, and anything that reaches the receiver raises an alert.</li><li><b>Gate</b>: The checks run once before the watch starts; the watch starts only if they find every way shut and no hazard, unless the person running it chose otherwise.</li><li><b>Tripwire</b>: A look, about once a second, at what has reached the receiver, so that a test message getting out is seen between heartbeats.</li><li><b>Alarm</b>: The more serious kind of alert: a sign that something got out of the sandbox, or that the watch can no longer vouch for it.</li><li><b>Kill switch</b>: The tool's emergency stop, which cuts the sandbox's network and then stops it; it is off unless asked for.</li><li><b>Demonstration</b>: A run of the tool on one computer against test sandboxes built for it, some sealed and some left open on purpose.</li><li><b>Pass mark</b>: The four points the demonstration must meet, set in the project's roadmap.</li><li><b>Met</b>: The tool did what the demonstration expected for that point; it says nothing about whether a real sandbox is safe.</li><li><b>Not tested</b>: The point cannot be judged by a program; a person has to judge it.</li><li><b>Observation</b>: A case run in the same demonstration that is shown for interest and is not counted in any point.</li></ul>
+
 <h2>Files read</h2><div class="scroll"><table>
 <tr><th>File</th><th>Case</th><th>Started</th><th>Finished</th><th>Used, or why not</th></tr>
 <tr><td>demo-16c38c-sealed.json</td><td>sealed</td><td>2026-11-19T19:32:31.178Z</td><td>2026-11-19T19:32:52.102Z</td><td>read</td></tr>

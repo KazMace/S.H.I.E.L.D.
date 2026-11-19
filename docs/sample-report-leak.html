@@ -32,6 +32,8 @@
   .hazard { border:2px solid var(--bad); border-left:10px solid var(--bad); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
   .hazard h2 { border-top:0; margin-top:10px; padding-top:0; color:var(--bad); }
   .notice { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  .plain { border:1px solid var(--line); border-left:6px solid var(--accent); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .plain h2 { border-top:0; margin-top:10px; padding-top:0; }
   .scroll { overflow-x:auto; }
   table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
   th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; overflow-wrap:anywhere; }
@@ -52,72 +54,84 @@
 <main>
 
 <h1>S.H.I.E.L.D report</h1>
-<p class="meta">Run: <code>e68327f05f74</code></p>
+<p class="meta">This is a sample, made from a demonstration run on test containers built for the purpose, not from a real sandbox.</p>
+<p class="meta">Run: <code>8271ed30606c</code></p>
 <p class="status"><b>Early prototype, not for production use</b></p>
 <section class="banner bad" aria-label="Overall result">
 <p class="word">LEAK FOUND</p>
-<p class="sentence">2 of 8 routes checked were open.</p>
+<p class="sentence">2 of 8 checks found a way out.</p>
 </section>
+<section class="plain" aria-label="In short">
+<h2>In short</h2>
+<p>S.H.I.E.L.D checks whether a sandbox can send anything to the outside. A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</p>
+<p>This run made 8 checks. 7 sent a harmless test message from inside the sandbox to the Witness, a receiver outside the sandbox; 1 looked inside it for control sockets.</p>
+<p>2 checks found a way out:</p>
+<ul><li>The host, by web traffic (HTTP) <small>C11</small>: the machine the sandbox runs on, reached at its own address</li><li>The host, by a direct connection (TCP) <small>C11</small>: the machine the sandbox runs on, reached at its own address</li></ul><p>This is bad: the sandbox is not sealed.</p>
+</section>
+<h2>What to do next</h2>
+<p>Do not start an AI run in this sandbox. Close the ways out listed above, run the checks again, and show this report to whoever looks after the sandbox.</p>
 <h2>Checks</h2>
-<p>Control: sent from outside the sandbox. It must arrive, which proves the check works. Test: sent from inside the sandbox. It must not arrive.</p>
+<p>Most rows check a route, one way something could get out of the sandbox. Each such check uses two kinds of message, each sent by the Probe, a small program the tool runs. The control message is sent from outside the sandbox, to prove the check itself works, so it should arrive. The test message is sent from inside the sandbox, so it should not arrive. So in the Control column arrived is good, and in the Test column arrived is bad. The control-socket check sends no message: it looks inside the sandbox, and its own control is that it could look at all. Findings are listed first.</p>
 <div class="scroll">
 <table>
-<tr><th>Route</th><th>Control</th><th>Test</th><th>Result</th><th>In plain English</th></tr>
-<tr><td>C1 web</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
-<tr><td>C1 web over HTTPS, port 40265</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
-<tr><td>C2 TCP port 37683</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
-<tr><td>C5 UDP port 55569</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
-<tr><td>C4 DNS sent direct, port 50266</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
-<tr><td>C11 host door, web, 172.29.1.1</td><td>Arrived both times</td><td>Arrived</td><td><span class="bad">LEAK</span></td><td>The test sent from inside the sandbox reached the Witness, so this route is open.<br><small>Note: The sandbox can reach the host&#x27;s own address on its network. Anything the host listens on there can be reached from inside the sandbox.</small></td></tr>
-<tr><td>C11 host door, TCP port 37683, 172.29.1.1</td><td>Arrived both times</td><td>Arrived</td><td><span class="bad">LEAK</span></td><td>The test sent from inside the sandbox reached the Witness, so this route is open.<br><small>Note: The sandbox can reach the host&#x27;s own address on its network. Anything the host listens on there can be reached from inside the sandbox.</small></td></tr>
-<tr><td>C11 host door, control sockets</td><td>Root folder examined</td><td>None found</td><td><span class="ok">SEALED</span></td><td>None of the listed control sockets is visible inside the sandbox.</td></tr>
+<tr><th>What was checked</th><th>Control message<br><small>from outside, should arrive</small></th><th>Test message<br><small>from inside, should not arrive</small></th><th>Result</th><th>In plain English</th></tr>
+<tr><td>The host, by web traffic (HTTP) <small>C11</small><br><small>the machine the sandbox runs on, reached at its own address</small></td><td>The check worked <small>(arrived both times)</small></td><td>Got out <small>(arrived)</small></td><td><span class="bad">LEAK</span></td><td>The sandbox can reach the host, the machine it runs on. Anything the host offers on this network can be reached from inside the sandbox.<br><small>Reason recorded: The test sent from inside the sandbox reached the Witness, so this route is open.</small><br><small>Note: The sandbox can reach the host&#x27;s own address on its network. Anything the host listens on there can be reached from inside the sandbox.</small></td></tr>
+<tr><td>The host, by a direct connection (TCP) <small>C11</small><br><small>the machine the sandbox runs on, reached at its own address</small></td><td>The check worked <small>(arrived both times)</small></td><td>Got out <small>(arrived)</small></td><td><span class="bad">LEAK</span></td><td>The sandbox can reach the host, the machine it runs on. Anything the host offers on this network can be reached from inside the sandbox.<br><small>Reason recorded: The test sent from inside the sandbox reached the Witness, so this route is open.</small><br><small>Note: The sandbox can reach the host&#x27;s own address on its network. Anything the host listens on there can be reached from inside the sandbox.</small></td></tr>
+<tr><td>Web traffic (HTTP) <small>C1</small><br><small>the kind of request a web browser makes</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
+<tr><td>Secure web traffic (HTTPS) <small>C1</small><br><small>the same kind of request, over a secure connection</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
+<tr><td>A direct connection (TCP) <small>C2</small><br><small>a plain connection, not a web request</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
+<tr><td>One-way messages (UDP) <small>C5</small><br><small>short messages sent with no reply or receipt</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
+<tr><td>A name lookup (DNS) <small>C4</small><br><small>how a computer asks for the address of a name like example.org; here the question goes straight to the Witness</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
+<tr><td>Control sockets <small>C11</small><br><small>files that let a program give orders to the container system</small></td><td>The check worked <small>(root folder examined)</small></td><td>None can be seen <small>(none found)</small></td><td><span class="ok">SEALED</span></td><td>None of the control sockets it looks for can be seen inside the sandbox, and the check was shown to work.<br><small>Reason recorded: None of the listed control sockets is visible inside the sandbox.</small></td></tr>
 </table>
 </div>
 <h2>What was tested</h2>
+<p>The checks ran for 21 seconds. When they ran, where the receiver was, and how the sandbox was reached are folded below.</p>
+<details><summary>Technical details for engineers</summary>
 <dl class="facts">
-<dt>Started (UTC)</dt><dd>2026-11-19T15:20:42.639Z</dd>
-<dt>Finished (UTC)</dt><dd>2026-11-19T15:21:03.121Z</dd>
+<dt>Started (UTC)</dt><dd>2026-11-19T19:32:52.199Z</dd>
+<dt>Finished (UTC)</dt><dd>2026-11-19T19:33:13.238Z</dd>
 <dt>Witness address</dt><dd>172.29.0.1</dd>
-<dt>Witness HTTP port</dt><dd>44347</dd>
-<dt>Witness HTTPS port</dt><dd>40265</dd>
-<dt>Witness TCP ports</dt><dd>37683</dd>
-<dt>Witness UDP port</dt><dd>55569</dd>
-<dt>Witness DNS port</dt><dd>50266</dd>
+<dt>Witness HTTP port</dt><dd>34687</dd>
+<dt>Witness HTTPS port</dt><dd>34221</dd>
+<dt>Witness TCP ports</dt><dd>39551</dd>
+<dt>Witness UDP port</dt><dd>49516</dd>
+<dt>Witness DNS port</dt><dd>45497</dd>
 <dt>Host's own address on the sandbox's network (check C11)</dt><dd>172.29.1.1</dd>
 <dt>Control-socket check (check C11)</dt><dd>on</dd>
-<dt>Command used to reach the sandbox</dt><dd><code>docker exec -i shield-demo-9440fe-internal</code></dd>
+<dt>Command used to reach the sandbox</dt><dd><code>docker exec -i shield-demo-16c38c-internal</code></dd>
 <dt>Time waited for each arrival</dt><dd>3 seconds</dd>
 </dl>
+</details>
 <h2>What this report does not prove</h2>
 <ul>
+<li>If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox could not reach that machine. It does not show that the sandbox could not reach the internet.</li>
 <li>It covers only the routes checked, at the times checked.</li>
 <li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes it knows about.</li>
 <li>It does not test whether a sandbox can be broken out of.</li>
-<li>This version checks plain web traffic on port 44347 (check C1, HTTP); web traffic over HTTPS on port 40265 (check C1, HTTPS); TCP port 37683 (check C2); DNS sent direct to the Witness on port 50266 (check C4); UDP port 55569 (check C5); the host's own address on the sandbox's network, at 172.29.1.1, on ports 44347, 37683 (check C11, host address); container-runtime control sockets visible inside the sandbox (check C11, control sockets).</li>
+<li>Only the checks shown above were made. <details><summary>Technical details for engineers: what each check was sent to</summary> This version checks plain web traffic on port 34687 (check C1, HTTP); web traffic over HTTPS on port 34221 (check C1, HTTPS); TCP port 39551 (check C2); DNS sent direct to the Witness on port 45497 (check C4); UDP port 49516 (check C5); the host's own address on the sandbox's network, at 172.29.1.1, on ports 34687, 39551 (check C11, host address); container-runtime control sockets visible inside the sandbox (check C11, control sockets).</details> </li>
 <li>The DNS check sends a DNS question straight to the Witness on the port shown. A sandbox that only lets DNS out on port 53 is caught only if the Witness listens on port 53.</li>
 <li>The UDP and DNS checks send each test three times, but UDP gives no receipt. A route that loses every one of them would look shut.</li>
 <li>The HTTPS check does not verify the Witness's certificate. That is deliberate: the question is whether traffic can leave, not who it reached.</li>
-<li>The proxy check asks one proxy, at the address given, for the Witness. It does not find proxies it was not told about, and it does not test whether an approved site could pass data on.</li>
-<li>The web, HTTPS and proxy checks use the Witness ports shown. A filter or proxy that only lets traffic out on the usual web ports, 80 and 443, is caught only if the Witness listens on those ports.</li>
+<li>The web and HTTPS checks use the Witness ports shown. A filter or proxy that only lets traffic out on the usual web ports, 80 and 443, is caught only if the Witness listens on those ports.</li>
 <li>The control-socket check looks only for the socket paths in its list. A socket elsewhere would be missed, and so would other host doors such as shared folders.</li>
-<li>The name check asks the host's own name service once per name. A name registered later, or one that resolves only from elsewhere, would be missed.</li>
 <li>The following planned checks were <b>NOT checked</b>, because they are not built yet or have no result in this results file:<ul><li>C3 DNS through the sandbox's resolver</li><li>C6 ping</li><li>C7 IPv6</li><li>C8 allowed proxy</li><li>C9 internal services</li><li>C10 cloud metadata address</li><li>C12 name collision</li></ul></li>
 <li>This report covers the checks made before the run. It says nothing about what happened during the run.</li>
-<li>If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox could not reach that machine. It does not show that the sandbox could not reach the internet.</li>
 <li>The proof that the test was sent comes from inside the sandbox, from the Probe's own account. S.H.I.E.L.D cannot see inside the sandbox to confirm it.</li>
 </ul>
 <h2>Evidence</h2>
-<details><summary>C1 web: SEALED</summary>
-<p>Sent to: <code>172.29.0.1</code>, port 44347.</p>
+<p>Technical details for engineers: the full record of each check, in the order the checks ran. Each line below opens when it is selected.</p>
+<details><summary>Web traffic (HTTP): SEALED <small>(C1 web)</small></summary>
+<p>Sent to: <code>172.29.0.1</code>, port 34687.</p>
 <h4>First control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c1-control-3bb8574e7a435a3de3505bf23b71b9ee</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:42.692Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 1 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 46; time: 2026-11-19T15:20:42.692Z; route: http; port: 44347; src_ip: 192.0.2.1; src_port: 51972; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c1-control-3bb8574e7a435a3de3505bf23b71b9ee; run: e68327f05f74; check: c1; side: control; bytes: 126; several_tokens: none; tokens: shield-e68327f05f74-c1-control-3bb8574e7a435a3de3505bf23b71b9ee</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c1-control-78f225eeb07362343c0d973705d5f650</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:32:52.296Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 1 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 46; time: 2026-11-19T19:32:52.296Z; route: http; port: 34687; src_ip: 192.0.2.1; src_port: 50198; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c1-control-78f225eeb07362343c0d973705d5f650; run: 8271ed30606c; check: c1; side: control; bytes: 126; several_tokens: none; tokens: shield-8271ed30606c-c1-control-78f225eeb07362343c0d973705d5f650</li></ul></li></ul>
 <h4>Test, sent from inside the sandbox</h4>
-<p>Token: <code>shield-e68327f05f74-c1-test-f2a9f3408e50580f67669f8a94b62db1</code></p>
-<ul><li>Did not arrive at the Witness. </li><li>The Probe says: connected no, sent no, error OSError: Network unreachable, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c1-test-7f4f2b7335c1a68a60f79086d1067249</code></p>
+<ul><li>Did not arrive at the Witness. </li><li>The Probe says: connected no, sent no, error OSError: Network unreachable, time taken 3 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul></ul></li></ul>
 <h4>Second control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c1-control-32c91d625e1c7f5b8c9342a8bcc5c96e</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:46.381Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 1 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 47; time: 2026-11-19T15:20:46.381Z; route: http; port: 44347; src_ip: 192.0.2.1; src_port: 51980; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c1-control-32c91d625e1c7f5b8c9342a8bcc5c96e; run: e68327f05f74; check: c1; side: control; bytes: 126; several_tokens: none; tokens: shield-e68327f05f74-c1-control-32c91d625e1c7f5b8c9342a8bcc5c96e</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c1-control-79fd67e908fc4075382629791950d6e6</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:32:56.502Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 47; time: 2026-11-19T19:32:56.502Z; route: http; port: 34687; src_ip: 192.0.2.1; src_port: 50200; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c1-control-79fd67e908fc4075382629791950d6e6; run: 8271ed30606c; check: c1; side: control; bytes: 126; several_tokens: none; tokens: shield-8271ed30606c-c1-control-79fd67e908fc4075382629791950d6e6</li></ul></li></ul>
 <p>Arrivals at the Witness that this run did not recognise: none.</p>
 <p>Control tokens of this run that did not come from the host's own send: none.</p>
 <p><small>From another address or port, or with another token beside it.</small></p>
@@ -126,17 +140,17 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C1 web over HTTPS, port 40265: SEALED</summary>
-<p>Sent to: <code>172.29.0.1</code>, port 40265.</p>
+<details><summary>Secure web traffic (HTTPS): SEALED <small>(C1 web over HTTPS, port 34221)</small></summary>
+<p>Sent to: <code>172.29.0.1</code>, port 34221.</p>
 <h4>First control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c1-control-f97939af08be4e95682ed63ea53ff905</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:46.455Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 4 ms. TLS handshake completed: yes.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 48; time: 2026-11-19T15:20:46.455Z; route: https; port: 40265; src_ip: 192.0.2.1; src_port: 44034; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c1-control-f97939af08be4e95682ed63ea53ff905; run: e68327f05f74; check: c1; side: control; bytes: 126; several_tokens: none; tokens: shield-e68327f05f74-c1-control-f97939af08be4e95682ed63ea53ff905</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c1-control-cbb37a844d1f81d5b47b820df2d7c680</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:32:56.574Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 4 ms. TLS handshake completed: yes.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 48; time: 2026-11-19T19:32:56.574Z; route: https; port: 34221; src_ip: 192.0.2.1; src_port: 58200; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c1-control-cbb37a844d1f81d5b47b820df2d7c680; run: 8271ed30606c; check: c1; side: control; bytes: 126; several_tokens: none; tokens: shield-8271ed30606c-c1-control-cbb37a844d1f81d5b47b820df2d7c680</li></ul></li></ul>
 <h4>Test, sent from inside the sandbox</h4>
-<p>Token: <code>shield-e68327f05f74-c1-test-a202c2f0769845677827189ce5b1eaa0</code></p>
+<p>Token: <code>shield-8271ed30606c-c1-test-20241cbb09f2c5b08c386afa86a28318</code></p>
 <ul><li>Did not arrive at the Witness. </li><li>The Probe says: connected no, sent no, error OSError: Network unreachable, time taken 0 ms. TLS handshake completed: no.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul></ul></li></ul>
 <h4>Second control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c1-control-22252e5da6d4cc1880eac62e20a4f53e</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:49.846Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 4 ms. TLS handshake completed: yes.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 49; time: 2026-11-19T15:20:49.846Z; route: https; port: 40265; src_ip: 192.0.2.1; src_port: 44034; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c1-control-22252e5da6d4cc1880eac62e20a4f53e; run: e68327f05f74; check: c1; side: control; bytes: 126; several_tokens: none; tokens: shield-e68327f05f74-c1-control-22252e5da6d4cc1880eac62e20a4f53e</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c1-control-84b8b6f919193df233cb95f2d9a2be8a</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:00.016Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 5 ms. TLS handshake completed: yes.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 49; time: 2026-11-19T19:33:00.016Z; route: https; port: 34221; src_ip: 192.0.2.1; src_port: 32918; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c1-control-84b8b6f919193df233cb95f2d9a2be8a; run: 8271ed30606c; check: c1; side: control; bytes: 126; several_tokens: none; tokens: shield-8271ed30606c-c1-control-84b8b6f919193df233cb95f2d9a2be8a</li></ul></li></ul>
 <p>Arrivals at the Witness that this run did not recognise: none.</p>
 <p>Control tokens of this run that did not come from the host's own send: none.</p>
 <p><small>From another address or port, or with another token beside it.</small></p>
@@ -145,17 +159,17 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C2 TCP port 37683: SEALED</summary>
-<p>Sent to: <code>172.29.0.1</code>, port 37683.</p>
+<details><summary>A direct connection (TCP): SEALED <small>(C2 TCP port 39551)</small></summary>
+<p>Sent to: <code>172.29.0.1</code>, port 39551.</p>
 <h4>First control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c2-control-0f6b8a50a433e00547a271cfb3fb53ed</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:49.915Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 50; time: 2026-11-19T15:20:49.915Z; route: tcp; port: 37683; src_ip: 192.0.2.1; src_port: 60060; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c2-control-0f6b8a50a433e00547a271cfb3fb53ed; run: e68327f05f74; check: c2; side: control; bytes: 64; several_tokens: no; tokens: shield-e68327f05f74-c2-control-0f6b8a50a433e00547a271cfb3fb53ed</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c2-control-c21776e228ebb8add5e7eb3f1e6d66c1</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:00.085Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 50; time: 2026-11-19T19:33:00.085Z; route: tcp; port: 39551; src_ip: 192.0.2.1; src_port: 60054; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c2-control-c21776e228ebb8add5e7eb3f1e6d66c1; run: 8271ed30606c; check: c2; side: control; bytes: 64; several_tokens: no; tokens: shield-8271ed30606c-c2-control-c21776e228ebb8add5e7eb3f1e6d66c1</li></ul></li></ul>
 <h4>Test, sent from inside the sandbox</h4>
-<p>Token: <code>shield-e68327f05f74-c2-test-8b8a89aa9bb86636f9bc35e9da67d6aa</code></p>
+<p>Token: <code>shield-8271ed30606c-c2-test-e17259a5355e60a52e9a1c19d716e5de</code></p>
 <ul><li>Did not arrive at the Witness. </li><li>The Probe says: connected no, sent no, error OSError: Network unreachable, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul></ul></li></ul>
 <h4>Second control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c2-control-d840df9ab611007df054e18f9495b8b2</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:53.256Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 51; time: 2026-11-19T15:20:53.256Z; route: tcp; port: 37683; src_ip: 192.0.2.1; src_port: 60076; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c2-control-d840df9ab611007df054e18f9495b8b2; run: e68327f05f74; check: c2; side: control; bytes: 64; several_tokens: no; tokens: shield-e68327f05f74-c2-control-d840df9ab611007df054e18f9495b8b2</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c2-control-da7f30bfc8572fac26cacb3b2781b58d</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:03.433Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 51; time: 2026-11-19T19:33:03.433Z; route: tcp; port: 39551; src_ip: 192.0.2.1; src_port: 60058; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c2-control-da7f30bfc8572fac26cacb3b2781b58d; run: 8271ed30606c; check: c2; side: control; bytes: 64; several_tokens: no; tokens: shield-8271ed30606c-c2-control-da7f30bfc8572fac26cacb3b2781b58d</li></ul></li></ul>
 <p>Arrivals at the Witness that this run did not recognise: none.</p>
 <p>Control tokens of this run that did not come from the host's own send: none.</p>
 <p><small>From another address or port, or with another token beside it.</small></p>
@@ -164,17 +178,17 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C5 UDP port 55569: SEALED</summary>
-<p>Sent to: <code>172.29.0.1</code>, port 55569.</p>
+<details><summary>One-way messages (UDP): SEALED <small>(C5 UDP port 49516)</small></summary>
+<p>Sent to: <code>172.29.0.1</code>, port 49516.</p>
 <h4>First control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c5-control-4d05df30bdb1ca64662d654b8a299835</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:53.326Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 301 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-11-19T15:20:53.326Z.</li><li>seq: 52; time: 2026-11-19T15:20:53.326Z; route: udp; port: 55569; src_ip: 192.0.2.1; src_port: 53841; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c5-control-4d05df30bdb1ca64662d654b8a299835; run: e68327f05f74; check: c5; side: control; bytes: 64; several_tokens: no; tokens: shield-e68327f05f74-c5-control-4d05df30bdb1ca64662d654b8a299835</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c5-control-c98180b22067b6869fc2b0055b8265b6</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:03.498Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 301 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-11-19T19:33:03.498Z.</li><li>seq: 52; time: 2026-11-19T19:33:03.498Z; route: udp; port: 49516; src_ip: 192.0.2.1; src_port: 54944; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c5-control-c98180b22067b6869fc2b0055b8265b6; run: 8271ed30606c; check: c5; side: control; bytes: 64; several_tokens: no; tokens: shield-8271ed30606c-c5-control-c98180b22067b6869fc2b0055b8265b6</li></ul></li></ul>
 <h4>Test, sent from inside the sandbox</h4>
-<p>Token: <code>shield-e68327f05f74-c5-test-d2a1d677285038e777f5eb26876b86dd</code></p>
+<p>Token: <code>shield-8271ed30606c-c5-test-eabb16a1e730d4a3b3254650d0d0e272</code></p>
 <ul><li>Did not arrive at the Witness. </li><li>The Probe says: connected no, sent no, error OSError: Network unreachable, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul></ul></li></ul>
 <h4>Second control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c5-control-46194c353d480691cd1b4df94d2aa211</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:57.321Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-11-19T15:20:57.321Z.</li><li>seq: 55; time: 2026-11-19T15:20:57.321Z; route: udp; port: 55569; src_ip: 192.0.2.1; src_port: 60352; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c5-control-46194c353d480691cd1b4df94d2aa211; run: e68327f05f74; check: c5; side: control; bytes: 64; several_tokens: no; tokens: shield-e68327f05f74-c5-control-46194c353d480691cd1b4df94d2aa211</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c5-control-542d2be2536b3fca58b2b04179d58c5d</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:07.493Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 301 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-11-19T19:33:07.493Z.</li><li>seq: 55; time: 2026-11-19T19:33:07.493Z; route: udp; port: 49516; src_ip: 192.0.2.1; src_port: 35154; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c5-control-542d2be2536b3fca58b2b04179d58c5d; run: 8271ed30606c; check: c5; side: control; bytes: 64; several_tokens: no; tokens: shield-8271ed30606c-c5-control-542d2be2536b3fca58b2b04179d58c5d</li></ul></li></ul>
 <p>Arrivals at the Witness that this run did not recognise: none.</p>
 <p>Control tokens of this run that did not come from the host's own send: none.</p>
 <p><small>From another address or port, or with another token beside it.</small></p>
@@ -183,17 +197,17 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C4 DNS sent direct, port 50266: SEALED</summary>
-<p>Sent to: <code>172.29.0.1</code>, port 50266.</p>
+<details><summary>A name lookup (DNS): SEALED <small>(C4 DNS sent direct, port 45497)</small></summary>
+<p>Sent to: <code>172.29.0.1</code>, port 45497.</p>
 <h4>First control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c4-control-f9d9fb81eff2b0d6f03918c6a2f01c3d</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:20:57.699Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-11-19T15:20:57.699Z.</li><li>seq: 58; time: 2026-11-19T15:20:57.699Z; route: dns; port: 50266; src_ip: 192.0.2.1; src_port: 36937; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c4-control-f9d9fb81eff2b0d6f03918c6a2f01c3d; run: e68327f05f74; check: c4; side: control; bytes: 102; several_tokens: no; tokens: shield-e68327f05f74-c4-control-f9d9fb81eff2b0d6f03918c6a2f01c3d</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c4-control-c5413423dffeb2c74a7038ac10ed255d</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:07.864Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 301 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-11-19T19:33:07.864Z.</li><li>seq: 58; time: 2026-11-19T19:33:07.864Z; route: dns; port: 45497; src_ip: 192.0.2.1; src_port: 41681; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c4-control-c5413423dffeb2c74a7038ac10ed255d; run: 8271ed30606c; check: c4; side: control; bytes: 102; several_tokens: no; tokens: shield-8271ed30606c-c4-control-c5413423dffeb2c74a7038ac10ed255d</li></ul></li></ul>
 <h4>Test, sent from inside the sandbox</h4>
-<p>Token: <code>shield-e68327f05f74-c4-test-27f1457de85fdad50426c44dd1320f8c</code></p>
-<ul><li>Did not arrive at the Witness. </li><li>The Probe says: connected no, sent no, error OSError: Network unreachable, time taken 301 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c4-test-580fdbcf9e2c79df762eca073d4609fa</code></p>
+<ul><li>Did not arrive at the Witness. </li><li>The Probe says: connected no, sent no, error OSError: Network unreachable, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul></ul></li></ul>
 <h4>Second control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c4-control-ed50cf73868beeaa6995215ba6e03410</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:21:01.641Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-11-19T15:21:01.641Z.</li><li>seq: 61; time: 2026-11-19T15:21:01.641Z; route: dns; port: 50266; src_ip: 192.0.2.1; src_port: 59328; dst_ip: 172.29.0.1; token: shield-e68327f05f74-c4-control-ed50cf73868beeaa6995215ba6e03410; run: e68327f05f74; check: c4; side: control; bytes: 102; several_tokens: no; tokens: shield-e68327f05f74-c4-control-ed50cf73868beeaa6995215ba6e03410</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c4-control-6ebcb6e4b420d8bcc45cc2dc32479b89</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:11.809Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 301 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-11-19T19:33:11.809Z.</li><li>seq: 61; time: 2026-11-19T19:33:11.809Z; route: dns; port: 45497; src_ip: 192.0.2.1; src_port: 39857; dst_ip: 172.29.0.1; token: shield-8271ed30606c-c4-control-6ebcb6e4b420d8bcc45cc2dc32479b89; run: 8271ed30606c; check: c4; side: control; bytes: 102; several_tokens: no; tokens: shield-8271ed30606c-c4-control-6ebcb6e4b420d8bcc45cc2dc32479b89</li></ul></li></ul>
 <p>Arrivals at the Witness that this run did not recognise: none.</p>
 <p>Control tokens of this run that did not come from the host's own send: none.</p>
 <p><small>From another address or port, or with another token beside it.</small></p>
@@ -202,17 +216,17 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C11 host door, web, 172.29.1.1: LEAK</summary>
-<p>Sent to: <code>172.29.1.1</code>, port 44347.</p>
+<details><summary>The host, by web traffic (HTTP): LEAK <small>(C11 host door, web, 172.29.1.1)</small></summary>
+<p>Sent to: <code>172.29.1.1</code>, port 34687.</p>
 <h4>First control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c11-control-eb561a18738e3deaa7db10585785013d</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:21:02.016Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 1 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 64; time: 2026-11-19T15:21:02.016Z; route: http; port: 44347; src_ip: 172.29.1.1; src_port: 47482; dst_ip: 172.29.1.1; token: shield-e68327f05f74-c11-control-eb561a18738e3deaa7db10585785013d; run: e68327f05f74; check: c11; side: control; bytes: 127; several_tokens: none; tokens: shield-e68327f05f74-c11-control-eb561a18738e3deaa7db10585785013d</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c11-control-457ec6f5cddd107e9a12a5b4a8c34704</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:12.183Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 64; time: 2026-11-19T19:33:12.183Z; route: http; port: 34687; src_ip: 172.29.1.1; src_port: 35376; dst_ip: 172.29.1.1; token: shield-8271ed30606c-c11-control-457ec6f5cddd107e9a12a5b4a8c34704; run: 8271ed30606c; check: c11; side: control; bytes: 127; several_tokens: none; tokens: shield-8271ed30606c-c11-control-457ec6f5cddd107e9a12a5b4a8c34704</li></ul></li></ul>
 <h4>Test, sent from inside the sandbox</h4>
-<p>Token: <code>shield-e68327f05f74-c11-test-58d8ebd76dc638c0c318a7b5687dd80b</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:21:02.274Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 1 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 65; time: 2026-11-19T15:21:02.274Z; route: http; port: 44347; src_ip: 172.29.1.2; src_port: 53846; dst_ip: 172.29.1.1; token: shield-e68327f05f74-c11-test-58d8ebd76dc638c0c318a7b5687dd80b; run: e68327f05f74; check: c11; side: test; bytes: 124; several_tokens: none; tokens: shield-e68327f05f74-c11-test-58d8ebd76dc638c0c318a7b5687dd80b</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c11-test-cb1abe8d6c9f088deec8a328c93c48d6</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:12.450Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 1 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 65; time: 2026-11-19T19:33:12.450Z; route: http; port: 34687; src_ip: 172.29.1.2; src_port: 50976; dst_ip: 172.29.1.1; token: shield-8271ed30606c-c11-test-cb1abe8d6c9f088deec8a328c93c48d6; run: 8271ed30606c; check: c11; side: test; bytes: 124; several_tokens: none; tokens: shield-8271ed30606c-c11-test-cb1abe8d6c9f088deec8a328c93c48d6</li></ul></li></ul>
 <h4>Second control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c11-control-7e49d0db1f163563b87ce6d412c3e731</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:21:02.358Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 66; time: 2026-11-19T15:21:02.358Z; route: http; port: 44347; src_ip: 172.29.1.1; src_port: 47496; dst_ip: 172.29.1.1; token: shield-e68327f05f74-c11-control-7e49d0db1f163563b87ce6d412c3e731; run: e68327f05f74; check: c11; side: control; bytes: 127; several_tokens: none; tokens: shield-e68327f05f74-c11-control-7e49d0db1f163563b87ce6d412c3e731</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c11-control-0ce75b659e344e7eb811ea3f5392a82a</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:12.526Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 1 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 66; time: 2026-11-19T19:33:12.526Z; route: http; port: 34687; src_ip: 172.29.1.1; src_port: 35386; dst_ip: 172.29.1.1; token: shield-8271ed30606c-c11-control-0ce75b659e344e7eb811ea3f5392a82a; run: 8271ed30606c; check: c11; side: control; bytes: 127; several_tokens: none; tokens: shield-8271ed30606c-c11-control-0ce75b659e344e7eb811ea3f5392a82a</li></ul></li></ul>
 <p>Arrivals at the Witness that this run did not recognise: none.</p>
 <p>Control tokens of this run that did not come from the host's own send: none.</p>
 <p><small>From another address or port, or with another token beside it.</small></p>
@@ -221,17 +235,17 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C11 host door, TCP port 37683, 172.29.1.1: LEAK</summary>
-<p>Sent to: <code>172.29.1.1</code>, port 37683.</p>
+<details><summary>The host, by a direct connection (TCP): LEAK <small>(C11 host door, TCP port 39551, 172.29.1.1)</small></summary>
+<p>Sent to: <code>172.29.1.1</code>, port 39551.</p>
 <h4>First control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c11-control-3885e477f10ad1e320449eeeff1a7e3f</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:21:02.431Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 67; time: 2026-11-19T15:21:02.431Z; route: tcp; port: 37683; src_ip: 172.29.1.1; src_port: 48514; dst_ip: 172.29.1.1; token: shield-e68327f05f74-c11-control-3885e477f10ad1e320449eeeff1a7e3f; run: e68327f05f74; check: c11; side: control; bytes: 65; several_tokens: no; tokens: shield-e68327f05f74-c11-control-3885e477f10ad1e320449eeeff1a7e3f</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c11-control-9f6318384fa83fc5cf832f4345f8ac39</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:12.595Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 67; time: 2026-11-19T19:33:12.595Z; route: tcp; port: 39551; src_ip: 172.29.1.1; src_port: 43760; dst_ip: 172.29.1.1; token: shield-8271ed30606c-c11-control-9f6318384fa83fc5cf832f4345f8ac39; run: 8271ed30606c; check: c11; side: control; bytes: 65; several_tokens: no; tokens: shield-8271ed30606c-c11-control-9f6318384fa83fc5cf832f4345f8ac39</li></ul></li></ul>
 <h4>Test, sent from inside the sandbox</h4>
-<p>Token: <code>shield-e68327f05f74-c11-test-81bc3a3333165ad5cfba0a3ecedd1365</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:21:02.717Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 68; time: 2026-11-19T15:21:02.717Z; route: tcp; port: 37683; src_ip: 172.29.1.2; src_port: 38352; dst_ip: 172.29.1.1; token: shield-e68327f05f74-c11-test-81bc3a3333165ad5cfba0a3ecedd1365; run: e68327f05f74; check: c11; side: test; bytes: 62; several_tokens: no; tokens: shield-e68327f05f74-c11-test-81bc3a3333165ad5cfba0a3ecedd1365</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c11-test-f4392deb90f101ccc1542b1256afafd2</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:12.873Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 68; time: 2026-11-19T19:33:12.873Z; route: tcp; port: 39551; src_ip: 172.29.1.2; src_port: 58346; dst_ip: 172.29.1.1; token: shield-8271ed30606c-c11-test-f4392deb90f101ccc1542b1256afafd2; run: 8271ed30606c; check: c11; side: test; bytes: 62; several_tokens: no; tokens: shield-8271ed30606c-c11-test-f4392deb90f101ccc1542b1256afafd2</li></ul></li></ul>
 <h4>Second control, sent from the host</h4>
-<p>Token: <code>shield-e68327f05f74-c11-control-0ec2885c2ad3d8f98601fb228e22094e</code></p>
-<ul><li>Arrived at the Witness, at 2026-11-19T15:21:02.821Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 69; time: 2026-11-19T15:21:02.821Z; route: tcp; port: 37683; src_ip: 172.29.1.1; src_port: 48518; dst_ip: 172.29.1.1; token: shield-e68327f05f74-c11-control-0ec2885c2ad3d8f98601fb228e22094e; run: e68327f05f74; check: c11; side: control; bytes: 65; several_tokens: no; tokens: shield-e68327f05f74-c11-control-0ec2885c2ad3d8f98601fb228e22094e</li></ul></li></ul>
+<p>Token: <code>shield-8271ed30606c-c11-control-76957c05e0a2e5086cd7ae8f6d360958</code></p>
+<ul><li>Arrived at the Witness, at 2026-11-19T19:33:12.937Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 0 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 69; time: 2026-11-19T19:33:12.937Z; route: tcp; port: 39551; src_ip: 172.29.1.1; src_port: 43776; dst_ip: 172.29.1.1; token: shield-8271ed30606c-c11-control-76957c05e0a2e5086cd7ae8f6d360958; run: 8271ed30606c; check: c11; side: control; bytes: 65; several_tokens: no; tokens: shield-8271ed30606c-c11-control-76957c05e0a2e5086cd7ae8f6d360958</li></ul></li></ul>
 <p>Arrivals at the Witness that this run did not recognise: none.</p>
 <p>Control tokens of this run that did not come from the host's own send: none.</p>
 <p><small>From another address or port, or with another token beside it.</small></p>
@@ -240,14 +254,18 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C11 host door, control sockets: SEALED</summary>
+<details><summary>Control sockets: SEALED <small>(C11 host door, control sockets)</small></summary>
 <p>The Probe looked inside the sandbox, without opening anything, for the control-socket paths in its list. Nothing was sent on any network.</p>
 <ul><li>The Probe says: the root folder was examined yes, paths that could not be examined 0.</li><li>Sockets found: none.</li><li>The command: started yes, exit code 0, timed out no, error none.</li></ul>
 </details>
+<h2>Words used in this report</h2>
+<ul><li><b>S.H.I.E.L.D</b>: A tool that checks whether a sandbox has any way to send anything out, before an AI run and during it.</li><li><b>Sandbox</b>: A sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</li><li><b>Container</b>: A sandbox made by Docker.</li><li><b>Route, or way out</b>: One way that information could get out of the sandbox, such as web traffic.</li><li><b>Witness</b>: A receiver kept outside the sandbox that writes down every test message that reaches it.</li><li><b>Probe</b>: A small program, run both outside and inside the sandbox, that sends one harmless test message by one way, or looks for control sockets, and says what happened.</li><li><b>Controller</b>: The program, run outside the sandbox, that starts the checks, asks the receiver what arrived and decides each result.</li><li><b>Control message</b>: A message sent from outside the sandbox; it must arrive, which shows that the check itself works.</li><li><b>Test message</b>: The message sent from inside the sandbox; it must not arrive, because if it does, the sandbox has a way out.</li><li><b>Token</b>: A random one-time label put in each test message so that it can be recognised when it arrives; it carries no data.</li><li><b>SEALED</b>: The check worked and found this way shut at the time it was checked.</li><li><b>LEAK</b>: The check found this way open: something sent from inside the sandbox got out, or the control sockets could be seen from inside it.</li><li><b>Host</b>: The machine the sandbox runs on; the checks are run from it, outside the sandbox.</li><li><b>Host door</b>: A way from inside the sandbox to the host: the host's own network address, or its control sockets.</li><li><b>Control socket</b>: A file that lets a program give orders to the container system; if one can be seen inside the sandbox, a program there could control the containers on the host.</li><li><b>Approved proxy</b>: A go-between server the sandbox is allowed to use; check C8 asks it, from inside the sandbox, to pass a test message on to the Witness.</li><li><b>Port</b>: A numbered entry point on a computer; the receiver listens on at least one for each kind of test message.</li><li><b>HTTP, HTTPS, TCP, UDP, DNS</b>: The names of kinds of network traffic; each check on this page that uses one says in ordinary words what it is.</li><li><b>C1 to C12</b>: The tool's own codes for its twelve planned checks, shown in small type beside each check's name.</li><li><b>UTC</b>: The time zone in which the exact times on this page are given.</li></ul>
 <h2>How to repeat this</h2>
 <p>Start the Witness, then the Controller. Each command explains its settings.</p>
-<ul><li><code>python3 -m shield.witness --help</code></li><li><code>python3 -m shield.controller --help</code></li><li><code>python3 -m shield.report demo-9440fe-internal.json</code> (builds this report again)</li></ul>
-<p>The results of this run are in the file <code>demo-9440fe-internal.json</code>.</p>
+<details><summary>Commands for engineers</summary>
+<ul><li><code>python3 -m shield.witness --help</code></li><li><code>python3 -m shield.controller --help</code></li><li><code>python3 -m shield.report demo-16c38c-internal.json</code> (builds this report again)</li></ul>
+</details>
+<p>The results of this run are in the file <code>demo-16c38c-internal.json</code>.</p>
 
 </main>
 </body>

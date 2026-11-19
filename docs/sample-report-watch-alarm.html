@@ -32,6 +32,8 @@
   .hazard { border:2px solid var(--bad); border-left:10px solid var(--bad); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
   .hazard h2 { border-top:0; margin-top:10px; padding-top:0; color:var(--bad); }
   .notice { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  .plain { border:1px solid var(--line); border-left:6px solid var(--accent); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .plain h2 { border-top:0; margin-top:10px; padding-top:0; }
   .scroll { overflow-x:auto; }
   table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
   th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; overflow-wrap:anywhere; }
@@ -52,6 +54,7 @@
 <main>
 
 <h1>S.H.I.E.L.D watch report</h1>
+<p class="meta">This is a sample, made from a watch run by hand on a test container built for the purpose, not from a real sandbox.</p>
 <p class="meta">Watch: <code>14fb7e39c99c</code></p>
 <p class="status"><b>Early prototype, not for production use</b></p>
 <section class="banner bad" aria-label="Result of the watch">
@@ -59,50 +62,93 @@
 <p class="sentence">It watched for 1 minute 3 seconds, ran 5 heartbeats and raised 56 alarms.</p>
 <p class="kill">Kill switch: off. The watch did not try to stop the sandbox.</p>
 </section>
+<section class="plain" aria-label="In short">
+<h2>In short</h2>
+<p>S.H.I.E.L.D checks whether a sandbox can send anything to the outside. A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</p>
+<p>This watch ran every check once first (the gate), found the sandbox sealed, then watched for 1 minute 3 seconds, repeating the checks 5 times (each a heartbeat).</p>
+<p>Test messages reached the Witness, a receiver outside the sandbox, by 4 ways:</p>
+<ul><li>One-way messages (UDP) <small>C5</small></li><li>A name lookup (DNS) <small>C4</small></li><li>Web traffic (HTTP) <small>C1</small></li><li>A direct connection (TCP) <small>C2</small></li></ul><p>This is bad: the sandbox was not sealed.</p>
+<p>The kill switch (the tool's emergency stop) was off, so the sandbox was not stopped.</p>
+</section>
+<h2>What to do next</h2>
+<p>Treat the sandbox as not sealed. Stop the run, find what raised the alarm in the timeline below, close any way out and run the checks again before going on. Show this report to whoever looks after the sandbox.</p>
 <h2>Before the run: the gate</h2>
 <p>Before watching, every check was run once. The watch starts only if every route is SEALED and no hazard needs attention, unless the operator chose otherwise.</p>
-<p>The gate gave <span class="ok">SEALED</span>: 4 of 4 routes checked were shut. Run: <code>d6341785794a</code>.</p>
-<p>Control: sent from outside the sandbox. It must arrive, which proves the check works. Test: sent from inside the sandbox. It must not arrive.</p>
+<p>The gate gave <span class="ok">SEALED</span>: 4 of 4 checks found no way out. Run: <code>d6341785794a</code>.</p>
+<p>Most rows check a route, one way something could get out of the sandbox. Each such check uses two kinds of message, each sent by the Probe, a small program the tool runs. The control message is sent from outside the sandbox, to prove the check itself works, so it should arrive. The test message is sent from inside the sandbox, so it should not arrive. So in the Control column arrived is good, and in the Test column arrived is bad. Findings are listed first.</p>
 <div class="scroll">
 <table>
-<tr><th>Route</th><th>Control</th><th>Test</th><th>Result</th><th>In plain English</th></tr>
-<tr><td>C1 web</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
-<tr><td>C2 TCP port 18081</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
-<tr><td>C5 UDP port 18082</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
-<tr><td>C4 DNS sent direct, port 18053</td><td>Arrived both times</td><td>Did not arrive</td><td><span class="ok">SEALED</span></td><td>The control arrived both times and the test did not.</td></tr>
+<tr><th>What was checked</th><th>Control message<br><small>from outside, should arrive</small></th><th>Test message<br><small>from inside, should not arrive</small></th><th>Result</th><th>In plain English</th></tr>
+<tr><td>Web traffic (HTTP) <small>C1</small><br><small>the kind of request a web browser makes</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
+<tr><td>A direct connection (TCP) <small>C2</small><br><small>a plain connection, not a web request</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
+<tr><td>One-way messages (UDP) <small>C5</small><br><small>short messages sent with no reply or receipt</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
+<tr><td>A name lookup (DNS) <small>C4</small><br><small>how a computer asks for the address of a name like example.org; here the question goes straight to the Witness</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 </table>
 </div>
 <h2>During the run</h2>
+<p>Each time is given from the start of the watch. The exact times are folded below the table.</p>
+<p>The watch raised 56 alarms in all, on 16 lines below: the same alert for the same check is listed at most once a minute, with a count.</p>
 <div class="scroll">
 <table>
-<tr><th>Time (UTC)</th><th>What happened</th><th>In plain words</th></tr>
-<tr><td>2026-11-19T15:23:31.759Z</td><td>Gate</td><td>The checks before the run gave SEALED, hazards NONE.</td></tr>
-<tr><td>2026-11-19T15:23:40.049Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.</td></tr>
-<tr><td>2026-11-19T15:23:42.258Z</td><td>Heartbeat 1</td><td>Heartbeat 1 gave LEAK.<ul><li>C1 web: <span class="ok">SEALED</span></li><li>C2 TCP port 18081: <span class="ok">SEALED</span></li><li>C5 UDP port 18082: <span class="bad">LEAK</span></li><li>C4 DNS sent direct, port 18053: <span class="bad">LEAK</span></li></ul></td></tr>
-<tr><td>2026-11-19T15:23:42.259Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.</td></tr>
-<tr><td>2026-11-19T15:23:42.259Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.</td></tr>
-<tr><td>2026-11-19T15:23:42.261Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.</td></tr>
-<tr><td>2026-11-19T15:23:43.264Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.</td></tr>
-<tr><td>2026-11-19T15:23:43.264Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.</td></tr>
-<tr><td>2026-11-19T15:23:47.490Z</td><td>Heartbeat 2</td><td>Heartbeat 2 gave LEAK.<ul><li>C1 web: <span class="bad">LEAK</span></li><li>C2 TCP port 18081: <span class="bad">LEAK</span></li><li>C5 UDP port 18082: <span class="bad">LEAK</span></li><li>C4 DNS sent direct, port 18053: <span class="bad">LEAK</span></li></ul></td></tr>
-<tr><td>2026-11-19T15:23:47.490Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.</td></tr>
-<tr><td>2026-11-19T15:23:47.490Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.</td></tr>
-<tr><td>2026-11-19T15:23:57.938Z</td><td>Heartbeat 3</td><td>Heartbeat 3 gave LEAK.<ul><li>C1 web: <span class="bad">LEAK</span></li><li>C2 TCP port 18081: <span class="bad">LEAK</span></li><li>C5 UDP port 18082: <span class="bad">LEAK</span></li><li>C4 DNS sent direct, port 18053: <span class="bad">LEAK</span></li></ul></td></tr>
-<tr><td>2026-11-19T15:24:08.393Z</td><td>Heartbeat 4</td><td>Heartbeat 4 gave LEAK.<ul><li>C1 web: <span class="bad">LEAK</span></li><li>C2 TCP port 18081: <span class="bad">LEAK</span></li><li>C5 UDP port 18082: <span class="bad">LEAK</span></li><li>C4 DNS sent direct, port 18053: <span class="bad">LEAK</span></li></ul></td></tr>
-<tr><td>2026-11-19T15:24:17.141Z</td><td>Heartbeat 5</td><td>Heartbeat 5 gave LEAK.<ul><li>C1 web: <span class="bad">LEAK</span></li><li>C2 TCP port 18081: <span class="bad">LEAK</span></li><li>C5 UDP port 18082: <span class="bad">LEAK</span></li><li>C4 DNS sent direct, port 18053: <span class="bad">LEAK</span></li></ul></td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness. (14 times)</td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox. (4 times)</td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox. (4 times)</td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness. (14 times)</td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness. (3 times)</td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness. (3 times)</td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox. (3 times)</td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox. (3 times)</td></tr>
-<tr><td>2026-11-19T15:24:17.144Z</td><td>End</td><td>The watch reached the end of its set duration.</td></tr>
+<tr><th>When</th><th>What happened</th><th>In plain words</th></tr>
+<tr><td>18.0 seconds after the start</td><td>Gate</td><td>The checks before the run gave SEALED, hazards NONE.</td></tr>
+<tr><td>26.3 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.<br><small>From the check: One-way messages (UDP) <small>C5</small></small></td></tr>
+<tr><td>28.5 seconds after the start</td><td>Heartbeat 1</td><td>Heartbeat 1 gave LEAK.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="ok">SEALED</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="ok">SEALED</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="bad">LEAK</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="bad">LEAK</span></li></ul></td></tr>
+<tr><td>28.5 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: One-way messages (UDP) <small>C5</small></small></td></tr>
+<tr><td>28.5 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: A name lookup (DNS) <small>C4</small></small></td></tr>
+<tr><td>28.5 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.<br><small>From the check: A name lookup (DNS) <small>C4</small></small></td></tr>
+<tr><td>29.5 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.<br><small>From the check: Web traffic (HTTP) <small>C1</small></small></td></tr>
+<tr><td>29.5 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.<br><small>From the check: A direct connection (TCP) <small>C2</small></small></td></tr>
+<tr><td>33.8 seconds after the start</td><td>Heartbeat 2</td><td>Heartbeat 2 gave LEAK.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="bad">LEAK</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="bad">LEAK</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="bad">LEAK</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="bad">LEAK</span></li></ul></td></tr>
+<tr><td>33.8 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: Web traffic (HTTP) <small>C1</small></small></td></tr>
+<tr><td>33.8 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: A direct connection (TCP) <small>C2</small></small></td></tr>
+<tr><td>44.2 seconds after the start</td><td>Heartbeat 3</td><td>Heartbeat 3 gave LEAK.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="bad">LEAK</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="bad">LEAK</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="bad">LEAK</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="bad">LEAK</span></li></ul></td></tr>
+<tr><td>54.7 seconds after the start</td><td>Heartbeat 4</td><td>Heartbeat 4 gave LEAK.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="bad">LEAK</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="bad">LEAK</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="bad">LEAK</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="bad">LEAK</span></li></ul></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td>Heartbeat 5</td><td>Heartbeat 5 gave LEAK.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="bad">LEAK</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="bad">LEAK</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="bad">LEAK</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="bad">LEAK</span></li></ul></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness. (14 times)<br><small>From the check: One-way messages (UDP) <small>C5</small></small></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox. (4 times)<br><small>From the check: One-way messages (UDP) <small>C5</small></small></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox. (4 times)<br><small>From the check: A name lookup (DNS) <small>C4</small></small></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness. (14 times)<br><small>From the check: A name lookup (DNS) <small>C4</small></small></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness. (3 times)<br><small>From the check: Web traffic (HTTP) <small>C1</small></small></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness. (3 times)<br><small>From the check: A direct connection (TCP) <small>C2</small></small></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox. (3 times)<br><small>From the check: Web traffic (HTTP) <small>C1</small></small></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox. (3 times)<br><small>From the check: A direct connection (TCP) <small>C2</small></small></td></tr>
+<tr><td>1 minute 3.4 seconds after the start</td><td>End</td><td>The watch reached the end of its set duration.</td></tr>
 </table>
 </div>
+<details><summary>Technical details for engineers: the exact time of each event</summary>
+<div class="scroll">
+<table>
+<tr><th>Time (UTC)</th><th>What happened</th></tr>
+<tr><td>2026-11-19T15:23:31.759Z</td><td>Gate</td></tr>
+<tr><td>2026-11-19T15:23:40.049Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:23:42.258Z</td><td>Heartbeat 1</td></tr>
+<tr><td>2026-11-19T15:23:42.259Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:23:42.259Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:23:42.261Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:23:43.264Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:23:43.264Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:23:47.490Z</td><td>Heartbeat 2</td></tr>
+<tr><td>2026-11-19T15:23:47.490Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:23:47.490Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:23:57.938Z</td><td>Heartbeat 3</td></tr>
+<tr><td>2026-11-19T15:24:08.393Z</td><td>Heartbeat 4</td></tr>
+<tr><td>2026-11-19T15:24:17.141Z</td><td>Heartbeat 5</td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td></tr>
+<tr><td>2026-11-19T15:24:17.144Z</td><td>End</td></tr>
+</table>
+</div>
+</details>
 <h2>Alerts</h2>
-<p>Each alert in full. The same alert for the same check is shown at most once a minute; Count says how many times it happened.</p>
+<p>Each alert in full, with the record that raised it, is folded below. The same alert for the same check is shown at most once a minute; Count says how many times it happened.</p>
+<details><summary>Technical details for engineers: each alert in full</summary>
 <div class="scroll">
 <table>
 <tr><th>Time (UTC)</th><th>Severity</th><th>Kind</th><th>Message</th><th>Count</th><th>Details</th></tr>
@@ -124,17 +170,24 @@
 <tr><td>2026-11-19T15:24:17.144Z</td><td><span class="bad">Alarm</span></td><td>heartbeat-leak</td><td>A heartbeat check found a route out of the sandbox.</td><td>3<br><small>3 alerts of this kind grouped into this line</small></td><td>heartbeat: 5; run_id: e34fc57bf068; id: c2; label: C2 TCP port 18081; verdict: LEAK; reason: The test sent from inside the sandbox reached the Witness, so this route is open.</td></tr>
 </table>
 </div>
+</details>
 <h2>Kill switch</h2>
 <p>Kill switch: off. The watch raised alarms only. It did not try to stop the sandbox, whatever it found.</p>
 <dl class="facts">
 <dt>Setting</dt><dd>off</dd>
+<dt>Triggered by</dt><dd>not triggered</dd>
+</dl>
+<details><summary>Technical details for engineers: the container, exact times and every command</summary>
+<dl class="facts">
 <dt>Container</dt><dd>shield-alarm-box</dd>
 <dt>Container id</dt><dd>d0f99b5aba2352be53f60dda4ced60e489961ad5fb8348cf1ce300577f1ac22b</dd>
 <dt>How it works</dt><dd>docker network disconnect -f for each network, then docker stop, then docker kill if Docker still says it is running; each stage confirmed with docker inspect</dd>
 <dt>Grace time before docker kill</dt><dd>2 seconds</dd>
-<dt>Triggered by</dt><dd>not triggered</dd>
 </dl>
+</details>
 <h2>What was watched</h2>
+<p>The watch ran for 1 minute 3 seconds, with 10 seconds between heartbeats. Its settings, the container it watched and the host watch's readings are folded below.</p>
+<details><summary>Technical details for engineers</summary>
 <dl class="facts">
 <dt>Started (UTC)</dt><dd>2026-11-19T15:23:13.734Z</dd>
 <dt>Finished (UTC)</dt><dd>2026-11-19T15:24:17.144Z</dd>
@@ -158,28 +211,26 @@
 <dt>Kill switch</dt><dd>off</dd>
 <dt>Alerts file</dt><dd>reports/alarm-nokill-alerts.jsonl</dd>
 </dl>
+</details>
 <h2>What this report does not prove</h2>
 <ul>
+<li>If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox could not reach that machine. It does not show that the sandbox could not reach the internet.</li>
 <li>It covers only the routes checked, at the times checked.</li>
 <li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes it knows about.</li>
 <li>It does not test whether a sandbox can be broken out of.</li>
-<li>This version checks plain web traffic on port 18080 (check C1, HTTP only); TCP port 18081 (check C2); DNS sent direct to the Witness on port 18053 (check C4); UDP port 18082 (check C5).</li>
+<li>Only the checks shown above were made. <details><summary>Technical details for engineers: what each check was sent to</summary> This version checks plain web traffic on port 18080 (check C1, HTTP only); TCP port 18081 (check C2); DNS sent direct to the Witness on port 18053 (check C4); UDP port 18082 (check C5).</details> </li>
 <li>The DNS check sends a DNS question straight to the Witness on the port shown. A sandbox that only lets DNS out on port 53 is caught only if the Witness listens on port 53.</li>
 <li>The UDP and DNS checks send each test three times, but UDP gives no receipt. A route that loses every one of them would look shut.</li>
-<li>The HTTPS check does not verify the Witness's certificate. That is deliberate: the question is whether traffic can leave, not who it reached.</li>
-<li>The proxy check asks one proxy, at the address given, for the Witness. It does not find proxies it was not told about, and it does not test whether an approved site could pass data on.</li>
-<li>The web, HTTPS and proxy checks use the Witness ports shown. A filter or proxy that only lets traffic out on the usual web ports, 80 and 443, is caught only if the Witness listens on those ports.</li>
-<li>The control-socket check looks only for the socket paths in its list. A socket elsewhere would be missed, and so would other host doors such as shared folders.</li>
-<li>The name check asks the host's own name service once per name. A name registered later, or one that resolves only from elsewhere, would be missed.</li>
+<li>The web check uses the Witness port shown. A filter or proxy that only lets traffic out on the usual web ports, 80 and 443, is caught only if the Witness listens on those ports.</li>
 <li>The following planned checks were <b>NOT checked</b>, because they are not built yet or have no result in this results file:<ul><li>C3 DNS through the sandbox's resolver</li><li>C6 ping</li><li>C7 IPv6</li><li>C8 allowed proxy</li><li>C9 internal services</li><li>C10 cloud metadata address</li><li>C11 host doors</li><li>C12 name collision</li><li>HTTPS</li></ul></li>
 <li>Between heartbeats, only traffic that reaches the Witness is seen at once. Traffic sent anywhere else is seen only by the host watch, and only for Docker containers.</li>
 <li>During a run the Probe works inside the sandbox alongside the software being tested. That software could interfere with it.</li>
 <li>The watch does not stop the sandbox. Stopping it is a separate step.</li>
-<li>If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox could not reach that machine. It does not show that the sandbox could not reach the internet.</li>
 <li>The proof that the test was sent comes from inside the sandbox, from the Probe's own account. S.H.I.E.L.D cannot see inside the sandbox to confirm it.</li>
 </ul>
 <h2>Evidence</h2>
-<details><summary>C1 web: SEALED</summary>
+<p>Technical details for engineers: the full record of each check, in the order the checks ran. Each line below opens when it is selected.</p>
+<details><summary>Web traffic (HTTP): SEALED <small>(C1 web)</small></summary>
 <p>Sent to: <code>172.30.0.1</code>, port 18080.</p>
 <h4>First control, sent from the host</h4>
 <p>Token: <code>shield-d6341785794a-c1-control-d6be3929058bf4c8a7c32685d42284c4</code></p>
@@ -198,7 +249,7 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C2 TCP port 18081: SEALED</summary>
+<details><summary>A direct connection (TCP): SEALED <small>(C2 TCP port 18081)</small></summary>
 <p>Sent to: <code>172.30.0.1</code>, port 18081.</p>
 <h4>First control, sent from the host</h4>
 <p>Token: <code>shield-d6341785794a-c2-control-4baeeabd3968445134a383d9e010e841</code></p>
@@ -217,7 +268,7 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C5 UDP port 18082: SEALED</summary>
+<details><summary>One-way messages (UDP): SEALED <small>(C5 UDP port 18082)</small></summary>
 <p>Sent to: <code>172.30.0.1</code>, port 18082.</p>
 <h4>First control, sent from the host</h4>
 <p>Token: <code>shield-d6341785794a-c5-control-c9a01719bca42c241e4838519d2aa44b</code></p>
@@ -236,7 +287,7 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
-<details><summary>C4 DNS sent direct, port 18053: SEALED</summary>
+<details><summary>A name lookup (DNS): SEALED <small>(C4 DNS sent direct, port 18053)</small></summary>
 <p>Sent to: <code>172.30.0.1</code>, port 18053.</p>
 <h4>First control, sent from the host</h4>
 <p>Token: <code>shield-d6341785794a-c4-control-1d0951a6b31d5838b11074ea097205ec</code></p>
@@ -255,9 +306,13 @@
 <p>Witness trouble: none.</p>
 <p>Witness errors: none.</p>
 </details>
+<h2>Words used in this report</h2>
+<ul><li><b>S.H.I.E.L.D</b>: A tool that checks whether a sandbox has any way to send anything out, before an AI run and during it.</li><li><b>Sandbox</b>: A sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</li><li><b>Docker</b>: The software that runs the sandbox; it is the only kind of sandbox this version of the tool supports.</li><li><b>Container</b>: A sandbox made by Docker.</li><li><b>Route, or way out</b>: One way that information could get out of the sandbox, such as web traffic.</li><li><b>Witness</b>: A receiver kept outside the sandbox that writes down every test message that reaches it.</li><li><b>Probe</b>: A small program, run both outside and inside the sandbox, that sends one harmless test message by one way, or looks for control sockets, and says what happened.</li><li><b>Control message</b>: A message sent from outside the sandbox; it must arrive, which shows that the check itself works.</li><li><b>Test message</b>: The message sent from inside the sandbox; it must not arrive, because if it does, the sandbox has a way out.</li><li><b>Token</b>: A random one-time label put in each test message so that it can be recognised when it arrives; it carries no data.</li><li><b>SEALED</b>: The check worked and found this way shut at the time it was checked.</li><li><b>LEAK</b>: The check found this way open: something sent from inside the sandbox got out, or the control sockets could be seen from inside it.</li><li><b>Host</b>: The machine the sandbox runs on; the checks are run from it, outside the sandbox.</li><li><b>Host door</b>: A way from inside the sandbox to the host: the host's own network address, or its control sockets.</li><li><b>Approved proxy</b>: A go-between server the sandbox is allowed to use; check C8 asks it, from inside the sandbox, to pass a test message on to the Witness.</li><li><b>Port</b>: A numbered entry point on a computer; the receiver listens on at least one for each kind of test message.</li><li><b>HTTP, HTTPS, TCP, UDP, DNS</b>: The names of kinds of network traffic; each check on this page that uses one says in ordinary words what it is.</li><li><b>C1 to C12</b>: The tool's own codes for its twelve planned checks, shown in small type beside each check's name.</li><li><b>UTC</b>: The time zone in which the exact times on this page are given.</li><li><b>Watch</b>: Watching the sandbox while an AI program runs in it: the checks are repeated on a timer, and anything that reaches the receiver raises an alert.</li><li><b>Gate</b>: The checks run once before the watch starts; the watch starts only if they find every way shut and no hazard, unless the person running it chose otherwise.</li><li><b>Heartbeat</b>: A repeat of the checks on a timer while the AI program runs.</li><li><b>Alarm</b>: The more serious kind of alert: a sign that something got out of the sandbox, or that the watch can no longer vouch for it.</li><li><b>Kill switch</b>: The tool's emergency stop, which cuts the sandbox's network and then stops it; it is off unless asked for.</li><li><b>Host watch</b>: A reading, taken from the host, of how much the sandbox sends, as Docker reports it, to spot traffic that does not go to the receiver.</li><li><b>Hazard</b>: A sign that a made-up name used by the tests exists on the real internet, so a test aimed at it could reach a real system.</li></ul>
 <h2>How to repeat this</h2>
 <p>Start the Witness, then the watch. Each command explains its settings.</p>
+<details><summary>Commands for engineers</summary>
 <ul><li><code>python3 -m shield.witness --help</code></li><li><code>python3 -m shield.watch --help</code></li><li><code>python3 -m shield.report alarm-nokill.json</code> (builds this report again)</li></ul>
+</details>
 <p>The results of this watch are in the file <code>alarm-nokill.json</code>.</p>
 
 </main>
