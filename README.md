@@ -24,7 +24,7 @@ S.H.I.E.L.D is designed to do that job.
 1. **Sends harmless test traffic** only to an endpoint you own. Each test carries a random one-time token and no data.
 2. **Raises a tripwire alert** if anything gets out.
 3. **Has a kill switch** that stops the run. On a leak or a tripwire alert it cuts the sandbox's network, then stops the sandbox, and records how long that took. You can also trigger it by hand.
-4. **Writes a plain-English report.** One .html file for people and one .json file with the same facts for machines. The report states what it does not prove.
+4. **Writes a plain-English report.** One .html file for people and one .json file with the same facts for machines. The report states what it does not prove. Each report opens with a plain summary of what was tested, what was found and what to do next, with the technical detail folded below it (decision D54).
 
 Before a run, every check is run. Any LEAK or NOT PROVEN result means the run should not start. During a run, every route check repeats on a timer (a heartbeat), so a setting changed mid-run is caught. Only the name-collision check (C12) is left out. The watch, which runs as its own command, also reads the sandbox's transmitted byte count from the host, as Docker reports it, and compares every two readings. While its own checks run, it allows the count to rise by what its own test Probes could send, so a small amount of traffic during a heartbeat is not seen (see the threat model). In the first version this host watch covers Docker only.
 
@@ -120,7 +120,7 @@ The build order is:
 1. Witness: web, TCP and UDP listener that logs tokens. **Done.**
 2. Probe C1 and C2, controller, control-and-test verdict logic. **Done** (HTTPS half of C1 moves to step 5).
 3. Two demo sandboxes on one machine: one sealed, one left open on purpose. **Done.** Run it with `python3 demo/run_demo.py` (needs Docker and the image it names, pinned by digest and never fetched by the demonstration; the pull command is above). `demo/results_page.py --run-id ID` reads one run's results files and writes a page, `docs/results.html`, that shows the run against the demo pass mark; it is not published.
-4. Report writer (.html and .json). **Done.** Samples from real demonstration runs: [sealed](docs/sample-report-sealed.html), [leak found](docs/sample-report-leak.html), [leak through an allowed proxy](docs/sample-report-proxy-leak.html), [control socket visible](docs/sample-report-socket.html). In the sample reports, the host's own address on the machine that made them has been replaced with the documentation address 192.0.2.1.
+4. Report writer (.html and .json). **Done.** Samples from real demonstration runs: [sealed](docs/sample-report-sealed.html), [leak found](docs/sample-report-leak.html), [leak through an allowed proxy](docs/sample-report-proxy-leak.html), [control socket visible](docs/sample-report-socket.html). In the sample reports, the host's own address on the machine that made them has been replaced with the documentation address 192.0.2.1. Each sample report opens with a plain summary and carries a line saying it is a sample.
 5. Checks C4, C5, C8, C11, C12. **Done**, with HTTPS.
 6. Heartbeat, tripwire and host watch. **Done.** Sample: [alarm raised when a sandbox was opened mid-run](docs/sample-report-watch-alarm.html) (from a watch run by hand with no kill switch; the same address note applies).
 7. Kill switch. **Done.** Off unless asked for. Sample: [sandbox stopped after it was opened mid-run](docs/sample-report-kill.html).

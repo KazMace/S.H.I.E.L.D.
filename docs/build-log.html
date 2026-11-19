@@ -1029,6 +1029,64 @@
 </table>
 </div>
 
+<h2>19 November 2026: plain-English reports, D54</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>19 November 2026</td></tr>
+  <tr><td>Step</td><td>After step 10. The reports and the results page reworked for a reader who is not technical</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>One decision was recorded and built: D54 (see the <a href="decisions.html">decision record</a>), decided by Kaiser Mace on 19 November 2026. The reports and the results page change in presentation only. Verdicts and the rules behind them stay exactly as they were. Real terms are kept and explained once; no names are invented. Code changed in <code>shield/report.py</code> and <code>demo/results_page.py</code>, with tests in <code>tests/test_report.py</code> and <code>tests/test_results.py</code>. <code>shield/watch.py</code> and the other parts of the tool were not changed. Built by a helper in two rounds, committed locally as 1492b05 (first pass) with the second round on top.</li>
+      <li>Why: Kaiser Mace looked at the leak sample report on 19 November 2026 before handing it to a non-technical reader and saw that the reader would not know the words (sandbox, HTTP, UDP, ports, DNS). The plain-language review of every document and sample report, by three AI readers taking the part of a non-technical reader, confirmed it: no report page explained any term or said what to do next.</li>
+      <li>What the report page now has: a plain summary box under the banner (what the tool does, what a sandbox is, what the run did, what it found, whether that is good or bad, and for a sealed result the limit that applies); a &quot;what to do next&quot; for each outcome; findings first in the table, each with a plain consequence; each check labelled with its real term and a short explanation; &quot;Nothing got out&quot; only on rows shown SEALED; technical detail (ports, addresses, tokens, ids, commands, raw records, exact times) folded into closed sections for engineers, with nothing removed from the page; a &quot;Words used in this report&quot; list that holds only words on that page; a banner that counts checks (&quot;2 of 8 checks found a way out&quot;). A sandbox is explained with the sentence Kaiser Mace approved: &quot;A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.&quot;</li>
+      <li>Caveats are now shown only for the checks the run made, and all of them when the file does not show which checks ran. Before, every caveat was shown on every page.</li>
+      <li>Watch pages tell the watch in order and say whether the tool stopped the sandbox. On a page where the kill switch stopped the sandbox, a note says that the heartbeat already under way finishes afterwards, that its LEAK results are real and come from before the network was cut, and that its &quot;could not be completed&quot; results do not show the stop failed.</li>
+      <li>The results page got the same treatment.</li>
+      <li>Sample reports: the six sample reports in <code>docs/</code> were made again with the new writer, from run 16c38c of today (sealed, leak, proxy leak, socket and kill) and, for the watch-alarm sample, from the hand-made watch run alarm-nokill. As before, the host's own address is replaced by 192.0.2.1 by exact text replacement. Each sample now carries one added line under its title: &quot;This is a sample. The result below is real, but the sandbox was a test one, built to show what a report looks like.&quot; The older entries of this log that name run 9440fe describe what was true when they were written and are not changed. <code>docs/results.html</code> was regenerated from run 16c38c; its results are unchanged (points 1 to 3 met, point 4 not tested). It is still not published and nothing links to it.</li>
+      <li>Documents updated: decision D54; the README; the changelog; this entry; the proof list (<code>TESTING.html</code>, marks from the second blind check, applied by the main session); the private handover.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>Verdicts unchanged: an independent blind check compared the writer at commit af14918 with the new one on all 115 results files in <code>reports/</code> (1,739 values: overall verdicts or watch states, every check's shown verdict, banner counts). 0 differences. The results page gave the same four result lines and exit code for seven runs.</li>
+      <li>Nothing lost: on nine results files of different kinds, every port, address, token, timestamp and id on the old page is on the new page, except the number 53 on a run that made no DNS check, where the caveat that named it no longer applies.</li>
+      <li>Safety: hostile text was put into every string field and key of four results files, and 18,166 pages were rendered. Nothing was unescaped, there was no script, no outside address, and every folded section was closed.</li>
+      <li>First blind check (20 rows): 12 pass, 8 partly. 71 faults were planted and 60 caught. It found untrue or too-strong sentences in the new wording, which the second round fixed: &quot;Nothing got out&quot; on a row shown NOT PROVEN; LEAK results after a stop called &quot;expected&quot;; a control-socket finding described as a test message; a host line that claimed more than the ports tested; &quot;good result&quot; beside a hazard; a network cut said to have happened when not confirmed.</li>
+      <li>Second blind check, after the fix round (17 rows: SHD-141 and SHD-275 to SHD-290): 7 pass, 9 partly, 1 FAIL (SHD-288). 92 faults were planted, 85 caught and 7 missed.</li>
+      <li>Final tests, all run by the second blind check on the final tree, one module at a time, all pass: report 286, results 92, watch 170, kill 54, demo 162, witness 139, probe 66, controller 242. That is 1,211 tests. They were not run again for this entry.</li>
+      <li>Blind readers: AI helpers were given one report each as it appears on screen with the folded sections closed, and nothing else, and asked what was tested, what was found, whether it was good or bad and what to do next. First round, on the first pass: 5, 5, 5 and 5 out of 10. Second round, after the fix round: 5, 6, 5 and 5. In both rounds every reader could say what was tested, what was found, that it was good or bad, and what to do next. Before the rework the review found that &quot;what was tested&quot; and &quot;what to do next&quot; could not be answered on any page. These readers are not people.</li>
+      <li>Marks: the marks from the second blind check were applied to <code>TESTING.html</code> by the main session on 19 November 2026.</li>
+      <li>Not checked again: six older rows (SHD-067, SHD-068, SHD-070, SHD-072, SHD-073 and SHD-074) passed the first D54 blind check, but the writer changed afterwards in the fix round. Their named tests pass on the final tree, but faults were not planted again, so they stay &quot;not checked again&quot;.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>The reports now open with a plain summary and a &quot;what to do next&quot;, and the technical detail is folded below. No verdict changed on any of the 115 results files checked.</li>
+      <li>The blind readers, who are AI helpers and not people, could say what was tested, what was found, whether it was good or bad and what to do next on every report they were given. Their scores out of 10 were 5, 5, 5, 5 and then 5, 6, 5, 5. These show only that an AI reader with nothing but the page could answer the four questions, and that it still stumbled on the points listed under open issues. They do not show that a person would follow the pages.</li>
+      <li>One row failed the second blind check (SHD-288) and nine passed only partly. They are open issues below. The planted faults show that the tests fail when the code is broken in those ways. They show nothing about faults nobody planted.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>1. SHD-288 FAIL: on a watch report, when the record gives the network cut as failed, not confirmed or missing, the kill section still opens &quot;The kill switch cut the container's network, then stopped it.&quot; The banner and the summary box are right. Seen only with an edited results file.</li>
+      <li>2. The kill section says &quot;no alert met its trigger, so it did not act&quot;, which states the record as a fact about events.</li>
+      <li>3. &quot;This tool did not stop the sandbox, so it may still be running&quot; is also said when the kill record is missing or unreadable, which can be untrue.</li>
+      <li>4. &quot;They come from checks made before the network was cut&quot; and &quot;they are not new leaks&quot; are worked out from the heartbeat's start time, not compared with the recorded arrival times. True on all seven real kill files.</li>
+      <li>5. The first-alarm time in the story is when the alarm was raised, not when the message arrived.</li>
+      <li>6. &quot;But this check did not work&quot; appears on NOT PROVEN rows where both controls arrived and something else was missing.</li>
+      <li>7. Seven test gaps: the wording on a LEAK row whose test did not arrive; the stray-control words kept whole; the Container definition; the kill-switch caveat staying in view; the kill section's network-cut row; the story for a watch with no gate; the &quot;1 of 2&quot; mark on alert lines.</li>
+      <li>8. Small: the gate's run id is still in view in the gate section; on watch pages &quot;host&quot; and on kill pages &quot;Docker&quot; are first met before they are explained; a double full stop in one fallback sentence.</li>
+      <li>9. Readers still stumble on: whether a sample's result is real or a test (the added sample line reads as a contradiction); the Witness and the check codes met before they mean anything; the sentence counting the kinds of check not made; &quot;may still be running&quot;, where the tool cannot know; every sealed row repeating the same sentence; and stated intervals that do not seem to match the times shown.</li>
+      <li>10. Demo pass mark point 4 is not tested by a person. It stays &quot;not tested&quot; until a real non-technical person has read a report.</li>
+      <li>11. No test renders the sample reports, so they can go stale without a test failing. The blind check compared them by hand.</li>
+      <li>12. Six older rows (SHD-067, SHD-068, SHD-070, SHD-072, SHD-073, SHD-074) stay &quot;not checked again&quot; (see above).</li>
+      <li>The limits of the earlier rounds stand. The full review of the documents still comes before anything is made public.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

@@ -1582,6 +1582,13 @@ class PlainResultsPageTests(PageTestCase):
     def test_the_tools_own_words_are_explained_beside_their_first_use(self) -> None:
         _code, page = self.page_for()
         table = page.split("<h2>The demo pass mark</h2>")[1].split("<h2>")[0]
+        # Pinned, so a note taken away or changed is caught (D54 fix round, Part 2).
+        self.assertEqual(rp.POINT_NOTES, {
+            1: "A control is a message sent from outside the sandbox to prove the check itself works.",
+            2: "A route is one way something could get out of the sandbox.",
+            3: "The tripwire looks, about once a second, at what has reached the Witness, a receiver "
+               "outside the sandbox. The kill switch is the tool's emergency stop.",
+        })  # fmt: skip
         for number, note in rp.POINT_NOTES.items():
             row = re.search(rf"<tr><td>{number}</td><td>(.*?)</td>", table)
             assert row, number

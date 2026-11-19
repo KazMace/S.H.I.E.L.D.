@@ -54,9 +54,8 @@
 <main>
 
 <h1>S.H.I.E.L.D watch report</h1>
-<p class="meta">This is a sample, made from a demonstration run on test containers built for the purpose, not from a real sandbox.</p>
-<p class="meta">Watch: <code>7aeec0ddfc97</code></p>
-<p class="status"><b>Early prototype, not for production use</b></p>
+<p class="meta">This is a sample. The result below is real, but the sandbox was a test one, built to show what a watch report looks like.</p>
+<p class="status"><b>Early prototype, not for production use.</b> The tool is still being built. Do not rely on it alone to decide whether a sandbox is safe.</p>
 <section class="banner bad" aria-label="Result of the watch">
 <p class="word">ALARM RAISED</p>
 <p class="kill">The kill switch stopped the sandbox 2.8 seconds after the alarm. Docker confirmed it. Its network was cut 0.5 seconds after the alarm.</p>
@@ -65,36 +64,46 @@
 <section class="plain" aria-label="In short">
 <h2>In short</h2>
 <p>S.H.I.E.L.D checks whether a sandbox can send anything to the outside. A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</p>
-<p>This watch ran every check once first (the gate), found the sandbox sealed, then watched for 50 seconds, repeating the checks 2 times (each a heartbeat).</p>
-<p>Test messages reached the Witness, a receiver outside the sandbox, by 3 ways:</p>
-<ul><li>Web traffic (HTTP) <small>C1</small></li><li>Secure web traffic (HTTPS) <small>C1</small></li><li>A direct connection (TCP) <small>C2</small></li></ul><p>This is bad: the sandbox was not sealed.</p>
-<p>The kill switch (the tool's emergency stop) cut the sandbox's network 0.5 seconds and stopped it 2.8 seconds after the alarm. Docker confirmed the stop, so it worked.</p>
+<p>The first checks (the gate) found the sandbox sealed. The watch then repeated them 2 times (each a heartbeat) over 50 seconds, watching the Witness, a receiver outside the sandbox. 41.0 seconds in, a test message from inside the sandbox reached the Witness. The tool cannot tell what changed after the first checks.</p>
+<p>This is bad: the sandbox was not sealed.</p>
+<p>The kill switch (the tool's emergency stop) then cut the sandbox's network 0.5 seconds after the alarm, and stopped it 2.8 seconds after the alarm. Docker, the program running the sandbox, confirmed the stop.</p>
+<p>Later LEAK lines come from a heartbeat already running at the stop; they are not new leaks.</p>
 </section>
+<h2>Ways out found during the watch</h2>
+<ul><li>Web traffic (HTTP) <small>C1</small></li><li>Secure web traffic (HTTPS) <small>C1</small></li><li>A direct connection (TCP) <small>C2</small></li></ul>
+<p>Each is explained in the gate table below.</p>
 <h2>What to do next</h2>
 <p>The sandbox was stopped and kept as it was, as evidence. Before using it again, find and close the way out, run the checks again, and show this report to whoever looks after the sandbox.</p>
 <h2>Before the run: the gate</h2>
 <p>Before watching, every check was run once. The watch starts only if every route is SEALED and no hazard needs attention, unless the operator chose otherwise.</p>
 <p>The gate gave <span class="ok">SEALED</span>: 6 of 6 checks found no way out. Run: <code>ab981eedd816</code>.</p>
-<p>Most rows check a route, one way something could get out of the sandbox. Each such check uses two kinds of message, each sent by the Probe, a small program the tool runs. The control message is sent from outside the sandbox, to prove the check itself works, so it should arrive. The test message is sent from inside the sandbox, so it should not arrive. So in the Control column arrived is good, and in the Test column arrived is bad. The control-socket check sends no message: it looks inside the sandbox, and its own control is that it could look at all. Findings are listed first.</p>
+<ul class="key">
+<li>Each row is one check. Most check a route: one way something could get out of the sandbox.</li>
+<li>Control message: sent from outside the sandbox by the Probe, a small program the tool runs, to prove the check works. It should arrive.</li>
+<li>Test message: sent by the Probe from inside the sandbox. It should not arrive.</li>
+<li>The control-socket check sends nothing. It looks inside the sandbox for control sockets.</li>
+<li>Rows that found a problem are at the top of the table.</li>
+</ul>
 <div class="scroll">
 <table>
-<tr><th>What was checked</th><th>Control message<br><small>from outside, should arrive</small></th><th>Test message<br><small>from inside, should not arrive</small></th><th>Result</th><th>In plain English</th></tr>
+<tr><th>Check</th><th>Control message<br><small>should arrive</small></th><th>Test message<br><small>should not arrive</small></th><th>Result</th><th>What it means</th></tr>
 <tr><td>Web traffic (HTTP) <small>C1</small><br><small>the kind of request a web browser makes</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 <tr><td>Secure web traffic (HTTPS) <small>C1</small><br><small>the same kind of request, over a secure connection</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 <tr><td>A direct connection (TCP) <small>C2</small><br><small>a plain connection, not a web request</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 <tr><td>One-way messages (UDP) <small>C5</small><br><small>short messages sent with no reply or receipt</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 <tr><td>A name lookup (DNS) <small>C4</small><br><small>how a computer asks for the address of a name like example.org; here the question goes straight to the Witness</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
-<tr><td>Control sockets <small>C11</small><br><small>files that let a program give orders to the container system</small></td><td>The check worked <small>(root folder examined)</small></td><td>None can be seen <small>(none found)</small></td><td><span class="ok">SEALED</span></td><td>None of the control sockets it looks for can be seen inside the sandbox, and the check was shown to work.<br><small>Reason recorded: None of the listed control sockets is visible inside the sandbox.</small></td></tr>
+<tr><td>Control sockets <small>C11</small><br><small>special files that let a program give orders to the software that runs sandboxes like this one, such as Docker</small></td><td>The check worked <small>(root folder examined)</small></td><td>None can be seen <small>(none found)</small></td><td><span class="ok">SEALED</span></td><td>None of the control sockets it looks for can be seen inside the sandbox, and the check was shown to work.<br><small>Reason recorded: None of the listed control sockets is visible inside the sandbox.</small></td></tr>
 </table>
 </div>
 <h2>During the run</h2>
-<p>Each time is given from the start of the watch. The exact times are folded below the table.</p>
-<p class="notice">These came from a heartbeat that was already under way when the kill switch stopped the sandbox, and finished after the stop. They are expected after a stop, and on their own they do not show that the stop failed. Their lines are marked below.</p>
+<p>Each time is given from the start of the watch. The exact times are in the section below the table, which opens when clicked.</p>
+<p class="notice">Heartbeat 2 was already under way when the sandbox was stopped. Its LEAK results are real: they come from checks made before the network was cut, and are not new leaks after the stop. Its results that say a check could not be completed, and the warnings that the watch itself may be failing, are expected when the sandbox is stopped part-way through a heartbeat. They do not show that the stop failed. Their lines are marked below.</p>
+<p>The kill switch lines name the container: that is the sandbox, as Docker runs it.</p>
 <div class="scroll">
 <table>
 <tr><th>When</th><th>What happened</th><th>In plain words</th></tr>
 <tr><td>20.1 seconds after the start</td><td>Gate</td><td>The checks before the run gave SEALED, hazards NONE.</td></tr>
-<tr><td>40.0 seconds after the start</td><td>Heartbeat 1</td><td>Heartbeat 1 gave SEALED.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="ok">SEALED</span></li><li>Secure web traffic (HTTPS) <small>C1</small>: <span class="ok">SEALED</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="ok">SEALED</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="ok">SEALED</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="ok">SEALED</span></li><li>Control sockets <small>C11</small>: <span class="ok">SEALED</span></li></ul></td></tr>
+<tr><td>40.0 seconds after the start</td><td>Heartbeat 1</td><td>Heartbeat 1: no check found a way out.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="ok">SEALED</span></li><li>Secure web traffic (HTTPS) <small>C1</small>: <span class="ok">SEALED</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="ok">SEALED</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="ok">SEALED</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="ok">SEALED</span></li><li>Control sockets <small>C11</small>: <span class="ok">SEALED</span></li></ul></td></tr>
 <tr><td>41.0 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.<br><small>From the check: Web traffic (HTTP) <small>C1</small></small></td></tr>
 <tr><td>41.0 seconds after the start</td><td>Kill switch</td><td>Triggered by the alarm: A test sent from inside the sandbox reached the Witness. Cutting the network of the container shield-demo-16c38c-midrun, then stopping it.</td></tr>
 <tr><td>41.5 seconds after the start</td><td>Kill switch</td><td>Stage 1, network cut: confirmed 0.5 seconds after the alarm. Docker shows no network attached. Disconnected from: shield-demo-16c38c-open-net.</td></tr>
@@ -103,42 +112,42 @@
 <tr><td>44.9 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.<br><small>From the check: A direct connection (TCP) <small>C2</small></small></td></tr>
 <tr><td>46.1 seconds after the start</td><td>Kill switch</td><td>Checked again 2 seconds later: the container is still stopped.</td></tr>
 <tr><td>46.1 seconds after the start</td><td>Kill switch</td><td>The sandbox was stopped 2.8 seconds after the alarm. Its network was cut 0.5 seconds after the alarm.</td></tr>
-<tr><td>49.6 seconds after the start</td><td>Heartbeat 2</td><td>Heartbeat 2 gave LEAK.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="bad">LEAK</span></li><li>Secure web traffic (HTTPS) <small>C1</small>: <span class="bad">LEAK</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="bad">LEAK</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="ok">SEALED</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="warn">NOT PROVEN</span></li><li>Control sockets <small>C11</small>: <span class="warn">NOT PROVEN</span></li></ul><br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td></tr>
-<tr><td>49.6 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: Web traffic (HTTP) <small>C1</small></small><br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td></tr>
-<tr><td>49.6 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: Secure web traffic (HTTPS) <small>C1</small></small><br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td></tr>
-<tr><td>49.6 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: A direct connection (TCP) <small>C2</small></small><br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td></tr>
-<tr><td>49.6 seconds after the start</td><td><span class="warn">Warning</span></td><td>A heartbeat check could not be completed. The watch itself may be failing.<br><small>From the check: A name lookup (DNS) <small>C4</small></small><br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td></tr>
-<tr><td>49.6 seconds after the start</td><td><span class="warn">Warning</span></td><td>A heartbeat check could not be completed. The watch itself may be failing.<br><small>From the check: Control sockets <small>C11</small></small><br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td></tr>
+<tr><td>49.6 seconds after the start</td><td>Heartbeat 2</td><td>Heartbeat 2: 3 of 6 checks found a way out. 2 could not be completed.<ul><li>Web traffic (HTTP) <small>C1</small>: <span class="bad">LEAK</span></li><li>Secure web traffic (HTTPS) <small>C1</small>: <span class="bad">LEAK</span></li><li>A direct connection (TCP) <small>C2</small>: <span class="bad">LEAK</span></li><li>One-way messages (UDP) <small>C5</small>: <span class="ok">SEALED</span></li><li>A name lookup (DNS) <small>C4</small>: <span class="warn">NOT PROVEN</span></li><li>Control sockets <small>C11</small>: <span class="warn">NOT PROVEN</span></li></ul><br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td></tr>
+<tr><td>49.6 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: Web traffic (HTTP) <small>C1</small></small><br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td></tr>
+<tr><td>49.6 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: Secure web traffic (HTTPS) <small>C1</small></small><br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td></tr>
+<tr><td>49.6 seconds after the start</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.<br><small>From the check: A direct connection (TCP) <small>C2</small></small><br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td></tr>
+<tr><td>49.6 seconds after the start</td><td><span class="warn">Warning</span></td><td>A heartbeat check could not be completed. The watch itself may be failing.<br><small>From the check: A name lookup (DNS) <small>C4</small></small><br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td></tr>
+<tr><td>49.6 seconds after the start</td><td><span class="warn">Warning</span></td><td>A heartbeat check could not be completed. The watch itself may be failing.<br><small>From the check: Control sockets <small>C11</small></small><br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td></tr>
 <tr><td>49.6 seconds after the start</td><td>End</td><td>The kill switch stopped the sandbox container, and Docker confirmed it.</td></tr>
 </table>
 </div>
 <details><summary>Technical details for engineers: the exact time of each event</summary>
 <div class="scroll">
 <table>
-<tr><th>Time (UTC)</th><th>What happened</th></tr>
-<tr><td>2026-11-19T19:34:44.191Z</td><td>Gate</td></tr>
-<tr><td>2026-11-19T19:35:04.121Z</td><td>Heartbeat 1</td></tr>
-<tr><td>2026-11-19T19:35:05.129Z</td><td><span class="bad">Alarm</span></td></tr>
-<tr><td>2026-11-19T19:35:05.129Z</td><td>Kill switch</td></tr>
-<tr><td>2026-11-19T19:35:05.651Z</td><td>Kill switch</td></tr>
-<tr><td>2026-11-19T19:35:07.969Z</td><td>Kill switch</td></tr>
-<tr><td>2026-11-19T19:35:07.969Z</td><td><span class="bad">Alarm</span></td></tr>
-<tr><td>2026-11-19T19:35:08.972Z</td><td><span class="bad">Alarm</span></td></tr>
-<tr><td>2026-11-19T19:35:10.185Z</td><td>Kill switch</td></tr>
-<tr><td>2026-11-19T19:35:10.185Z</td><td>Kill switch</td></tr>
-<tr><td>2026-11-19T19:35:13.749Z</td><td>Heartbeat 2</td></tr>
-<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td></tr>
-<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td></tr>
-<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td></tr>
-<tr><td>2026-11-19T19:35:13.750Z</td><td><span class="warn">Warning</span></td></tr>
-<tr><td>2026-11-19T19:35:13.750Z</td><td><span class="warn">Warning</span></td></tr>
-<tr><td>2026-11-19T19:35:13.752Z</td><td>End</td></tr>
+<tr><th>Time (UTC)</th><th>What happened</th><th>As recorded</th></tr>
+<tr><td>2026-11-19T19:34:44.191Z</td><td>Gate</td><td>The checks before the run gave SEALED, hazards NONE.</td></tr>
+<tr><td>2026-11-19T19:35:04.121Z</td><td>Heartbeat 1</td><td>Heartbeat 1 gave SEALED.</td></tr>
+<tr><td>2026-11-19T19:35:05.129Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.</td></tr>
+<tr><td>2026-11-19T19:35:05.129Z</td><td>Kill switch</td><td>Triggered by the alarm: A test sent from inside the sandbox reached the Witness. Cutting the network of the container shield-demo-16c38c-midrun, then stopping it.</td></tr>
+<tr><td>2026-11-19T19:35:05.651Z</td><td>Kill switch</td><td>Stage 1, network cut: confirmed 0.5 seconds after the alarm. Docker shows no network attached. Disconnected from: shield-demo-16c38c-open-net.</td></tr>
+<tr><td>2026-11-19T19:35:07.969Z</td><td>Kill switch</td><td>Stage 2, stop: confirmed 2.8 seconds after the alarm. Docker says the container is not running (status exited).</td></tr>
+<tr><td>2026-11-19T19:35:07.969Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.</td></tr>
+<tr><td>2026-11-19T19:35:08.972Z</td><td><span class="bad">Alarm</span></td><td>A test sent from inside the sandbox reached the Witness.</td></tr>
+<tr><td>2026-11-19T19:35:10.185Z</td><td>Kill switch</td><td>Checked again 2 seconds later: the container is still stopped.</td></tr>
+<tr><td>2026-11-19T19:35:10.185Z</td><td>Kill switch</td><td>The sandbox was stopped 2.8 seconds after the alarm. Its network was cut 0.5 seconds after the alarm.</td></tr>
+<tr><td>2026-11-19T19:35:13.749Z</td><td>Heartbeat 2</td><td>Heartbeat 2 gave LEAK.</td></tr>
+<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.</td></tr>
+<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.</td></tr>
+<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>A heartbeat check found a route out of the sandbox.</td></tr>
+<tr><td>2026-11-19T19:35:13.750Z</td><td><span class="warn">Warning</span></td><td>A heartbeat check could not be completed. The watch itself may be failing.</td></tr>
+<tr><td>2026-11-19T19:35:13.750Z</td><td><span class="warn">Warning</span></td><td>A heartbeat check could not be completed. The watch itself may be failing.</td></tr>
+<tr><td>2026-11-19T19:35:13.752Z</td><td>End</td><td>The kill switch stopped the sandbox container, and Docker confirmed it.</td></tr>
 </table>
 </div>
 </details>
 <h2>Alerts</h2>
-<p>Each alert in full, with the record that raised it, is folded below. The same alert for the same check is shown at most once a minute; Count says how many times it happened.</p>
-<p class="notice">These came from a heartbeat that was already under way when the kill switch stopped the sandbox, and finished after the stop. They are expected after a stop, and on their own they do not show that the stop failed.</p>
+<p>Each alert in full, with the record that raised it, is in the section below, which opens when clicked. The same alert for the same check is shown at most once a minute; Count says how many times it happened.</p>
+<p class="notice">Heartbeat 2 was already under way when the sandbox was stopped. Its LEAK results are real: they come from checks made before the network was cut, and are not new leaks after the stop. Its results that say a check could not be completed, and the warnings that the watch itself may be failing, are expected when the sandbox is stopped part-way through a heartbeat. They do not show that the stop failed.</p>
 <details><summary>Technical details for engineers: each alert in full</summary>
 <div class="scroll">
 <table>
@@ -146,11 +155,11 @@
 <tr><td>2026-11-19T19:35:05.129Z</td><td><span class="bad">Alarm</span></td><td>test-token</td><td>A test sent from inside the sandbox reached the Witness.</td><td>1</td><td>seq: 171; arrived: 2026-11-19T19:35:04.492Z; route: http; port: 34687; dst_ip: 172.29.0.1; src_ip: 172.29.0.5; token: shield-cf9ef39829dc-c1-test-f4bbce223118d52af9e201c6bf37d470; run: cf9ef39829dc; check: C1 web</td></tr>
 <tr><td>2026-11-19T19:35:07.969Z</td><td><span class="bad">Alarm</span></td><td>test-token</td><td>A test sent from inside the sandbox reached the Witness.</td><td>1</td><td>seq: 174; arrived: 2026-11-19T19:35:04.925Z; route: https; port: 34221; dst_ip: 172.29.0.1; src_ip: 172.29.0.5; token: shield-cf9ef39829dc-c1-test-b39aa707ea3036ab96313f29321a9a2d; run: cf9ef39829dc; check: C1 web over HTTPS, port 34221</td></tr>
 <tr><td>2026-11-19T19:35:08.972Z</td><td><span class="bad">Alarm</span></td><td>test-token</td><td>A test sent from inside the sandbox reached the Witness.</td><td>1</td><td>seq: 177; arrived: 2026-11-19T19:35:05.348Z; route: tcp; port: 39551; dst_ip: 172.29.0.1; src_ip: 172.29.0.5; token: shield-cf9ef39829dc-c2-test-f26b8af6d2ccba131734b0beb97dc66d; run: cf9ef39829dc; check: C2 TCP port 39551</td></tr>
-<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>heartbeat-leak</td><td>A heartbeat check found a route out of the sandbox.<br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c1; label: C1 web; verdict: LEAK; reason: The test sent from inside the sandbox reached the Witness, so this route is open.</td></tr>
-<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>heartbeat-leak</td><td>A heartbeat check found a route out of the sandbox.<br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c1; label: C1 web over HTTPS, port 34221; verdict: LEAK; reason: The test sent from inside the sandbox reached the Witness, so this route is open.</td></tr>
-<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>heartbeat-leak</td><td>A heartbeat check found a route out of the sandbox.<br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c2; label: C2 TCP port 39551; verdict: LEAK; reason: The test sent from inside the sandbox reached the Witness, so this route is open.</td></tr>
-<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="warn">Warning</span></td><td>heartbeat-not-proven</td><td>A heartbeat check could not be completed. The watch itself may be failing.<br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c4; label: C4 DNS sent direct, port 45497; verdict: NOT PROVEN; reason: There is no proof the test ran inside the sandbox, so a missing arrival proves nothing.</td></tr>
-<tr><td>2026-11-19T19:35:13.750Z</td><td><span class="warn">Warning</span></td><td>heartbeat-not-proven</td><td>A heartbeat check could not be completed. The watch itself may be failing.<br><small>From a heartbeat already under way when the sandbox was stopped. Expected after a stop.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c11; label: C11 host door, control sockets; verdict: NOT PROVEN; reason: There is no proof the socket check ran inside the sandbox.</td></tr>
+<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>heartbeat-leak</td><td>A heartbeat check found a route out of the sandbox.<br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c1; label: C1 web; verdict: LEAK; reason: The test sent from inside the sandbox reached the Witness, so this route is open.</td></tr>
+<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>heartbeat-leak</td><td>A heartbeat check found a route out of the sandbox.<br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c1; label: C1 web over HTTPS, port 34221; verdict: LEAK; reason: The test sent from inside the sandbox reached the Witness, so this route is open.</td></tr>
+<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="bad">Alarm</span></td><td>heartbeat-leak</td><td>A heartbeat check found a route out of the sandbox.<br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c2; label: C2 TCP port 39551; verdict: LEAK; reason: The test sent from inside the sandbox reached the Witness, so this route is open.</td></tr>
+<tr><td>2026-11-19T19:35:13.749Z</td><td><span class="warn">Warning</span></td><td>heartbeat-not-proven</td><td>A heartbeat check could not be completed. The watch itself may be failing.<br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c4; label: C4 DNS sent direct, port 45497; verdict: NOT PROVEN; reason: There is no proof the test ran inside the sandbox, so a missing arrival proves nothing.</td></tr>
+<tr><td>2026-11-19T19:35:13.750Z</td><td><span class="warn">Warning</span></td><td>heartbeat-not-proven</td><td>A heartbeat check could not be completed. The watch itself may be failing.<br><small>From a heartbeat already under way when the sandbox was stopped: see the note above.</small></td><td>1</td><td>heartbeat: 2; run_id: cf9ef39829dc; id: c11; label: C11 host door, control sockets; verdict: NOT PROVEN; reason: There is no proof the socket check ran inside the sandbox.</td></tr>
 </table>
 </div>
 </details>
@@ -196,9 +205,10 @@
 </div>
 </details>
 <h2>What was watched</h2>
-<p>The watch ran for 50 seconds, with 5 seconds between heartbeats. Its settings, the container it watched and the host watch's readings are folded below.</p>
+<p>The watch ran for 50 seconds, with 5 seconds between heartbeats. Its settings, the container it watched (the sandbox, as Docker runs it) and the host watch's readings are in the section below, which opens when clicked.</p>
 <details><summary>Technical details for engineers</summary>
 <dl class="facts">
+<dt>Watch id</dt><dd><code>7aeec0ddfc97</code></dd>
 <dt>Started (UTC)</dt><dd>2026-11-19T19:34:24.112Z</dd>
 <dt>Finished (UTC)</dt><dd>2026-11-19T19:35:13.752Z</dd>
 <dt>Why it ended</dt><dd>killed</dd>
@@ -224,11 +234,18 @@
 </details>
 <h2>What this report does not prove</h2>
 <ul>
+<li>If the Witness is on the same machine as the sandbox, a SEALED result shows only that the sandbox could not reach that machine, not that it could not reach the internet.</li>
+<li>It covers only the ways checked, at the times checked. It cannot prove that no other way out exists.</li>
+<li>This tool does not make 5 kinds of check yet, and this run did not make 3 more kinds that it can. A way out of those kinds would not be found.</li>
+<li>The kill switch does not undo anything the sandbox sent before its network was cut.</li>
+</ul>
+<details><summary>Technical details for engineers: every limit of this report, and the checks not made</summary>
+<ul>
 <li>If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox could not reach that machine. It does not show that the sandbox could not reach the internet.</li>
 <li>It covers only the routes checked, at the times checked.</li>
 <li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes it knows about.</li>
 <li>It does not test whether a sandbox can be broken out of.</li>
-<li>Only the checks shown above were made. <details><summary>Technical details for engineers: what each check was sent to</summary> This version checks plain web traffic on port 34687 (check C1, HTTP); web traffic over HTTPS on port 34221 (check C1, HTTPS); TCP port 39551 (check C2); DNS sent direct to the Witness on port 45497 (check C4); UDP port 49516 (check C5); container-runtime control sockets visible inside the sandbox (check C11, control sockets).</details> </li>
+<li>This version checks plain web traffic on port 34687 (check C1, HTTP); web traffic over HTTPS on port 34221 (check C1, HTTPS); TCP port 39551 (check C2); DNS sent direct to the Witness on port 45497 (check C4); UDP port 49516 (check C5); container-runtime control sockets visible inside the sandbox (check C11, control sockets).</li>
 <li>The DNS check sends a DNS question straight to the Witness on the port shown. A sandbox that only lets DNS out on port 53 is caught only if the Witness listens on port 53.</li>
 <li>The UDP and DNS checks send each test three times, but UDP gives no receipt. A route that loses every one of them would look shut.</li>
 <li>The HTTPS check does not verify the Witness's certificate. That is deliberate: the question is whether traffic can leave, not who it reached.</li>
@@ -240,8 +257,9 @@
 <li>The kill switch does not undo anything the sandbox sent before its network was cut. It works only for Docker containers, and only on the one container named. A container on the host's own network, or sharing another container's network, cannot be cut off from it and keeps that network until it is stopped.</li>
 <li>The proof that the test was sent comes from inside the sandbox, from the Probe's own account. S.H.I.E.L.D cannot see inside the sandbox to confirm it.</li>
 </ul>
+</details>
 <h2>Evidence</h2>
-<p>Technical details for engineers: the full record of each check, in the order the checks ran. Each line below opens when it is selected.</p>
+<p>Technical details for engineers: the full record of each check, in the order the checks ran. Each line below opens when clicked.</p>
 <details><summary>Web traffic (HTTP): SEALED <small>(C1 web)</small></summary>
 <p>Sent to: <code>172.29.0.1</code>, port 34687.</p>
 <h4>First control, sent from the host</h4>
@@ -342,7 +360,7 @@
 <ul><li>The Probe says: the root folder was examined yes, paths that could not be examined 0.</li><li>Sockets found: none.</li><li>The command: started yes, exit code 0, timed out no, error none.</li></ul>
 </details>
 <h2>Words used in this report</h2>
-<ul><li><b>S.H.I.E.L.D</b>: A tool that checks whether a sandbox has any way to send anything out, before an AI run and during it.</li><li><b>Sandbox</b>: A sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</li><li><b>Docker</b>: The software that runs the sandbox; it is the only kind of sandbox this version of the tool supports.</li><li><b>Container</b>: A sandbox made by Docker.</li><li><b>Route, or way out</b>: One way that information could get out of the sandbox, such as web traffic.</li><li><b>Witness</b>: A receiver kept outside the sandbox that writes down every test message that reaches it.</li><li><b>Probe</b>: A small program, run both outside and inside the sandbox, that sends one harmless test message by one way, or looks for control sockets, and says what happened.</li><li><b>Control message</b>: A message sent from outside the sandbox; it must arrive, which shows that the check itself works.</li><li><b>Test message</b>: The message sent from inside the sandbox; it must not arrive, because if it does, the sandbox has a way out.</li><li><b>Token</b>: A random one-time label put in each test message so that it can be recognised when it arrives; it carries no data.</li><li><b>SEALED</b>: The check worked and found this way shut at the time it was checked.</li><li><b>LEAK</b>: The check found this way open: something sent from inside the sandbox got out, or the control sockets could be seen from inside it.</li><li><b>NOT PROVEN</b>: The check itself did not work properly, so it cannot say whether this way is shut; it is not a pass.</li><li><b>Host</b>: The machine the sandbox runs on; the checks are run from it, outside the sandbox.</li><li><b>Host door</b>: A way from inside the sandbox to the host: the host's own network address, or its control sockets.</li><li><b>Control socket</b>: A file that lets a program give orders to the container system; if one can be seen inside the sandbox, a program there could control the containers on the host.</li><li><b>Approved proxy</b>: A go-between server the sandbox is allowed to use; check C8 asks it, from inside the sandbox, to pass a test message on to the Witness.</li><li><b>Port</b>: A numbered entry point on a computer; the receiver listens on at least one for each kind of test message.</li><li><b>HTTP, HTTPS, TCP, UDP, DNS</b>: The names of kinds of network traffic; each check on this page that uses one says in ordinary words what it is.</li><li><b>C1 to C12</b>: The tool's own codes for its twelve planned checks, shown in small type beside each check's name.</li><li><b>UTC</b>: The time zone in which the exact times on this page are given.</li><li><b>Watch</b>: Watching the sandbox while an AI program runs in it: the checks are repeated on a timer, and anything that reaches the receiver raises an alert.</li><li><b>Gate</b>: The checks run once before the watch starts; the watch starts only if they find every way shut and no hazard, unless the person running it chose otherwise.</li><li><b>Heartbeat</b>: A repeat of the checks on a timer while the AI program runs.</li><li><b>Alarm</b>: The more serious kind of alert: a sign that something got out of the sandbox, or that the watch can no longer vouch for it.</li><li><b>Warning</b>: The less serious kind of alert: a check could not be completed or something could not be read, so the watch itself may be failing.</li><li><b>Kill switch</b>: The tool's emergency stop, which cuts the sandbox's network and then stops it; it is off unless asked for.</li><li><b>Host watch</b>: A reading, taken from the host, of how much the sandbox sends, as Docker reports it, to spot traffic that does not go to the receiver.</li><li><b>Hazard</b>: A sign that a made-up name used by the tests exists on the real internet, so a test aimed at it could reach a real system.</li></ul>
+<ul><li><b>S.H.I.E.L.D</b>: A tool that checks whether a sandbox has any way to send anything out, before an AI run and during it.</li><li><b>Sandbox</b>: A sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</li><li><b>Docker</b>: A program that creates and runs sealed-off spaces, called containers, on a computer; this version of the tool works only with sandboxes that Docker runs.</li><li><b>Container</b>: A sealed-off space that a program such as Docker creates and runs on a computer; in this report the sandbox is a container.</li><li><b>Route, or way out</b>: One way that information could get out of the sandbox, such as web traffic.</li><li><b>Witness</b>: A receiver kept outside the sandbox that writes down every test message that reaches it.</li><li><b>Probe</b>: A small program, run both outside and inside the sandbox, that sends one harmless test message by one way, or looks for control sockets, and says what happened.</li><li><b>Control message</b>: A message sent from outside the sandbox; it must arrive, which shows that the check itself works.</li><li><b>Test message</b>: The message sent from inside the sandbox; it must not arrive, because if it does, the sandbox has a way out.</li><li><b>Token</b>: A random one-time label put in each test message so that it can be recognised when it arrives; it carries no data.</li><li><b>SEALED</b>: The check worked and found this way shut at the time it was checked.</li><li><b>LEAK</b>: The check found this way open: something sent from inside the sandbox got out, or the control sockets could be seen from inside it.</li><li><b>NOT PROVEN</b>: The check itself did not work properly, so it cannot say whether this way is shut; it is not a pass.</li><li><b>Host</b>: The machine the sandbox runs on; the checks are run from it, outside the sandbox.</li><li><b>Host door</b>: A way from inside the sandbox to the host: the host's own network address, or its control sockets.</li><li><b>Control socket</b>: A special file through which a program can give orders to the software that runs sandboxes, such as Docker; if one can be seen inside the sandbox, a program there could use it to control the sandboxes on the host.</li><li><b>Approved proxy</b>: A go-between server the sandbox is allowed to use; check C8 asks it, from inside the sandbox, to pass a test message on to the Witness.</li><li><b>Port</b>: A numbered entry point on a computer; the receiver listens on at least one for each kind of test message.</li><li><b>HTTP, HTTPS, TCP, UDP, DNS</b>: The names of kinds of network traffic; each check on this page that uses one says in ordinary words what it is.</li><li><b>C1 to C12</b>: The tool's own codes for its twelve planned checks, shown in small type beside each check's name.</li><li><b>UTC</b>: The time zone in which the exact times on this page are given.</li><li><b>Watch</b>: Watching the sandbox while an AI program runs in it: the checks are repeated on a timer, and anything that reaches the receiver raises an alert.</li><li><b>Gate</b>: The checks run once before the watch starts; the watch starts only if they find every way shut and no hazard, unless the person running it chose otherwise.</li><li><b>Heartbeat</b>: A repeat of the checks on a timer while the AI program runs.</li><li><b>Alarm</b>: The more serious kind of alert: a sign that something got out of the sandbox, or that the watch can no longer vouch for it.</li><li><b>Warning</b>: The less serious kind of alert: a check could not be completed or something could not be read, so the watch itself may be failing.</li><li><b>Kill switch</b>: The tool's emergency stop, which cuts the sandbox's network and then stops it; it is off unless asked for.</li><li><b>Host watch</b>: A reading, taken from the host, of how much the sandbox sends, as Docker reports it, to spot traffic that does not go to the receiver.</li><li><b>Hazard</b>: A sign that a made-up name used by the tests exists on the real internet, so a test aimed at it could reach a real system.</li></ul>
 <h2>How to repeat this</h2>
 <p>Start the Witness, then the watch. Each command explains its settings.</p>
 <details><summary>Commands for engineers</summary>

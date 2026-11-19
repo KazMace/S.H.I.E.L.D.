@@ -142,19 +142,20 @@ PLAIN_WAYS = {
                       "reached at its own address", "C11"),
     ("c11", "tcp"): ("The host, by a direct connection (TCP)", "the machine the sandbox runs on, "
                      "reached at its own address", "C11"),
-    ("c11", SOCKETS_ROUTE): ("Control sockets", "files that let a program give orders to the "
-                             "container system", "C11"),
+    ("c11", SOCKETS_ROUTE): ("Control sockets", "special files that let a program give orders to "
+                             "the software that runs sandboxes like this one, such as Docker",
+                             "C11"),
 }  # fmt: skip
 # The rank of each verdict in the table: findings first (D54).
 FINDINGS_ORDER = {LEAK: 0, NOT_PROVEN: 1, SEALED: 2}
 # One line on what a row means, in plain words, put before the reason the file gives (D54).
 CONSEQUENCE_SOCKETS_LEAK = (
-    "A control socket can be seen from inside the sandbox. Whoever can use it can control the "
-    "containers on the host."
+    "A control socket can be seen from inside the sandbox. Whoever can use it can give orders to "
+    "the software that runs the sandboxes on the host, the machine the sandbox runs on."
 )
 CONSEQUENCE_DOOR_LEAK = (
-    "The sandbox can reach the host, the machine it runs on. Anything the host offers on this "
-    "network can be reached from inside the sandbox."
+    "The sandbox reached the host, the machine it runs on, on the port tested. Other things the "
+    "host offers there may be reachable too."
 )
 CONSEQUENCE_PROXY_LEAK = (
     "This way out is open: the approved proxy passed a test message out. A program inside the "
@@ -180,6 +181,7 @@ SANDBOX_SENTENCE = (
 )
 WITNESS_WORDS = "the Witness, a receiver outside the sandbox"
 FOLD_HEADING = "Technical details for engineers"
+IN_SECTION = "in the section below, which opens when clicked"
 # base-uri and form-action do not fall back to default-src, so they are set here (R11).
 CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
 
@@ -633,12 +635,15 @@ def _verdict_span(word: str) -> str:
     return f'<span class="{STYLE_CLASSES[word]}">{word}</span>'
 
 
+STATUS_HTML = (
+    f'<p class="status"><b>{STATUS_LINE}.</b> The tool is still being built. Do not rely on it '
+    "alone to decide whether a sandbox is safe.</p>\n"
+)
+
+
 def _header(results: dict[str, Any]) -> str:
-    return (
-        "<h1>S.H.I.E.L.D report</h1>\n"
-        f'<p class="meta">Run: <code>{_say(results.get("run_id"))}</code></p>\n'
-        f'<p class="status"><b>{STATUS_LINE}</b></p>\n'
-    )
+    """The title and the status line. The run id is with the technical details (D54)."""
+    return "<h1>S.H.I.E.L.D report</h1>\n" + STATUS_HTML
 
 
 def _banner(assessment: Assessment, box: str = "") -> str:
@@ -698,10 +703,10 @@ def way_html(check: Any, mark: str = "") -> str:
     return f"{short}<br><small>{explained}</small>" if explained else short
 
 
-def way_line(check: Any) -> str:
+def way_line(check: Any, mark: str = "") -> str:
     """A check's name and code, then its explanation, on one line, for the summary box."""
     explained = plain_way(check)[1]
-    return f"{way_short(check)}: {explained}" if explained else way_short(check)
+    return f"{way_short(check, mark)}: {explained}" if explained else way_short(check, mark)
 
 
 def _marks(checks: list[Any]) -> list[str]:
@@ -745,22 +750,28 @@ def consequence(check: Any, word: str) -> str:
 
 
 # The arrival words of the table, with plain words put before them (D54). Arrived is good in
-# the Control column and bad in the Test column, so each says which it is.
+# the Control column and bad in the Test column, so each says which it is. "Nothing got out"
+# and "the check worked" are said only on a row shown SEALED: on any other row the same arrival
+# words prove nothing, and the plain words say so.
 CONTROL_PLAIN = {
-    "Arrived both times": "The check worked",
     "First did not arrive": "The check was not shown to work",
     "Second did not arrive": "The check was not shown to work",
     "Did not arrive": "The check did not work",
-    "Root folder examined": "The check worked",
     "Root folder could not be examined": "The check did not work",
+}
+CONTROL_SEALED_PLAIN = {
+    "Arrived both times": "The check worked",
+    "Root folder examined": "The check worked",
 }
 TEST_PLAIN = {
     "Arrived": "Got out",
-    "Did not arrive": "Nothing got out",
-    "None found": "None can be seen",
     STRAY_TEST_WORDS: "Something else got through",
     UNCLEAR_TEST_WORDS: "Cannot tell whether anything got out",
 }
+TEST_SEALED_PLAIN = {"Did not arrive": "Nothing got out", "None found": "None can be seen"}
+# On a row that is not SEALED, what "did not arrive" or "none found" literally shows.
+TEST_UNPROVEN_WORDS = "this check did not work, so that proves nothing"
+TEST_LEAK_WORDS = "the check found a way out for another reason: see what it means"
 
 
 def _with_plain(plain: dict[str, str], technical: str) -> str:
@@ -771,6 +782,21 @@ def _with_plain(plain: dict[str, str], technical: str) -> str:
     if words is None:
         return technical
     return f"{words} <small>({technical[0].lower()}{technical[1:]})</small>"
+
+
+def control_cell(technical: str, word: str) -> str:
+    """The Control column for a row shown as `word`."""
+    plain = {**CONTROL_PLAIN, **CONTROL_SEALED_PLAIN} if word == SEALED else CONTROL_PLAIN
+    return _with_plain(plain, technical)
+
+
+def test_cell(technical: str, word: str) -> str:
+    """The Test column for a row shown as `word`. Only a SEALED row says nothing got out (D54)."""
+    if word == SEALED:
+        return _with_plain({**TEST_PLAIN, **TEST_SEALED_PLAIN}, technical)
+    if technical in TEST_SEALED_PLAIN:
+        return f"{technical}, but {TEST_LEAK_WORDS if word == LEAK else TEST_UNPROVEN_WORDS}"
+    return _with_plain(TEST_PLAIN, technical)
 
 
 def receiver_limit(settings: dict[str, Any]) -> str:
@@ -787,15 +813,11 @@ def receiver_limit(settings: dict[str, Any]) -> str:
             address = ipaddress.ip_address(host.strip().strip("[]"))
         except ValueError:
             address = None
+    covers = "This covers only the ways checked, at the time checked, and only reaching the Witness."
     if address is not None and not address.is_global:
-        return (
-            "The Witness was at an address that is not on the public internet. So this shows the "
-            "sandbox could not reach the Witness, not that it could not reach the internet."
-        )
-    return (
-        "This shows the sandbox could not reach the Witness by the ways checked, at the time "
-        "checked, not that it could not reach anywhere else."
-    )
+        return (f"{covers} The Witness was not on the public internet, so this does not show that "
+                "the sandbox cannot reach the internet.")  # fmt: skip
+    return f"{covers} It does not show that the sandbox cannot reach anywhere else."
 
 
 def _box(paragraphs: list[str]) -> str:
@@ -814,30 +836,39 @@ def _what_the_run_did(checks: list[Any]) -> str:
     if not total:
         return "This run recorded no checks."
     made = f"This run made {total} {_noun(total, 'check', 'checks')}."
-    sending = f"sent a harmless test message from inside the sandbox to {WITNESS_WORDS}"
+    sending = "sent a harmless test message from inside the sandbox to the Witness, a receiver outside it"
+    looked = ("looked inside for control sockets, files that let a program give orders to the "
+              "software running the sandbox")  # fmt: skip
     if not sockets:
         return f"{made} {'It' if total == 1 else 'Each'} {sending}."
     if not sent:
-        return f"{made} {'It' if total == 1 else 'Each'} looked inside the sandbox for control sockets."
-    return f"{made} {sent} {sending}; {sockets} looked inside it for control sockets."
+        return f"{made} {'It' if total == 1 else 'Each'} {looked}."
+    return f"{made} {sent} {sending}; {sockets} {looked}."
 
 
 BOX_EXPLAINED = 2  # Up to this many ways out are explained in the box; more are named only.
 
 
-def _ways_box(checks: list[Any], table: str = "the table below") -> list[str]:
-    """The ways out for the summary box: each name with its code, and its explanation when there
-    are few enough to keep the box short. Otherwise the table explains them (D54)."""
-    if len(checks) <= BOX_EXPLAINED:
-        return [_items([way_line(check) for check in checks])]
-    return [_items([way_short(check) for check in checks]), f"Each is explained in {table}."]
+def _ways_box(found: list[tuple[Any, str]], table: str = "the table below") -> list[str]:
+    """The ways out for the summary box, as (check, mark) pairs: each name with its code and
+    mark, and its explanation when there are few enough to keep the box short. Otherwise the
+    table explains them (D54)."""
+    if len(found) <= BOX_EXPLAINED:
+        return [_items([way_line(check, mark) for check, mark in found])]
+    return [_items([way_short(check, mark) for check, mark in found]), f"Each is explained in {table}."]
 
 
-def run_box(assessment: Assessment, checks: list[Any], settings: dict[str, Any]) -> str:
+HAZARD_IN_BOX = "A made-up name used by the test also needs attention: see the hazard box below."
+
+
+def run_box(assessment: Assessment, checks: list[Any], settings: dict[str, Any],
+            hazards: HazardAssessment | None = None) -> str:  # fmt: skip
     """The plain summary box of a run report (D54): what the tool and a sandbox are, what this
-    run did, what it found, and whether that is good or bad."""
+    run did, what it found, and whether that is good or bad. A hazard that needs attention is
+    said beside the result, and a SEALED result is then not called good."""
     parts = [f"{TOOL_SENTENCE} {SANDBOX_SENTENCE}", _what_the_run_did(checks)]
     total, verdict = assessment.total, assessment.verdict
+    hazard = hazards is not None and hazards.status != NO_HAZARD
     if assessment.problems:
         found = ("The results file is inconsistent or not understood, so do not rely on any result "
                  "in this report. See the warning below.")  # fmt: skip
@@ -845,12 +876,21 @@ def run_box(assessment: Assessment, checks: list[Any], settings: dict[str, Any])
             found += " At least one check says LEAK."
         parts.append(found)
     elif verdict == SEALED:
-        parts.append("Nothing got out, and every check was shown to work. This is a good result. "
-                     + receiver_limit(settings))  # fmt: skip
+        if hazard:
+            parts.append("Nothing got out, and every check was shown to work. But a made-up name "
+                         "used by the test needs attention (see the hazard box below), so this is "
+                         "not a clean result.")  # fmt: skip
+        else:
+            parts.append("Nothing got out, and every check was shown to work. This is a good result "
+                         "for what was checked.")  # fmt: skip
+        parts.append(receiver_limit(settings))
+        hazard = False
     elif verdict == LEAK:
         count = assessment.open
+        marks = _marks(checks)
         parts.append(f"{count} {_noun(count, 'check', 'checks')} found a way out:")
-        parts += _ways_box([check for check in checks if shown_verdict(check)[0] == LEAK])
+        parts += _ways_box([(check, marks[index]) for index, check in enumerate(checks)
+                            if shown_verdict(check)[0] == LEAK])  # fmt: skip
         bad = "This is bad: the sandbox is not sealed."
         if assessment.unfinished:
             left = assessment.unfinished
@@ -860,15 +900,19 @@ def run_box(assessment: Assessment, checks: list[Any], settings: dict[str, Any])
         parts.append(f"{assessment.unfinished} of {total} {_noun(total, 'check', 'checks')} could "
                      "not be completed, so it is not known whether the sandbox is sealed. This is "
                      "not a pass.")  # fmt: skip
+    if hazard:
+        parts.append(HAZARD_IN_BOX)
     return _box(parts)
 
 
 NEXT_SEALED = (
-    "Nothing was found to close. This covers only the ways checked, at the time they were "
-    "checked, so run the checks again before each run and after any change to the sandbox."
+    "Nothing needs doing today for the ways checked. This covers only those ways, at the time "
+    "they were checked, so run the checks again before each run and after any change to the "
+    "sandbox."
 )
 NEXT_LEAK = (
-    "Do not start an AI run in this sandbox. Close the ways out listed above, run the checks "
+    "Do not start an AI run in this sandbox. This report cannot say how to close the ways out "
+    "listed above; the person who set up the sandbox can. Once they are closed, run the checks "
     "again, and show this report to whoever looks after the sandbox."
 )
 NEXT_NOT_PROVEN = (
@@ -967,9 +1011,11 @@ WORDS: tuple[tuple[str, str, str], ...] = (
      "A sealed-off space on a computer where a program, such as an AI agent, is run so that it "
      "cannot reach anything outside it."),
     ("Docker", r"\bDocker\b",
-     "The software that runs the sandbox; it is the only kind of sandbox this version of the tool "
-     "supports."),
-    ("Container", r"(?i)\bcontainers?\b", "A sandbox made by Docker."),
+     "A program that creates and runs sealed-off spaces, called containers, on a computer; this "
+     "version of the tool works only with sandboxes that Docker runs."),
+    ("Container", r"(?i)\bcontainers?\b",
+     "A sealed-off space that a program such as Docker creates and runs on a computer; in this "
+     "report the sandbox is a container."),
     ("Route, or way out", r"(?i)\broutes?\b|\bways? out\b",
      "One way that information could get out of the sandbox, such as web traffic."),
     ("Witness", r"\bWitness\b|(?i:\breceiver\b)",
@@ -1002,8 +1048,9 @@ WORDS: tuple[tuple[str, str, str], ...] = (
      "A way from inside the sandbox to the host: the host's own network address, or its control "
      "sockets."),
     ("Control socket", r"(?i)\bcontrol[- ]sockets?\b",
-     "A file that lets a program give orders to the container system; if one can be seen inside "
-     "the sandbox, a program there could control the containers on the host."),
+     "A special file through which a program can give orders to the software that runs "
+     "sandboxes, such as Docker; if one can be seen inside the sandbox, a program there could use "
+     "it to control the sandboxes on the host."),
     ("Approved proxy", r"(?i)\bprox(?:y|ies)\b|\bgo-between\b",
      "A go-between server the sandbox is allowed to use; check C8 asks it, from inside the "
      "sandbox, to pass a test message on to the Witness."),
@@ -1163,18 +1210,19 @@ def _label(check: dict[str, Any]) -> str:
 
 
 def _key(sockets: bool = False) -> str:
-    """The line above the table: what the two messages are for, and what arrived means (D54)."""
-    text = (
-        "<p>Most rows check a route, one way something could get out of the sandbox. Each such "
-        "check uses two kinds of message, each sent by the Probe, a small program the tool runs. "
-        "The control message is sent from outside the sandbox, to prove the check itself works, "
-        "so it should arrive. The test message is sent from inside the sandbox, so it should not "
-        "arrive. So in the Control column arrived is good, and in the Test column arrived is bad."
-    )
+    """A short list above the table: what a row is, and what the two messages are for (D54)."""
+    lines = [
+        "Each row is one check. Most check a route: one way something could get out of the "
+        "sandbox.",
+        "Control message: sent from outside the sandbox by the Probe, a small program the tool "
+        "runs, to prove the check works. It should arrive.",
+        "Test message: sent by the Probe from inside the sandbox. It should not arrive.",
+    ]
     if sockets:
-        text += (" The control-socket check sends no message: it looks inside the sandbox, and its "
-                 "own control is that it could look at all.")  # fmt: skip
-    return text + " Findings are listed first.</p>\n"
+        lines.append("The control-socket check sends nothing. It looks inside the sandbox for "
+                     "control sockets.")  # fmt: skip
+    lines.append("Rows that found a problem are at the top of the table.")
+    return '<ul class="key">\n' + "".join(f"<li>{line}</li>\n" for line in lines) + "</ul>\n"
 
 
 def _sockets_words(evidence: dict[str, Any]) -> tuple[str, str]:
@@ -1237,17 +1285,17 @@ def _table(checks: list[Any]) -> str:
         if data.get("note"):
             meaning += f'<br><small>Note: {_say(data.get("note"))}</small>'
         rows.append(
-            f"<tr><td>{label}</td><td>{_with_plain(CONTROL_PLAIN, control_text)}</td>"
-            f"<td>{_with_plain(TEST_PLAIN, test_text)}</td><td>{result}</td>"
+            f"<tr><td>{label}</td><td>{control_cell(control_text, word)}</td>"
+            f"<td>{test_cell(test_text, word)}</td><td>{result}</td>"
             f"<td>{meaning}</td></tr>\n"
         )
     if not rows:
         return "<p>No checks are recorded in the results file.</p>\n"
     return (
         '<div class="scroll">\n<table>\n'
-        "<tr><th>What was checked</th><th>Control message<br><small>from outside, should "
-        "arrive</small></th><th>Test message<br><small>from inside, should not arrive</small></th>"
-        "<th>Result</th><th>In plain English</th></tr>\n" + "".join(rows) + "</table>\n</div>\n"
+        "<tr><th>Check</th><th>Control message<br><small>should arrive</small></th>"
+        "<th>Test message<br><small>should not arrive</small></th>"
+        "<th>Result</th><th>What it means</th></tr>\n" + "".join(rows) + "</table>\n</div>\n"
     )
 
 
@@ -1285,6 +1333,7 @@ def _on_off(value: Any) -> str:
 def _tested(results: dict[str, Any]) -> str:
     settings = _dict(results.get("settings"))
     rows = [
+        ("Run id", f'<code>{_say(results.get("run_id"))}</code>'),
         ("Started (UTC)", _say(results.get("started"))),
         ("Finished (UTC)", _say(results.get("finished"))),
         ("Witness address", _say(settings.get("witness_host"))),
@@ -1316,8 +1365,8 @@ def _tested(results: dict[str, Any]) -> str:
     facts = f'<dl class="facts">\n{body}</dl>\n'
     return (
         "<h2>What was tested</h2>\n"
-        f"<p>The checks ran {_duration_words(results)}. When they ran, where the receiver was, and "
-        "how the sandbox was reached are folded below.</p>\n" + _fold(FOLD_HEADING, facts)
+        f"<p>The checks ran {_duration_words(results)}. When they ran, where the Witness was, and "
+        f"how the sandbox was reached are {IN_SECTION}.</p>\n" + _fold(FOLD_HEADING, facts)
     )
 
 
@@ -1468,44 +1517,69 @@ def _does_not_prove(
     sentences = (*WATCH_SENTENCES[:-1], KILL_SENTENCE) if kill_used else WATCH_SENTENCES
     during = list(sentences) if watch else [BEFORE_RUN_SENTENCE]
     listed = _has_hazards(data)
-    unbuilt = _items(_not_checked(checks, listed))
+    missing = _not_checked(checks, listed)
     names = len(data["hazards"]) if listed else 0
     present = _checked_ids(checks)
-    # The most important first (D54). Each check's own caveat is shown only when the run made
-    # that check, so a page never warns about a check it did not make.
-    checked = _checked_sentence(checks, settings, names)
-    if checked.startswith("This version checks"):
-        # Its ports and addresses are folded away (D54); the sentence itself is kept whole.
-        checked = ("Only the checks shown above were made. " + _fold(
-            f"{FOLD_HEADING}: what each check was sent to", checked).replace("\n", " "))  # fmt: skip
+    # Each check's own caveat is shown only when the run made that check (D54). When the file
+    # does not show which checks ran (no checks, or an entry this version cannot place), every
+    # caveat is shown, never none.
+    unknown = not checks or any(_key_of(check) is None for check in checks)
+    door_web = any(_key_of(c) == "c11" and _dict(c).get("route") == "http" for c in checks)
     caveats = [CAVEAT_SAME_MACHINE, CAVEAT_ROUTES_AND_TIMES, CAVEAT_NO_ROUTE, CAVEAT_BREAK_OUT,
-               checked]  # fmt: skip
-    if "c4" in present:
+               _checked_sentence(checks, settings, names)]  # fmt: skip
+    if unknown:
+        caveats.append(CAVEAT_UNKNOWN)
+    if unknown or "c4" in present:
         caveats.append(CAVEAT_PORT_53)
-    if "c4" in present or "c5" in present:
+    if unknown or "c4" in present or "c5" in present:
         caveats.append(CAVEAT_NO_RECEIPT)
-    if "https" in present:
+    if unknown or "https" in present:
         caveats.append(CAVEAT_CERTIFICATE)
-    if "c8" in present:
+    if unknown or "c8" in present:
         caveats.append(CAVEAT_PROXY)
-    web = [name for key, name in (("c1", "web"), ("https", "HTTPS"), ("c8", "proxy")) if key in present]
+    # The web part of C11 is sent to the Witness's web port too, so the limit applies to it.
+    web = [name for name, made in (("web", "c1" in present or door_web), ("HTTPS", "https" in present),
+                                   ("proxy", "c8" in present)) if made or unknown]  # fmt: skip
     if web:
         caveats.append(_port_limit_sentence(web))
-    if "sockets" in _c11_parts(checks):
+    if unknown or "sockets" in _c11_parts(checks):
         caveats.append(CAVEAT_SOCKETS)
-    if listed:
+    if unknown or listed:
         caveats.append(CAVEAT_NAMES)
     caveats.append("The following planned checks were <b>NOT checked</b>, because they are not "
-                   f"built yet or have no result in this results file:{unbuilt}")  # fmt: skip
+                   f"built yet or have no result in this results file:{_items(missing)}")  # fmt: skip
     caveats += during
     caveats.append(CAVEAT_PROBE_ACCOUNT)
+    # The most important, in plain words, stay in view; the full list is for engineers (D54).
+    unbuilt = len(UNBUILT_CHECKS)
+    other = len(missing) - unbuilt
+    not_made = f"This tool does not make {unbuilt} kinds of check yet"
+    if other > 0:
+        not_made += (f", and this run did not make {other} more {_noun(other, 'kind', 'kinds')} "
+                     "that it can")  # fmt: skip
+    plain = [
+        "If the Witness is on the same machine as the sandbox, a SEALED result shows only that the "
+        "sandbox could not reach that machine, not that it could not reach the internet.",
+        "It covers only the ways checked, at the times checked. It cannot prove that no other way "
+        "out exists.",
+        f"{not_made}. A way out of those kinds would not be found.",
+    ]
+    if watch and kill_used:
+        plain.append("The kill switch does not undo anything the sandbox sent before its network "
+                     "was cut.")  # fmt: skip
+    full = "<ul>\n" + "".join(f"<li>{caveat}</li>\n" for caveat in caveats) + "</ul>\n"
     return (
         "<h2>What this report does not prove</h2>\n<ul>\n"
-        + "".join(f"<li>{caveat}</li>\n" for caveat in caveats)
+        + "".join(f"<li>{line}</li>\n" for line in plain)
         + "</ul>\n"
+        + _fold(f"{FOLD_HEADING}: every limit of this report, and the checks not made", full)
     )
 
 
+CAVEAT_UNKNOWN = (
+    "This results file does not show clearly which checks ran, so every limit of every check is "
+    "listed here."
+)
 CAVEAT_SAME_MACHINE = (
     "If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox "
     "could not reach that machine. It does not show that the sandbox could not reach the internet."
@@ -1834,7 +1908,7 @@ def _evidence(checks: list[Any]) -> str:
     return (
         "<h2>Evidence</h2>\n"
         "<p>Technical details for engineers: the full record of each check, in the order the "
-        "checks ran. Each line below opens when it is selected.</p>\n" + body
+        "checks ran. Each line below opens when clicked.</p>\n" + body
     )
 
 
@@ -2056,8 +2130,11 @@ def kill_sentence(kill: KillAssessment, results: dict[str, Any]) -> str:
     if kill.state == KILL_STOPPED and kill.seconds_to_stop is not None:
         sentence = (f"The kill switch stopped the sandbox {kill.seconds_to_stop:.1f} seconds "
                     f"{after}. Docker confirmed it.")  # fmt: skip
-        if kill.seconds_to_cut is not None:
+        cut = _cut_words(results)
+        if cut is None and kill.seconds_to_cut is not None:
             sentence += f" Its network was cut {kill.seconds_to_cut:.1f} seconds {after}."
+        elif cut:
+            sentence += f" {cut}"
         return sentence
     if kill.state == KILL_FAILED:
         return ("The kill switch FAILED to stop the sandbox: Docker says the container is still "
@@ -2075,6 +2152,17 @@ def kill_sentence(kill: KillAssessment, results: dict[str, Any]) -> str:
                 "sandbox was stopped.")  # fmt: skip
     return ("Kill switch: not recorded in this results file, so nothing here shows that the "
             "sandbox was stopped.")  # fmt: skip
+
+
+def _cut_words(results: dict[str, Any]) -> str | None:
+    """None when the record says the network cut was confirmed. Otherwise what it says instead,
+    so a cut time is never taken as a cut (D54)."""
+    cut = _dict(results.get("kill")).get("network_cut")
+    if cut == "confirmed":
+        return None
+    if isinstance(cut, str) and cut:
+        return f"The record gives its network cut as {KILL_STAGE_WORDS.get(cut, escape(cut))}."
+    return "Whether its network was cut is not recorded."
 
 
 @dataclass(frozen=True)
@@ -2291,7 +2379,7 @@ def _watch_banner(assessment: WatchAssessment, results: dict[str, Any]) -> str:
         + f'<p class="sentence">{watch_sentence(assessment, results)}</p>\n'
         + last
         + "</section>\n",
-        watch_box(assessment, results),
+        watch_box(assessment, results, late_heartbeats(results, assessment.kill)),
     ]
     if assessment.problems:
         parts.append(
@@ -2323,97 +2411,145 @@ def _gate_section(gate: Any) -> str:
     )
 
 
-def _gate_labels(results: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """The gate's checks by label, so a heartbeat check or an alert can be named in plain words.
+def _gate_labels(results: dict[str, Any]) -> dict[str, tuple[dict[str, Any], str]]:
+    """The gate's checks by label, each with its mark ("1 of 2") where two are of one kind, so a
+    heartbeat check or an alert can be named, and told apart, in plain words.
 
     The watch keeps only a check's id and label for each heartbeat, and the gate has the
     same checks with their routes. Only for showing a name: no verdict comes from this.
     """
-    found: dict[str, dict[str, Any]] = {}
-    for check in _list(_dict(results.get("gate")).get("checks")):
+    checks = _list(_dict(results.get("gate")).get("checks"))
+    marks = _marks(checks)
+    found: dict[str, tuple[dict[str, Any], str]] = {}
+    for check, mark in zip(checks, marks):
         label = _dict(check).get("label")
         if isinstance(label, str) and label and label not in found:
-            found[label] = check
+            found[label] = (check, mark)
     return found
 
 
-def _named(label: Any, gate: dict[str, dict[str, Any]], fallback: dict[str, Any]) -> str:
-    """A check by its name and code when the gate has a check of that label, else as recorded."""
+def _named(label: Any, gate: dict[str, tuple[dict[str, Any], str]], fallback: dict[str, Any]) -> str:
+    """A check by its name, code and mark when the gate has a check of that label, else as recorded."""
     if isinstance(label, str) and label in gate:
-        return way_short(gate[label])
+        return way_short(*gate[label])
     return _label(fallback)
 
 
-def _named_line(label: Any, gate: dict[str, dict[str, Any]], fallback: dict[str, Any]) -> str:
+def _named_line(label: Any, gate: dict[str, tuple[dict[str, Any], str]],
+                fallback: dict[str, Any]) -> str:  # fmt: skip
     """As _named, with the explanation beside it when the gate has a check of that label."""
     if isinstance(label, str) and label in gate:
-        return way_line(gate[label])
+        return way_line(*gate[label])
     return _label(fallback)
 
 
-def watch_ways(results: dict[str, Any]) -> list[tuple[str, str]]:
-    """Each distinct way out the watch found, in the order it was first seen: (its name and code,
-    the same with its explanation), page-ready HTML.
+def _is_socket_label(label: Any, gate: dict[str, tuple[dict[str, Any], str]], data: dict[str, Any]) -> bool:
+    """Whether a heartbeat check or an alert is the control-socket check, by the gate's check."""
+    if isinstance(label, str) and label in gate:
+        return _is_sockets(gate[label][0])
+    return _is_sockets(data)
+
+
+def watch_ways(results: dict[str, Any]) -> list[tuple[str, str, bool]]:
+    """Each distinct way out the watch found, in the order it was first seen: (its name, code and
+    mark; the same with its explanation; whether it is a control socket), page-ready HTML.
 
     From the gate's LEAK checks, the heartbeats' LEAK checks, and the test tokens and heartbeat
     LEAKs in the alerts list. Only for the summary box: the result of the watch is assess_watch's.
     """
     gate = _gate_labels(results)
-    ways: list[tuple[str, str]] = []
+    ways: list[tuple[str, str, bool]] = []
 
-    def add(label: Any, fallback: dict[str, Any]) -> None:
-        short = _named(label, gate, fallback)
-        if short and short != NOT_RECORDED and short not in [way for way, _ in ways]:
-            ways.append((short, _named_line(label, gate, fallback)))
+    def add(short: str, line: str, socket: bool) -> None:
+        if short and short != NOT_RECORDED and short not in [way[0] for way in ways]:
+            ways.append((short, line, socket))
 
-    for check in _list(_dict(results.get("gate")).get("checks")):
-        if shown_verdict(check)[0] == LEAK and way_short(check) not in [way for way, _ in ways]:
-            ways.append((way_short(check), way_line(check)))
+    gate_checks = _list(_dict(results.get("gate")).get("checks"))
+    for check, mark in zip(gate_checks, _marks(gate_checks)):
+        if shown_verdict(check)[0] == LEAK:
+            add(way_short(check, mark), way_line(check, mark), _is_sockets(check))
     for event in _list(results.get("timeline")):
         if _dict(event).get("kind") == "heartbeat":
             for check in _list(_dict(event).get("checks")):
                 data = _dict(check)
                 if data.get("verdict") == LEAK:
-                    add(data.get("label"), data)
+                    label = data.get("label")
+                    add(_named(label, gate, data), _named_line(label, gate, data),
+                        _is_socket_label(label, gate, data))  # fmt: skip
     for alert in _list(results.get("alerts")):
         data = _dict(alert)
         details = _dict(data.get("details"))
-        if data.get("kind") == "test-token":
-            add(details.get("check"), {"label": details.get("check")})
-        elif data.get("kind") == "heartbeat-leak":
-            add(details.get("label"), {"label": details.get("label")})
+        label = details.get("check") if data.get("kind") == "test-token" else details.get("label")
+        if data.get("kind") in ("test-token", "heartbeat-leak"):
+            fallback = {"label": label}
+            add(_named(label, gate, fallback), _named_line(label, gate, fallback),
+                data.get("kind") != "test-token" and _is_socket_label(label, gate, {}))  # fmt: skip
     return ways
 
 
-def watch_box(assessment: WatchAssessment, results: dict[str, Any]) -> str:
-    """The plain summary box of a watch report (D54): what the tool and a sandbox are, what
-    this watch did, what it found, whether that is good or bad, and what the kill switch did.
-    The gate, a heartbeat, the Witness and the kill switch are each explained here once."""
-    parts = [f"{TOOL_SENTENCE} {SANDBOX_SENTENCE}"]
+FIRST_ALARM_WORDS = {
+    "test-token": "a test message from inside the sandbox reached the Witness",
+    "heartbeat-leak": "a heartbeat found a way out",
+    "control-stray": "a copy of a control message got through, which shows a way out",
+}
+
+
+def _first_alarm(results: dict[str, Any]) -> dict[str, Any] | None:
+    """The earliest alarm on the timeline whose time can be read, or None."""
+    alarms = [_dict(e) for e in _list(results.get("timeline"))
+              if _dict(e).get("kind") == "alert" and _dict(e).get("severity") == "alarm"
+              and _moment(_dict(e).get("time")) is not None]  # fmt: skip
+    return min(alarms, key=lambda e: _moment(e.get("time"))) if alarms else None
+
+
+def _story(assessment: WatchAssessment, results: dict[str, Any], late: set[Any]) -> list[str]:
+    """The watch told in order, from what the file records (D54). Fixed words, counts, times."""
     gate = results.get("gate")
     beats = assessment.heartbeats
-    repeated = (f"watched {_duration_words(results)}, repeating the checks {beats} "
-                f"{_noun(beats, 'time', 'times')} (each a heartbeat).")  # fmt: skip
-    if isinstance(gate, dict) and assess(gate).verdict == SEALED:
-        parts.append(f"This watch ran every check once first (the gate), found the sandbox sealed, "
-                     f"then {repeated}")  # fmt: skip
+    sealed_first = isinstance(gate, dict) and assess(gate).verdict == SEALED
+    if sealed_first:
+        story = ["The first checks (the gate) found the sandbox sealed."]
     elif isinstance(gate, dict):
-        parts.append("This watch ran every check once first (the gate), and it did not find the "
-                     f"sandbox sealed ({BANNER_WORDS[assess(gate).verdict]}). It then {repeated}")  # fmt: skip
+        story = [f"The first checks (the gate) did not find the sandbox sealed "
+                 f"({BANNER_WORDS[assess(gate).verdict]})."]  # fmt: skip
     else:
-        parts.append(f"This watch's first run of every check (the gate) is not recorded. It then "
-                     f"{repeated}")  # fmt: skip
+        story = ["The first checks (the gate) are not recorded."]
+    story.append(f"The watch then repeated them {beats} {_noun(beats, 'time', 'times')} (each a "
+                 f"heartbeat) {_duration_words(results).replace('for ', 'over ', 1)}, watching "
+                 f"{WITNESS_WORDS}.")  # fmt: skip
+    first = _first_alarm(results)
+    if first is not None:
+        when = _plain_since(results.get("started"), first.get("time"))
+        what = FIRST_ALARM_WORDS.get(str(first.get("alert_kind")),
+                                     f"the first alarm was raised: {_say(first.get('message'))}")  # fmt: skip
+        if when != NOT_RECORDED:
+            story.append(f"{when.replace(' after the start', ' in').capitalize()}, {what}.")
+    changed = any(_dict(e).get("kind") == "heartbeat" and _dict(e).get("verdict") == LEAK
+                  for e in _list(results.get("timeline")))  # fmt: skip
+    changed = changed or any(_dict(a).get("kind") == "test-token" for a in _list(results.get("alerts")))
+    if sealed_first and changed:
+        story.append("The tool cannot tell what changed after the first checks.")
+    return story
+
+
+def watch_box(assessment: WatchAssessment, results: dict[str, Any], late: set[Any] | None = None) -> str:
+    """The plain summary box of a watch report (D54): what the tool and a sandbox are, then the
+    watch told in order, what it found, whether that is good or bad, and what the kill switch
+    did. The gate, a heartbeat, the Witness, the kill switch and Docker are each explained here."""
+    late = late or set()
+    parts = [f"{TOOL_SENTENCE} {SANDBOX_SENTENCE}", " ".join(_story(assessment, results, late))]
     state, alarms, warnings = assessment.state, assessment.alarms, assessment.warnings
     if assessment.problems:
         parts.append("The results file is inconsistent or not understood, so do not rely on this "
                      "report. See the warning below.")  # fmt: skip
     elif state == WATCH_ALARM:
         ways = watch_ways(results)
+        sockets = [way for way in ways if way[2]]
+        if sockets:
+            parts.append("A control socket could be seen from inside the sandbox. It is a special "
+                         "file that would let a program there give orders to the software that runs "
+                         "the sandbox.")  # fmt: skip
         if ways:
-            parts.append(f"Test messages reached {WITNESS_WORDS}, by {len(ways)} "
-                         f"{_noun(len(ways), 'way', 'ways')}:")  # fmt: skip
-            parts += ([_items([line for _, line in ways])] if len(ways) <= BOX_EXPLAINED
-                      else [_items([short for short, _ in ways])])  # fmt: skip
             parts.append("This is bad: the sandbox was not sealed.")
         else:
             parts.append(f"It raised {alarms} {_noun(alarms, 'alarm', 'alarms')}: something may have "
@@ -2424,11 +2560,27 @@ def watch_box(assessment: WatchAssessment, results: dict[str, Any]) -> str:
                      f"{_noun(warnings, 'warning', 'warnings')}, so part of the watch may not have "
                      "worked. This is not a clean result.")  # fmt: skip
     else:
-        gate_settings = _dict(_dict(gate).get("settings"))
-        parts.append(f"Nothing was seen getting out to {WITNESS_WORDS}. This is a good result. "
-                     + receiver_limit(gate_settings))  # fmt: skip
-    parts.append(_kill_box_words(assessment.kill, state))
+        gate_settings = _dict(_dict(results.get("gate")).get("settings"))
+        parts.append("Nothing was seen getting out during the watch. This is a good result for what "
+                     "was watched.")  # fmt: skip
+        parts.append(receiver_limit(gate_settings))
+    parts.append(_kill_box_words(assessment.kill, state, results))
+    if late:
+        parts.append(_late_box_words(results, late))
     return _box(parts)
+
+
+def watch_ways_section(assessment: WatchAssessment, results: dict[str, Any]) -> str:
+    """The distinct ways out a watch found, just under the box, when test messages got out (D54).
+    Each is named with its code (and mark), and explained when there are few."""
+    if assessment.problems or assessment.state != WATCH_ALARM:
+        return ""
+    messages = [way for way in watch_ways(results) if not way[2]]
+    if not messages:
+        return ""
+    items = [way[1] if len(messages) <= BOX_EXPLAINED else way[0] for way in messages]
+    tail = "" if len(messages) <= BOX_EXPLAINED else "<p>Each is explained in the gate table below.</p>\n"
+    return "<h2>Ways out found during the watch</h2>\n" + _items(items) + "\n" + tail
 
 
 def _grouped_words(results: dict[str, Any], assessment: WatchAssessment) -> str:
@@ -2445,29 +2597,47 @@ def _grouped_words(results: dict[str, Any], assessment: WatchAssessment) -> str:
             "the same alert for the same check is listed at most once a minute, with a count.</p>\n")  # fmt: skip
 
 
-def _kill_box_words(kill: KillAssessment, state: str) -> str:
-    """What the kill switch did, for the summary box. Built from the kill assessment only."""
+KILL_SWITCH_WORDS = "The kill switch (the tool's emergency stop)"
+DOCKER_WORDS = "Docker, the program running the sandbox,"
+
+
+def _kill_box_words(kill: KillAssessment, state: str, results: dict[str, Any] | None = None) -> str:
+    """What the kill switch did, for the summary box, from the kill assessment and the record's
+    own word for the network cut (D54)."""
+    data = _dict(results)
     after = "after it was triggered by hand" if kill.by_hand else "after the alarm"
-    kill_switch = "The kill switch (the tool's emergency stop)"
     if kill.state == KILL_STOPPED and kill.seconds_to_stop is not None:
-        if kill.seconds_to_cut is not None:
-            did = (f"cut the sandbox's network {kill.seconds_to_cut:.1f} seconds and stopped it "
-                   f"{kill.seconds_to_stop:.1f} seconds {after}")  # fmt: skip
+        stopped = f"stopped the sandbox {kill.seconds_to_stop:.1f} seconds {after}"
+        cut = _cut_words(data)
+        if cut is None and kill.seconds_to_cut is not None:
+            did = (f"then cut the sandbox's network {kill.seconds_to_cut:.1f} seconds {after}, and "
+                   f"stopped it {kill.seconds_to_stop:.1f} seconds {after}.")  # fmt: skip
         else:
-            did = f"stopped the sandbox {kill.seconds_to_stop:.1f} seconds {after}"
-        return f"{kill_switch} {did}. Docker confirmed the stop, so it worked."
+            did = f"then {stopped}. {cut or ''}".strip()
+        return f"{KILL_SWITCH_WORDS} {did} {DOCKER_WORDS} confirmed the stop."
     if kill.state == KILL_FAILED:
-        return f"{kill_switch} could not stop the sandbox. Treat it as still running."
+        return f"{KILL_SWITCH_WORDS} could not stop the sandbox. Treat it as still running."
     if kill.state == KILL_NOT_CONFIRMED:
-        return (f"{kill_switch} acted, but Docker did not confirm that the sandbox stopped. Treat it "
-                "as still running.")  # fmt: skip
+        return (f"{KILL_SWITCH_WORDS} acted, but {DOCKER_WORDS} did not confirm that the sandbox "
+                "stopped. Treat it as still running.")  # fmt: skip
     if state != WATCH_ALARM:
         return ""
+    not_stopped = "This tool did not stop the sandbox, so it may still be running."
     if kill.state == KILL_OFF:
-        return f"{kill_switch} was off, so the sandbox was not stopped."
+        return f"{KILL_SWITCH_WORDS} was off. {not_stopped}"
     if kill.state == KILL_ARMED:
-        return f"{kill_switch} was on, but nothing that sets it off happened, so it did not act."
-    return "Nothing here shows that the sandbox was stopped."
+        return f"{KILL_SWITCH_WORDS} was on, and the record says it was not set off. {not_stopped}"
+    return f"Nothing here shows that the sandbox was stopped. {not_stopped}"
+
+
+def _late_box_words(results: dict[str, Any], late: set[Any]) -> str:
+    """One line for the box when a heartbeat was under way at the stop (D54)."""
+    leaks = any(_beat_counts(e)[0] for e in _late_beats(results, late))
+    if leaks:
+        return ("Later LEAK lines come from a heartbeat already running at the stop; they are not "
+                "new leaks.")  # fmt: skip
+    return ("Later warnings come from a heartbeat already running at the stop; they do not show "
+            "that the stop failed.")  # fmt: skip
 
 
 def watch_next_steps(assessment: WatchAssessment) -> list[str]:
@@ -2483,14 +2653,43 @@ def watch_next_steps(assessment: WatchAssessment) -> list[str]:
         assessment.state, NEXT_WATCH_CLEAR)]
 
 
-LATE_BEAT_SENTENCE = (
-    "These came from a heartbeat that was already under way when the kill switch stopped the "
-    "sandbox, and finished after the stop. They are expected after a stop, and on their own they "
-    "do not show that the stop failed."
-)
 LATE_BEAT_MARK = (
-    "From a heartbeat already under way when the sandbox was stopped. Expected after a stop."
+    "From a heartbeat already under way when the sandbox was stopped: see the note above."
 )
+
+
+def _beat_counts(event: Any) -> tuple[int, int, int]:
+    """(LEAK checks, NOT PROVEN checks, checks) of one heartbeat, as this page shows them."""
+    checks = _list(_dict(event).get("checks"))
+    words = [NOT_PROVEN if _beat_doubted(c) else check_verdict(c)[0] for c in checks]
+    return words.count(LEAK), words.count(NOT_PROVEN), len(checks)
+
+
+def _late_beats(results: dict[str, Any], late: set[Any]) -> list[dict[str, Any]]:
+    return [_dict(e) for e in _list(results.get("timeline"))
+            if _dict(e).get("kind") == "heartbeat" and _dict(e).get("number") in late]  # fmt: skip
+
+
+def late_sentence(results: dict[str, Any], late: set[Any]) -> str:
+    """What a heartbeat under way at the stop means, from what it found (D54). Its LEAK results
+    are real findings, made before the network was cut (or, if the cut was not confirmed, before
+    the stop); its checks that could not be completed are what a stop part-way through gives."""
+    cut = "network was cut" if _cut_words(results) is None else "sandbox was stopped"
+    parts = []
+    for event in _late_beats(results, late):
+        leaks, unproven, _total = _beat_counts(event)
+        text = f"Heartbeat {_say(event.get('number'))} was already under way when the sandbox was stopped."
+        if leaks:
+            text += (f" Its LEAK results are real: they come from checks made before the {cut}, and "
+                     "are not new leaks after the stop.")  # fmt: skip
+        if unproven:
+            text += (" Its results that say a check could not be completed, and the warnings that "
+                     "the watch itself may be failing, are expected when the sandbox is stopped "
+                     "part-way through a heartbeat. They do not show that the stop failed.")  # fmt: skip
+        parts.append(text)
+    return " ".join(parts)
+
+
 LATE_ALERT_KINDS = ("heartbeat-leak", "heartbeat-not-proven")
 
 
@@ -2590,6 +2789,15 @@ def _event_words(data: dict[str, Any], gate: dict[str, dict[str, Any]] | None = 
     to add for a heartbeat already under way when the sandbox was stopped (D54)."""
     gate = gate or {}
     words = _say(data.get("text"))
+    if data.get("kind") == "heartbeat":
+        # Counted from its checks, so a LEAK heartbeat with SEALED lines does not read as a
+        # contradiction (D54). The file's own words are with the exact times.
+        leaks, unproven, total = _beat_counts(data)
+        words = f"Heartbeat {_say(data.get('number'))}: "
+        words += (f"{leaks} of {total} {_noun(total, 'check', 'checks')} found a way out."
+                  if leaks else "no check found a way out.")  # fmt: skip
+        if unproven:
+            words += f" {unproven} could not be completed."
     if data.get("kind") == "alert":
         count = _count(data.get("count"))
         if count is not None and count > 1:
@@ -2621,23 +2829,21 @@ def _event_words(data: dict[str, Any], gate: dict[str, dict[str, Any]] | None = 
     return words
 
 
-def _late_lines(timeline: list[Any], late: set[Any]) -> dict[int, str]:
+def _late_lines(timeline: list[Any], late: set[Any], sources: dict[int, dict[str, Any]]) -> dict[int, str]:
     """The timeline lines that came from a heartbeat under way when the sandbox was stopped:
-    that heartbeat's own line and the heartbeat alerts that follow it, up to the next
-    heartbeat. Each gets a short mark; the full sentence stands above the table (D54)."""
+    that heartbeat's own line, and each heartbeat alert whose own record (its alert in the
+    alerts list, alert_sources) names that heartbeat. A line is never marked for where it stands.
+    Each gets a short mark; the full sentence stands above the table (D54)."""
     lines: dict[int, str] = {}
-    current = None
     for index, event in enumerate(timeline):
         data = _dict(event)
-        if data.get("kind") == "heartbeat":
-            number = data.get("number")
-            current = number if isinstance(number, int) and number in late else None
-            if current is not None:
-                lines[index] = LATE_BEAT_MARK
-        elif current is not None and data.get("kind") == "alert" and (
-            data.get("alert_kind") in LATE_ALERT_KINDS
-        ):
+        number = data.get("number")
+        if data.get("kind") == "heartbeat" and isinstance(number, int) and number in late:
             lines[index] = LATE_BEAT_MARK
+        elif data.get("kind") == "alert" and data.get("alert_kind") in LATE_ALERT_KINDS:
+            beat = _dict(_dict(sources.get(index)).get("details")).get("heartbeat")
+            if isinstance(beat, int) and not isinstance(beat, bool) and beat in late:
+                lines[index] = LATE_BEAT_MARK
     return lines
 
 
@@ -2648,7 +2854,7 @@ def _timeline_section(results: dict[str, Any], late: set[Any] | None = None,
         return "<h2>During the run</h2>\n<p>No events are recorded in the results file.</p>\n"
     gate = _gate_labels(results)
     sources = alert_sources(results)
-    marks = _late_lines(timeline, late or set())
+    marks = _late_lines(timeline, late or set(), sources)
     started = results.get("started")
     rows, times = [], []
     for index, event in enumerate(timeline[:TIMELINE_ROWS]):
@@ -2658,20 +2864,25 @@ def _timeline_section(results: dict[str, Any], late: set[Any] | None = None,
             f"<tr><td>{_plain_since(started, data.get('time'))}</td><td>{what}</td>"
             f"<td>{_event_words(data, gate, sources.get(index), marks.get(index, ''))}</td></tr>\n"
         )
-        times.append(f"<tr><td>{_say(data.get('time'))}</td><td>{what}</td></tr>\n")
+        times.append(f"<tr><td>{_say(data.get('time'))}</td><td>{what}</td>"
+                     f"<td>{_say(data.get('text'))}</td></tr>\n")
     more = ""
     if len(timeline) > TIMELINE_ROWS:
         more = f"<p>{_more(len(timeline) - TIMELINE_ROWS, 'events')}</p>\n"
     exact = (
-        '<div class="scroll">\n<table>\n<tr><th>Time (UTC)</th><th>What happened</th></tr>\n'
+        '<div class="scroll">\n<table>\n<tr><th>Time (UTC)</th><th>What happened</th>'
+        "<th>As recorded</th></tr>\n"
         + "".join(times) + "</table>\n</div>\n"
     )
-    note = (f'<p class="notice">{LATE_BEAT_SENTENCE} Their lines are marked below.</p>\n'
-            if marks else "")  # fmt: skip
+    note = (f'<p class="notice">{late_sentence(results, late or set())} Their lines are marked '
+            "below.</p>\n" if marks else "")  # fmt: skip
+    if any(_dict(e).get("kind") == "kill" for e in timeline):
+        note += ("<p>The kill switch lines name the container: that is the sandbox, as Docker runs "
+                 "it.</p>\n")  # fmt: skip
     return (
         "<h2>During the run</h2>\n"
-        "<p>Each time is given from the start of the watch. The exact times are folded below "
-        "the table.</p>\n"
+        "<p>Each time is given from the start of the watch. The exact times are in the section "
+        "below the table, which opens when clicked.</p>\n"
         + grouped
         + note
         + '<div class="scroll">\n<table>\n'
@@ -2733,10 +2944,10 @@ def _alerts_section(results: dict[str, Any], late: set[Any] | None = None) -> st
         "<tr><th>Time (UTC)</th><th>Severity</th><th>Kind</th><th>Message</th><th>Count</th>"
         "<th>Details</th></tr>\n" + "".join(rows) + "</table>\n</div>\n"
     )
-    note = f'<p class="notice">{LATE_BEAT_SENTENCE}</p>\n' if marked else ""
+    note = f'<p class="notice">{late_sentence(results, late)}</p>\n' if marked else ""
     return (
         "<h2>Alerts</h2>\n"
-        "<p>Each alert in full, with the record that raised it, is folded below. The same alert "
+        f"<p>Each alert in full, with the record that raised it, is {IN_SECTION}. The same alert "
         "for the same check is shown at most once a minute; Count says how many times it "
         "happened.</p>\n"
         + note
@@ -2993,6 +3204,7 @@ def _watched(results: dict[str, Any]) -> str:
     host = _dict(results.get("host_watch"))
     duration = settings.get("duration")
     rows = [
+        ("Watch id", f'<code>{_say(results.get("watch_id"))}</code>'),
         ("Started (UTC)", _say(results.get("started"))),
         ("Finished (UTC)", _say(results.get("finished"))),
         ("Why it ended", _say(results.get("end_reason"))),
@@ -3027,7 +3239,8 @@ def _watched(results: dict[str, Any]) -> str:
     return (
         "<h2>What was watched</h2>\n"
         f"<p>The watch ran {_duration_words(results)}{between}. Its settings, the container it "
-        "watched and the host watch's readings are folded below.</p>\n"
+        "watched (the sandbox, as Docker runs it) and the host watch's readings are "
+        f"{IN_SECTION}.</p>\n"
         + _fold(FOLD_HEADING, f'<dl class="facts">\n{body}</dl>\n')
     )
 
@@ -3056,9 +3269,9 @@ def render_watch_body(results: dict[str, Any], results_file: str | None) -> str:
     late = late_heartbeats(results, assessment.kill)
     main = (
         "<h1>S.H.I.E.L.D watch report</h1>\n"
-        f'<p class="meta">Watch: <code>{_say(results.get("watch_id"))}</code></p>\n'
-        f'<p class="status"><b>{STATUS_LINE}</b></p>\n'
+        + STATUS_HTML
         + _watch_banner(assessment, results)
+        + watch_ways_section(assessment, results)
         + _next_section(watch_next_steps(assessment))
         + _gate_section(results.get("gate"))
         + _timeline_section(results, late, _grouped_words(results, assessment))
@@ -3095,7 +3308,7 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
     settings = _dict(data.get("settings"))
     main = (
         _header(data)
-        + _banner(assessment, run_box(assessment, checks, settings))
+        + _banner(assessment, run_box(assessment, checks, settings, hazards))
         + _hazard_box(hazards)
         + _next_section(run_next_steps(assessment, hazards))
         + _notices(data)

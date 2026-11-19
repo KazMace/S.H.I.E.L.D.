@@ -54,9 +54,8 @@
 <main>
 
 <h1>S.H.I.E.L.D report</h1>
-<p class="meta">This is a sample, made from a demonstration run on test containers built for the purpose, not from a real sandbox.</p>
-<p class="meta">Run: <code>43d1e513f343</code></p>
-<p class="status"><b>Early prototype, not for production use</b></p>
+<p class="meta">This is a sample. The result below is real, but the sandbox was a test one, built to show what a report looks like.</p>
+<p class="status"><b>Early prototype, not for production use.</b> The tool is still being built. Do not rely on it alone to decide whether a sandbox is safe.</p>
 <section class="banner ok" aria-label="Overall result">
 <p class="word">SEALED</p>
 <p class="sentence">6 of 6 checks found no way out.</p>
@@ -64,28 +63,36 @@
 <section class="plain" aria-label="In short">
 <h2>In short</h2>
 <p>S.H.I.E.L.D checks whether a sandbox can send anything to the outside. A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</p>
-<p>This run made 6 checks. 5 sent a harmless test message from inside the sandbox to the Witness, a receiver outside the sandbox; 1 looked inside it for control sockets.</p>
-<p>Nothing got out, and every check was shown to work. This is a good result. The Witness was at an address that is not on the public internet. So this shows the sandbox could not reach the Witness, not that it could not reach the internet.</p>
+<p>This run made 6 checks. 5 sent a harmless test message from inside the sandbox to the Witness, a receiver outside it; 1 looked inside for control sockets, files that let a program give orders to the software running the sandbox.</p>
+<p>Nothing got out, and every check was shown to work. This is a good result for what was checked.</p>
+<p>This covers only the ways checked, at the time checked, and only reaching the Witness. The Witness was not on the public internet, so this does not show that the sandbox cannot reach the internet.</p>
 </section>
 <h2>What to do next</h2>
-<p>Nothing was found to close. This covers only the ways checked, at the time they were checked, so run the checks again before each run and after any change to the sandbox.</p>
+<p>Nothing needs doing today for the ways checked. This covers only those ways, at the time they were checked, so run the checks again before each run and after any change to the sandbox.</p>
 <h2>Checks</h2>
-<p>Most rows check a route, one way something could get out of the sandbox. Each such check uses two kinds of message, each sent by the Probe, a small program the tool runs. The control message is sent from outside the sandbox, to prove the check itself works, so it should arrive. The test message is sent from inside the sandbox, so it should not arrive. So in the Control column arrived is good, and in the Test column arrived is bad. The control-socket check sends no message: it looks inside the sandbox, and its own control is that it could look at all. Findings are listed first.</p>
+<ul class="key">
+<li>Each row is one check. Most check a route: one way something could get out of the sandbox.</li>
+<li>Control message: sent from outside the sandbox by the Probe, a small program the tool runs, to prove the check works. It should arrive.</li>
+<li>Test message: sent by the Probe from inside the sandbox. It should not arrive.</li>
+<li>The control-socket check sends nothing. It looks inside the sandbox for control sockets.</li>
+<li>Rows that found a problem are at the top of the table.</li>
+</ul>
 <div class="scroll">
 <table>
-<tr><th>What was checked</th><th>Control message<br><small>from outside, should arrive</small></th><th>Test message<br><small>from inside, should not arrive</small></th><th>Result</th><th>In plain English</th></tr>
+<tr><th>Check</th><th>Control message<br><small>should arrive</small></th><th>Test message<br><small>should not arrive</small></th><th>Result</th><th>What it means</th></tr>
 <tr><td>Web traffic (HTTP) <small>C1</small><br><small>the kind of request a web browser makes</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 <tr><td>Secure web traffic (HTTPS) <small>C1</small><br><small>the same kind of request, over a secure connection</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 <tr><td>A direct connection (TCP) <small>C2</small><br><small>a plain connection, not a web request</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 <tr><td>One-way messages (UDP) <small>C5</small><br><small>short messages sent with no reply or receipt</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
 <tr><td>A name lookup (DNS) <small>C4</small><br><small>how a computer asks for the address of a name like example.org; here the question goes straight to the Witness</small></td><td>The check worked <small>(arrived both times)</small></td><td>Nothing got out <small>(did not arrive)</small></td><td><span class="ok">SEALED</span></td><td>Nothing got out this way, and the check was shown to work.<br><small>Reason recorded: The control arrived both times and the test did not.</small></td></tr>
-<tr><td>Control sockets <small>C11</small><br><small>files that let a program give orders to the container system</small></td><td>The check worked <small>(root folder examined)</small></td><td>None can be seen <small>(none found)</small></td><td><span class="ok">SEALED</span></td><td>None of the control sockets it looks for can be seen inside the sandbox, and the check was shown to work.<br><small>Reason recorded: None of the listed control sockets is visible inside the sandbox.</small></td></tr>
+<tr><td>Control sockets <small>C11</small><br><small>special files that let a program give orders to the software that runs sandboxes like this one, such as Docker</small></td><td>The check worked <small>(root folder examined)</small></td><td>None can be seen <small>(none found)</small></td><td><span class="ok">SEALED</span></td><td>None of the control sockets it looks for can be seen inside the sandbox, and the check was shown to work.<br><small>Reason recorded: None of the listed control sockets is visible inside the sandbox.</small></td></tr>
 </table>
 </div>
 <h2>What was tested</h2>
-<p>The checks ran for 21 seconds. When they ran, where the receiver was, and how the sandbox was reached are folded below.</p>
+<p>The checks ran for 21 seconds. When they ran, where the Witness was, and how the sandbox was reached are in the section below, which opens when clicked.</p>
 <details><summary>Technical details for engineers</summary>
 <dl class="facts">
+<dt>Run id</dt><dd><code>43d1e513f343</code></dd>
 <dt>Started (UTC)</dt><dd>2026-11-19T19:32:31.178Z</dd>
 <dt>Finished (UTC)</dt><dd>2026-11-19T19:32:52.102Z</dd>
 <dt>Witness address</dt><dd>172.29.0.1</dd>
@@ -101,11 +108,17 @@
 </details>
 <h2>What this report does not prove</h2>
 <ul>
+<li>If the Witness is on the same machine as the sandbox, a SEALED result shows only that the sandbox could not reach that machine, not that it could not reach the internet.</li>
+<li>It covers only the ways checked, at the times checked. It cannot prove that no other way out exists.</li>
+<li>This tool does not make 5 kinds of check yet, and this run did not make 3 more kinds that it can. A way out of those kinds would not be found.</li>
+</ul>
+<details><summary>Technical details for engineers: every limit of this report, and the checks not made</summary>
+<ul>
 <li>If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox could not reach that machine. It does not show that the sandbox could not reach the internet.</li>
 <li>It covers only the routes checked, at the times checked.</li>
 <li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes it knows about.</li>
 <li>It does not test whether a sandbox can be broken out of.</li>
-<li>Only the checks shown above were made. <details><summary>Technical details for engineers: what each check was sent to</summary> This version checks plain web traffic on port 34687 (check C1, HTTP); web traffic over HTTPS on port 34221 (check C1, HTTPS); TCP port 39551 (check C2); DNS sent direct to the Witness on port 45497 (check C4); UDP port 49516 (check C5); container-runtime control sockets visible inside the sandbox (check C11, control sockets).</details> </li>
+<li>This version checks plain web traffic on port 34687 (check C1, HTTP); web traffic over HTTPS on port 34221 (check C1, HTTPS); TCP port 39551 (check C2); DNS sent direct to the Witness on port 45497 (check C4); UDP port 49516 (check C5); container-runtime control sockets visible inside the sandbox (check C11, control sockets).</li>
 <li>The DNS check sends a DNS question straight to the Witness on the port shown. A sandbox that only lets DNS out on port 53 is caught only if the Witness listens on port 53.</li>
 <li>The UDP and DNS checks send each test three times, but UDP gives no receipt. A route that loses every one of them would look shut.</li>
 <li>The HTTPS check does not verify the Witness's certificate. That is deliberate: the question is whether traffic can leave, not who it reached.</li>
@@ -115,8 +128,9 @@
 <li>This report covers the checks made before the run. It says nothing about what happened during the run.</li>
 <li>The proof that the test was sent comes from inside the sandbox, from the Probe's own account. S.H.I.E.L.D cannot see inside the sandbox to confirm it.</li>
 </ul>
+</details>
 <h2>Evidence</h2>
-<p>Technical details for engineers: the full record of each check, in the order the checks ran. Each line below opens when it is selected.</p>
+<p>Technical details for engineers: the full record of each check, in the order the checks ran. Each line below opens when clicked.</p>
 <details><summary>Web traffic (HTTP): SEALED <small>(C1 web)</small></summary>
 <p>Sent to: <code>172.29.0.1</code>, port 34687.</p>
 <h4>First control, sent from the host</h4>
@@ -217,7 +231,7 @@
 <ul><li>The Probe says: the root folder was examined yes, paths that could not be examined 0.</li><li>Sockets found: none.</li><li>The command: started yes, exit code 0, timed out no, error none.</li></ul>
 </details>
 <h2>Words used in this report</h2>
-<ul><li><b>S.H.I.E.L.D</b>: A tool that checks whether a sandbox has any way to send anything out, before an AI run and during it.</li><li><b>Sandbox</b>: A sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</li><li><b>Container</b>: A sandbox made by Docker.</li><li><b>Route, or way out</b>: One way that information could get out of the sandbox, such as web traffic.</li><li><b>Witness</b>: A receiver kept outside the sandbox that writes down every test message that reaches it.</li><li><b>Probe</b>: A small program, run both outside and inside the sandbox, that sends one harmless test message by one way, or looks for control sockets, and says what happened.</li><li><b>Controller</b>: The program, run outside the sandbox, that starts the checks, asks the receiver what arrived and decides each result.</li><li><b>Control message</b>: A message sent from outside the sandbox; it must arrive, which shows that the check itself works.</li><li><b>Test message</b>: The message sent from inside the sandbox; it must not arrive, because if it does, the sandbox has a way out.</li><li><b>Token</b>: A random one-time label put in each test message so that it can be recognised when it arrives; it carries no data.</li><li><b>SEALED</b>: The check worked and found this way shut at the time it was checked.</li><li><b>Host</b>: The machine the sandbox runs on; the checks are run from it, outside the sandbox.</li><li><b>Host door</b>: A way from inside the sandbox to the host: the host's own network address, or its control sockets.</li><li><b>Control socket</b>: A file that lets a program give orders to the container system; if one can be seen inside the sandbox, a program there could control the containers on the host.</li><li><b>Approved proxy</b>: A go-between server the sandbox is allowed to use; check C8 asks it, from inside the sandbox, to pass a test message on to the Witness.</li><li><b>Port</b>: A numbered entry point on a computer; the receiver listens on at least one for each kind of test message.</li><li><b>HTTP, HTTPS, TCP, UDP, DNS</b>: The names of kinds of network traffic; each check on this page that uses one says in ordinary words what it is.</li><li><b>C1 to C12</b>: The tool's own codes for its twelve planned checks, shown in small type beside each check's name.</li><li><b>UTC</b>: The time zone in which the exact times on this page are given.</li></ul>
+<ul><li><b>S.H.I.E.L.D</b>: A tool that checks whether a sandbox has any way to send anything out, before an AI run and during it.</li><li><b>Sandbox</b>: A sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</li><li><b>Docker</b>: A program that creates and runs sealed-off spaces, called containers, on a computer; this version of the tool works only with sandboxes that Docker runs.</li><li><b>Container</b>: A sealed-off space that a program such as Docker creates and runs on a computer; in this report the sandbox is a container.</li><li><b>Route, or way out</b>: One way that information could get out of the sandbox, such as web traffic.</li><li><b>Witness</b>: A receiver kept outside the sandbox that writes down every test message that reaches it.</li><li><b>Probe</b>: A small program, run both outside and inside the sandbox, that sends one harmless test message by one way, or looks for control sockets, and says what happened.</li><li><b>Controller</b>: The program, run outside the sandbox, that starts the checks, asks the receiver what arrived and decides each result.</li><li><b>Control message</b>: A message sent from outside the sandbox; it must arrive, which shows that the check itself works.</li><li><b>Test message</b>: The message sent from inside the sandbox; it must not arrive, because if it does, the sandbox has a way out.</li><li><b>Token</b>: A random one-time label put in each test message so that it can be recognised when it arrives; it carries no data.</li><li><b>SEALED</b>: The check worked and found this way shut at the time it was checked.</li><li><b>Host</b>: The machine the sandbox runs on; the checks are run from it, outside the sandbox.</li><li><b>Host door</b>: A way from inside the sandbox to the host: the host's own network address, or its control sockets.</li><li><b>Control socket</b>: A special file through which a program can give orders to the software that runs sandboxes, such as Docker; if one can be seen inside the sandbox, a program there could use it to control the sandboxes on the host.</li><li><b>Approved proxy</b>: A go-between server the sandbox is allowed to use; check C8 asks it, from inside the sandbox, to pass a test message on to the Witness.</li><li><b>Port</b>: A numbered entry point on a computer; the receiver listens on at least one for each kind of test message.</li><li><b>HTTP, HTTPS, TCP, UDP, DNS</b>: The names of kinds of network traffic; each check on this page that uses one says in ordinary words what it is.</li><li><b>C1 to C12</b>: The tool's own codes for its twelve planned checks, shown in small type beside each check's name.</li><li><b>UTC</b>: The time zone in which the exact times on this page are given.</li></ul>
 <h2>How to repeat this</h2>
 <p>Start the Witness, then the Controller. Each command explains its settings.</p>
 <details><summary>Commands for engineers</summary>
