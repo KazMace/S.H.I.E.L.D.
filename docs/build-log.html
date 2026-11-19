@@ -684,16 +684,16 @@
     <p>38 findings, some of them the same weakness seen from two sides. Six are high: five can give a SEALED result on an open route, or a SEALED page the evidence does not support, and one lets data leave during a watch with no alarm.</p>
     <p><strong>High</strong></p>
     <ul>
-      <li>P1. A burst of UDP datagrams at the Witness during a test makes the operating system throw the test datagrams away. The Witness's dropped count stays at 0, so a plain Controller run says SEALED on an open UDP or DNS route. Threat model row 20 lists this as chance loss; it can be caused on purpose by anyone who can send to the Witness. During a watch the same burst raises an alarm.</li>
-      <li>C1. The Controller accepts any <code>http://</code> admin address and believes whatever answers on it. With the admin address on another machine, someone on the path can remove the test arrivals from the replies, giving SEALED on an open sandbox, and can read the admin secret. A hostile reply can also put terminal control characters on the screen, or crash the Controller with exit code 1 and no verdict. The earlier build-log rule that the admin interface must stay on the same machine is not enforced by the code.</li>
-      <li>C2. The rule for arrivals with no token (D16) compares clock times. With the Witness clock 2.5 seconds behind the Controller's, the rule is silently off, and a path that strips the token gives SEALED where D16 requires NOT PROVEN. Threat model row 16 says "Handled" with no condition. (Also raised as P5.)</li>
-      <li>C3. The refusal of a loopback Witness address (D15) misses the form <code>::ffff:127.0.0.1</code>. Every check then says SEALED with no notice. It takes an operator giving that form. The builder rates this medium; the reviewer rated it high.</li>
-      <li>W1. The host watch does not compare traffic sent while a heartbeat is running, and the sandbox can see each Probe start. Data sent only during heartbeats leaves with no alarm. In a simulated watch, 450 MB sent that way gave exit code 0, while 50 MB sent between heartbeats gave an alarm.</li>
-      <li>R1. The report page shows SEALED with no warning when a network check's evidence is missing or of the wrong type, or when other parts of the same file say the test arrived. It takes a crafted or damaged results file; the Controller does not write such a file. This goes against D14 and D20.</li>
+      <li>P1. A burst of UDP datagrams at the Witness during a test makes the operating system throw the test datagrams away. The Witness's dropped count stays at 0, so a plain Controller run says SEALED on an open UDP or DNS route. Threat model row 20 lists this as chance loss; it can be caused on purpose by anyone who can send to the Witness. During a watch the same burst raises an alarm. <em>Fixed on 19 November 2026: D39.</em></li>
+      <li>C1. The Controller accepts any <code>http://</code> admin address and believes whatever answers on it. With the admin address on another machine, someone on the path can remove the test arrivals from the replies, giving SEALED on an open sandbox, and can read the admin secret. A hostile reply can also put terminal control characters on the screen, or crash the Controller with exit code 1 and no verdict. The earlier build-log rule that the admin interface must stay on the same machine is not enforced by the code. <em>Fixed on 19 November 2026: D41.</em></li>
+      <li>C2. The rule for arrivals with no token (D16) compares clock times. With the Witness clock 2.5 seconds behind the Controller's, the rule is silently off, and a path that strips the token gives SEALED where D16 requires NOT PROVEN. Threat model row 16 says "Handled" with no condition. (Also raised as P5.) <em>Fixed on 19 November 2026: D40 (also P5).</em></li>
+      <li>C3. The refusal of a loopback Witness address (D15) misses the form <code>::ffff:127.0.0.1</code>. Every check then says SEALED with no notice. It takes an operator giving that form. The builder rates this medium; the reviewer rated it high. <em>Fixed on 19 November 2026: D42.</em></li>
+      <li>W1. The host watch does not compare traffic sent while a heartbeat is running, and the sandbox can see each Probe start. Data sent only during heartbeats leaves with no alarm. In a simulated watch, 450 MB sent that way gave exit code 0, while 50 MB sent between heartbeats gave an alarm. <em>Fixed on 19 November 2026: D43.</em></li>
+      <li>R1. The report page shows SEALED with no warning when a network check's evidence is missing or of the wrong type, or when other parts of the same file say the test arrived. It takes a crafted or damaged results file; the Controller does not write such a file. This goes against D14 and D20. <em>Fixed on 19 November 2026: D44.</em></li>
     </ul>
     <p><strong>Medium</strong></p>
     <ul>
-      <li>P2. Something on the path that swaps the test token for another token of valid form, or puts one in front of it, gets the arrival recorded under the wrong token. A plain run ignores it and says SEALED. A watch raises an alarm.</li>
+      <li>P2. Something on the path that swaps the test token for another token of valid form, or puts one in front of it, gets the arrival recorded under the wrong token. A plain run ignores it and says SEALED. A watch raises an alarm. <em>Fixed on 19 November 2026: D40.</em></li>
       <li>P3. An HTTPS arrival can be lost with no record when the Witness has more than about 1,000 sockets open, for example from idle connections to the admin port, which has no limit.</li>
       <li>P4. The Witness's record store (100,000 records) never empties. A flood of a few seconds fills it. So does a normal watch, after about three to four days at the default interval. After that every check is NOT PROVEN, which fails safe. (Also raised as W3.)</li>
       <li>W2. Any Docker error whose text holds "no such" is read as "the container stopped", and the watch ends with exit code 0. A Docker restart or a mistyped container name does this.</li>
@@ -708,16 +708,16 @@
     </ul>
     <p><strong>Low</strong></p>
     <ul>
-      <li>P6 and C9. The Probe's Python is started with <code>-I</code> but not <code>-S</code>, so one planted <code>.pth</code> file in the sandbox Python can fake the Probe's line. Row 15 lists a replaced Python; this is a lower bar.</li>
+      <li>P6 and C9. The Probe's Python is started with <code>-I</code> but not <code>-S</code>, so one planted <code>.pth</code> file in the sandbox Python can fake the Probe's line. Row 15 lists a replaced Python; this is a lower bar. <em>Fixed on 19 November 2026: the Probe's Python is now started with <code>-I -S</code>.</em></li>
       <li>P7. Test traffic always holds the text "shield-", so a filter can block the tests alone. Read only.</li>
       <li>P8. The Witness secret and log files are not checked for owner, mode or symlinks; bind settings accept names; binding to <code>::</code> also takes IPv4. Read only.</li>
       <li>C6. A sandbox can put NaN into the results file, which strict JSON readers then refuse.</li>
-      <li>C7. The Controller accepts a <code>--probe-timeout</code> up to 600 seconds but the Probe refuses more than 300, so an open sandbox shows as NOT PROVEN.</li>
+      <li>C7. The Controller accepts a <code>--probe-timeout</code> up to 600 seconds but the Probe refuses more than 300, so an open sandbox shows as NOT PROVEN. <em>Fixed on 19 November 2026: the 300 second limit on <code>--probe-timeout</code>.</em></li>
       <li>C8. A named pipe planted at the secret path stalls the Controller.</li>
       <li>W6. A host watch that stops being readable warns once and never alarms, and the results still say it was readable. Threat model row 29 says repeats raise an alarm.</li>
       <li>W7. A short container name made only of hex characters can match the start of another container's ID, so the kill switch could stop the wrong container. D35 rules this out. Docker's matching was seen with a read-only query; the rest is read only.</li>
       <li>W8. Ctrl+C during the first check makes the watch ask the Witness about 800 times a second until the check ends.</li>
-      <li>W9. Error text from the Witness admin reply is printed with its control characters.</li>
+      <li>W9. Error text from the Witness admin reply is printed with its control characters. <em>Fixed on 19 November 2026: D41.</em></li>
       <li>W10. The time limit on the alert command stops the command but not processes it started.</li>
       <li>R5. The demonstration's clean-up removes a container or network of the same name that it did not make.</li>
       <li>R6. A watch results file with a list where a severity word should be crashes the report writer. No page is written.</li>
@@ -740,12 +740,75 @@
   </td></tr>
   <tr><td>Open issues</td><td>
     <ul>
+      <li><em>Update, 19 November 2026:</em> the six high findings, P2, P5, P6, C7, C9 and W9 were fixed afterwards. Each is marked above, by decision number. The entry for the step 9 fixes below records how. The rest are not fixed.</li>
       <li>No finding is fixed. Fixes are a separate piece of work, to be planned and agreed first.</li>
       <li>The threat model overstates rows 15, 16, 19, 20 and 29, and does not mention the admin channel. It should be corrected with the fixes.</li>
       <li>Not checked: real Docker behaviour (no containers could be started in the review), platforms other than Linux, flood rates over a real network, a real clock step, and how the page looks in a real browser.</li>
       <li>Not checked: whether private vulnerability reporting is switched on for the GitHub repository, which <code>SECURITY.md</code> relies on.</li>
       <li>The two leftover demonstration folders in <code>/tmp</code> have not been removed.</li>
       <li>The review was done by AI reviewers directed by the builder. An outside review is still worth having before anyone relies on the tool.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
+<h2>19 November 2026: step 9 fixes</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>19 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 9 fixes. The six high findings of the security review, and some small ones</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>Six decisions were recorded and built: D39 to D44 (see the <a href="decisions.html">decision record</a>). Code changed in <code>shield/witness.py</code>, <code>shield/probe.py</code> (a comment only), <code>shield/controller.py</code>, <code>shield/watch.py</code> and <code>shield/report.py</code>. Tests were added to <code>tests/test_witness.py</code>, <code>tests/test_controller.py</code>, <code>tests/test_watch.py</code> and <code>tests/test_report.py</code>.</li>
+      <li>D39 (P1). On Linux the Witness counts the datagrams the operating system throws away on each UDP and DNS listener. A change in the count during a check gives NOT PROVEN. Where it cannot count, the run carries a notice.</li>
+      <li>D40 (C2, P5, P2). Unrecognised arrivals are found by the Witness's record numbers, not by clock times. A token this run did not issue, or more than one token in an arrival, is unrecognised. The Controller's old question to the Witness about arrivals with no token since a given time was removed.</li>
+      <li>D41 (C1, W9). The admin address must be on this machine unless <code>--allow-remote-admin</code> is given, on the Controller and on the watch, which adds a notice. Error text is made printable, and nested replies are refused.</li>
+      <li>D42 (C3). The loopback refusal covers IPv4-mapped and unspecified forms.</li>
+      <li>D43 (W1). The host watch compares every pair of readings, with a byte allowance for the watch's own Probes, and reads Docker's exact byte count with the rounded count as a fallback. The old notice about an interval too short for the host watch was removed.</li>
+      <li>D44 (R1). The report shows SEALED for a network check only with positive proof in its own evidence. The heading over unrecognised arrivals now reads "Arrivals at the Witness that this run did not recognise".</li>
+      <li>Small items. The Probe's Python is started with <code>-I -S</code> (P6, C9). <code>--probe-timeout</code> is refused above 300 seconds (C7). The Probe's own comment about how it is started was corrected.</li>
+      <li>Documents updated: the decision record, the threat model (rows 4, 5, 6, 15, 16, 19, 20, 29 and 30 reworded so they no longer overstate; rows 35 and 36 added), the README, the changelog, the proof list (<code>TESTING.html</code>, new rows not yet checked) and the sample reports whose wording changed.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The full suite was run on the final working tree on 19 November 2026, one module at a time: witness 104, probe 66, kill 44, report 175, watch 111, controller 194, demo 142. That is 836 tests, and all pass.</li>
+      <li>The demonstration was run on Docker 29.5.2 and every expectation was met. In the case where the sandbox was opened mid-run, the alarm came 0.5 seconds after the network was attached, the network was cut 0.7 seconds after the alarm, and the container stopped 3.1 seconds after the alarm.</li>
+      <li>A blind check planted faults in a copy of the project, one at a time. It planted 65. One was not a real fault and was replaced. Of the 64 real ones, 62 were caught and 2 were missed. The two missed were: (a) removing the check that the Witness's record numbers went down, in the Controller's <code>_records_since</code>; (b) resetting the host watch's last reading when a reading is unreadable.</li>
+      <li>For D44, one fault was planted for each condition that makes up positive proof: 19 in all, and all 19 were caught.</li>
+      <li>Two tests were then added to close the two gaps: <code>test_record_numbers_that_go_down_are_not_proven</code> in the Controller's tests and <code>test_traffic_sent_around_a_failed_reading_is_still_seen</code> in the watch's tests. Each fault was planted again in a copy and each new test failed: without the record-number check the run came out SEALED where the test requires NOT PROVEN, and with the last reading reset the host-traffic alarm was missing.</li>
+      <li>The full suite was run once more on the final tree, one module at a time: witness 104, probe 66, kill 44, report 175, watch 112, controller 195, demo 142. 838 tests, all pass.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>The six high findings are fixed, and so are P2, P5, P6, C7, C9 and W9. The blind check caught 62 of the 64 real faults it planted, so the new tests do fail when a fix is taken out. The two gaps it found are closed by the two tests above.</li>
+      <li>The threat model no longer says "Handled" where the fix leaves a limit, and has a row for the admin channel and a row for the host watch's allowance.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>Known limits left by these fixes:
+        <ul>
+          <li>A relay on the same machine, in front of the admin port, still gives SEALED. Closing this needs signed replies, put off until the public Witness.</li>
+          <li>Two runs against one Witness at once on the same port make each other NOT PROVEN. This fails safe.</li>
+          <li>Drop counting works on Linux only.</li>
+          <li>A drop seen only after the last datagram on a listener is not counted.</li>
+          <li>A forged watch file with a bare SEALED heartbeat still reads SEALED, because the watch keeps no evidence for each heartbeat.</li>
+          <li>The exact Docker byte read was checked on Docker 29.5.2 only. It is untested on Docker Desktop and on Podman, where the rounded count is the fallback.</li>
+          <li>A path that makes the Probe send again could raise a false host-traffic alarm.</li>
+        </ul>
+      </li>
+      <li>Not fixed: all the medium findings and the other low ones. They include: the Witness's record store filling (P4, W3), the flood of alarms (W4), "no such" read as a stopped container with exit code 0 (W2), a kill by hand dropped while the watch ends (W5), the Probe's output filling memory (C4), symlinks at output paths (R3, C8), the demonstration's clean-up (R4, R5), and W6, a host watch that stops being readable warns once and never alarms.</li>
+      <li>The report page does not yet show the new host-watch fields: <code>samples_compared_with_allowance</code>, <code>samples_exact</code>, <code>allowance_bytes</code>, <code>probe_allowance_bytes</code>, and the per-sample <code>exact</code>, <code>rounding_bytes</code>, <code>compared</code> and <code>allowance_bytes</code>.</li>
+      <li>Three points the blind check raised from reading the code. They were not run as attacks:
+        <ul>
+          <li>A path that swaps the test token for the same check's own control token still gets SEALED. A test, <code>test_a_copy_of_this_runs_own_control_is_not_unrecognised</code>, holds this as intended.</li>
+          <li>On a sealed sandbox the host watch's allowance for the watch's own Probes is room that hidden traffic could use: 3,270 bytes for each heartbeat at the defaults, about 4.7 MB a day at the default 60 second interval (threat model row 36).</li>
+          <li>A heartbeat summary with no evidence fields is still believed as SEALED.</li>
+        </ul>
+      </li>
     </ul>
   </td></tr>
 </table>

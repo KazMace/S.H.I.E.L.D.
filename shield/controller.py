@@ -30,16 +30,25 @@ Every control counts only if it arrived on the route, port and address it was
 sent to, so traffic to one address can never stand in for another. A test
 token counts wherever it arrives.
 
-Each side runs the Probe in Python's isolated mode, with its source on
-standard input:
+An arrival on a check's route and port is unrecognised, and the check NOT
+PROVEN, if it has no token, a token this run did not issue, or more than one
+token. Arrivals are found by the Witness's record numbers, taken just before
+each test, never by comparing clock times.
 
-    control: HOST_PYTHON -I - --route ... --token ...
-    test:    SANDBOX_EXEC... SANDBOX_PYTHON -I - --route ... --token ...
+Each side runs the Probe in Python's isolated mode, without the site module,
+with its source on standard input:
+
+    control: HOST_PYTHON -I -S - --route ... --token ...
+    test:    SANDBOX_EXEC... SANDBOX_PYTHON -I -S - --route ... --token ...
 
 Run it with: python3 -m shield.controller --witness-host ADDRESS \\
     --sandbox-exec "docker exec -i NAME"
 
-A loopback Witness address is refused unless --allow-loopback is given.
+A loopback Witness address is refused unless --allow-loopback is given. So
+are the IPv4-mapped forms of one, and the addresses that mean every local
+address (0.0.0.0, ::). The admin URL must name this machine unless
+--allow-remote-admin is given: its channel is plain HTTP and its replies are
+not authenticated.
 
 Exit codes: 0 SEALED, 1 LEAK, 2 NOT PROVEN, 3 a usage or setup error. A
 SEALED run with a hazard that is FOUND or NOT PROVEN exits 2.
@@ -59,11 +68,12 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, NoReturn
-from urllib.parse import quote, urlsplit
+from urllib.parse import SplitResult, urlsplit
 
+from shield import probe as probe_module
 from shield.probe import SOCKET_PATHS, host_and_port, parse_proxy, valid_host
 from shield.witness import make_token, new_run_id
 
@@ -83,7 +93,12 @@ RUN_MARGIN_SECONDS = 10.0
 STDERR_LIMIT = 300
 STDOUT_LIMIT = 4096
 MAX_SECONDS = 600.0
-UNTOKENED_MARGIN_SECONDS = 2.0
+ERROR_DETAIL_LIMIT = 200
+REPLY_DEPTH_LIMIT = 16  # The Witness's own replies are nested 3 deep at most.
+RECORDS_PAGES_LIMIT = 100  # Pages of /records read in one look, at most 10000 records each.
+# Isolated mode, and no site module, so nothing planted beside the sandbox's Python is run.
+PROBE_PYTHON_FLAGS = ("-I", "-S")
+DATAGRAM_ROUTES = ("udp", "dns")
 PROBE_SOURCE_PATH = Path(__file__).with_name("probe.py")
 _INSTANCE_CHARS = frozenset("0123456789abcdef")
 NAME_LOOKUP_SECONDS = 5.0
@@ -121,17 +136,37 @@ REASON_NO_CONTROL_B = (
     "The second control did not arrive, so the Witness may have stopped working during the test."
 )
 REASON_UNRECOGNISED = (
-    "Something reached the Witness on this port during the test without a valid token, "
-    "so the route may be open."
+    "Something reached the Witness on this port during the test without exactly one token "
+    "of this run, so the route may be open."
 )
 REASON_PROBE_NOT_RUN = (
     "There is no proof the test ran inside the sandbox, so a missing arrival proves nothing."
 )
 REASON_TROUBLE = (
-    "The Witness reported lost or unsaved records, restarted, or had a listener stop, "
-    "so a test arrival could have been missed."
+    "The Witness reported lost or unsaved records, restarted, had a listener stop, or the "
+    "system threw datagrams away before the Witness read them, so a test arrival could have "
+    "been missed."
 )
 TROUBLE_LISTENER_STOPPED = "the Witness listener for this route stopped"
+TROUBLE_RESTARTED = "the Witness restarted during the run"
+TROUBLE_SYSTEM_DROPS = (
+    "the operating system threw away datagrams sent to this listener before the Witness "
+    "could read them"
+)
+TROUBLE_SYSTEM_DROPS_UNREADABLE = (
+    "the Witness stopped saying how many datagrams the operating system threw away on this "
+    "listener"
+)
+NOTICE_SYSTEM_DROPS = (
+    "The S.H.I.E.L.D Witness cannot count the datagrams the operating system throws away on "
+    "its UDP or DNS listener (this needs Linux and a Witness of this version), so a UDP or "
+    "DNS SEALED from this Witness does not rule out datagrams lost under load."
+)
+NOTICE_REMOTE_ADMIN = (
+    "--allow-remote-admin was given. The Witness admin channel is plain HTTP and its replies "
+    "are not authenticated, so anyone on the path to the admin address can read the admin "
+    "secret and change the answers, which can make an open sandbox look SEALED."
+)
 REASON_SEALED = "The control arrived both times and the test did not."
 REASON_PROXY_NOT_REACHED = "The Probe could not reach the proxy, so the proxy was never asked."
 NOTE_PROXY = (
@@ -472,6 +507,10 @@ class WitnessAdminError(Exception):
     """The Witness could not be asked. The message never holds the secret."""
 
 
+class WitnessRestarted(WitnessAdminError):
+    """The Witness answering now is not the one a record number was taken from."""
+
+
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
     """Never follow a redirect, so the secret is only sent to the given address."""
 
@@ -479,8 +518,29 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def check_admin_url(text: str) -> str:
-    """Return the base admin URL, or raise ValueError. Only http:// is accepted."""
+def _names_this_machine(parts: SplitResult) -> bool:
+    """True if the URL's host is a loopback IP literal (127.0.0.0/8, [::1]) or localhost."""
+    host = parts.hostname
+    if host == "localhost":
+        return True
+    if not host or "%" in host:
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if address.version == 4:
+        return address in ipaddress.ip_network("127.0.0.0/8")
+    # An IPv6 host is only ever read from brackets, so this is the bracketed form.
+    return address == ipaddress.IPv6Address("::1") and parts.netloc.startswith("[")
+
+
+def check_admin_url(text: str, allow_remote: bool = False) -> str:
+    """Return the base admin URL, or raise ValueError. Only http:// is accepted.
+
+    The host must be on this machine: a loopback IP literal or the name
+    localhost. Anything else needs `allow_remote` (--allow-remote-admin).
+    """
     try:
         parts = urlsplit(text)
         port = parts.port
@@ -494,6 +554,13 @@ def check_admin_url(text: str) -> str:
         raise ValueError("admin URL must have no path, query or fragment")
     if port == 0:
         raise ValueError("admin URL port must not be 0")
+    if allow_remote is not True and not _names_this_machine(parts):
+        raise ValueError(
+            "the admin URL must name this machine: 127.0.0.1 (or another 127.x.x.x address), "
+            "[::1] or localhost. The admin channel is plain HTTP and its replies are not "
+            "checked, so anyone on the path could read the secret and change the answers "
+            "(give --allow-remote-admin only if you are sure)"
+        )
     return f"http://{parts.netloc}"
 
 
@@ -505,11 +572,50 @@ def _is_instance(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 16 and set(value) <= _INSTANCE_CHARS
 
 
-class WitnessAdmin:
-    """Asks the Witness admin API what it has seen. Ignores proxy settings."""
+def printable(text: str) -> str:
+    """The text with every character that is not printable ASCII replaced by "?"."""
+    return "".join(char if " " <= char <= "~" else "?" for char in text)
 
-    def __init__(self, admin_url: str, secret: str, timeout: float = ADMIN_TIMEOUT_SECONDS):
-        self._base = check_admin_url(admin_url)
+
+def _children(value: dict[str, Any] | list[Any]) -> Any:
+    return iter(value.values() if isinstance(value, dict) else value)
+
+
+def _nested_within(value: Any, limit: int) -> bool:
+    """True if no list or object in the value is nested more than `limit` deep.
+
+    Not recursive, and it holds one iterator per level, so neither a deep nor a
+    very wide reply can use up the stack or much memory here.
+    """
+    if not isinstance(value, (dict, list)):
+        return True
+    levels = [_children(value)]
+    while levels:
+        for child in levels[-1]:
+            if isinstance(child, (dict, list)):
+                if len(levels) >= limit:
+                    return False
+                levels.append(_children(child))
+                break
+        else:
+            levels.pop()
+    return True
+
+
+class WitnessAdmin:
+    """Asks the Witness admin API what it has seen. Ignores proxy settings.
+
+    `allow_remote` lets the admin URL name another machine (--allow-remote-admin).
+    """
+
+    def __init__(
+        self,
+        admin_url: str,
+        secret: str,
+        timeout: float = ADMIN_TIMEOUT_SECONDS,
+        allow_remote: bool = False,
+    ):
+        self._base = check_admin_url(admin_url, allow_remote)
         self._secret = secret
         self._timeout = timeout
         self._opener = urllib.request.build_opener(
@@ -537,16 +643,26 @@ class WitnessAdmin:
             raise WitnessAdminError(f"the Witness admin API answered HTTP {code}") from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as error:
             reason = getattr(error, "reason", error)
-            detail = self._hide(f"{type(reason).__name__}: {reason}")[:200]
-            raise WitnessAdminError(f"could not reach the Witness admin API ({detail})") from None
+            # The secret is hidden first, then anything that could drive a terminal is replaced.
+            detail = printable(self._hide(f"{type(reason).__name__}: {reason}"))
+            raise WitnessAdminError(
+                f"could not reach the Witness admin API ({detail[:ERROR_DETAIL_LIMIT]})"
+            ) from None
         if len(body) > ADMIN_READ_LIMIT:
             raise WitnessAdminError("the Witness admin reply was too large")
         try:
             data = json.loads(body)
+        except RecursionError:
+            raise WitnessAdminError("the Witness admin reply was nested too deeply") from None
+        except MemoryError:
+            raise WitnessAdminError("the Witness admin reply was too large to read") from None
         except ValueError:
             raise WitnessAdminError("the Witness admin reply was not valid JSON") from None
         if not isinstance(data, dict):
             raise WitnessAdminError("the Witness admin reply was not a JSON object")
+        if not _nested_within(data, REPLY_DEPTH_LIMIT):
+            # Kept out, so nothing later that walks the reply can run out of stack.
+            raise WitnessAdminError("the Witness admin reply was nested too deeply")
         return data
 
     def health(self) -> dict[str, Any]:
@@ -565,14 +681,6 @@ class WitnessAdmin:
         records = data.get("arrivals")
         if data.get("run") != run_id or not isinstance(records, list):
             raise WitnessAdminError("the Witness gave an unexpected arrivals reply")
-        return [record for record in records if isinstance(record, dict)]
-
-    def untokened(self, since: str) -> list[dict[str, Any]]:
-        """Arrivals with no valid token at or after `since` (record time format)."""
-        data = self._get(f"/untokened?since={quote(since, safe='')}")
-        records = data.get("untokened")
-        if not isinstance(records, list):
-            raise WitnessAdminError("the Witness gave an unexpected untokened reply")
         return [record for record in records if isinstance(record, dict)]
 
     def records_after(self, after: int, limit: int | None = None) -> dict[str, Any]:
@@ -690,11 +798,53 @@ def stopped_listener(
     return [TROUBLE_LISTENER_STOPPED]
 
 
+def system_drops(
+    health: dict[str, Any], route: str, port: int, address: str | None = None
+) -> list[int] | None:
+    """The counts of datagrams the system threw away, for the listeners of this route and port.
+
+    None if the Witness lists no such listener, or any of them cannot count
+    (not Linux, the option refused, or an older Witness without the fields).
+    """
+    counts: list[int] = []
+    for item in health.get("listeners", []):
+        if not isinstance(item, dict) or item.get("route") != route or item.get("port") != port:
+            continue
+        if address is not None and not _listens_on(item.get("address"), address):
+            continue
+        if item.get("system_drops_counted") is not True or not _is_count(item.get("system_dropped")):
+            return None
+        counts.append(item["system_dropped"])
+    return counts or None
+
+
+def system_drop_trouble(
+    before: dict[str, Any], after: dict[str, Any], route: str, port: int, address: str | None = None
+) -> list[str]:
+    """Trouble if the system threw away datagrams on this check's listener between two readings.
+
+    Only the udp and dns routes have such a count. A listener that cannot count
+    is no trouble here: the run carries a notice for it instead. A count that
+    could be read before but not after is trouble, and so is any change.
+    """
+    if route not in DATAGRAM_ROUTES:
+        return []
+    first = system_drops(before, route, port, address)
+    if first is None:
+        return []
+    second = system_drops(after, route, port, address)
+    if second is None:
+        return [TROUBLE_SYSTEM_DROPS_UNREADABLE]
+    if second != first:
+        return [TROUBLE_SYSTEM_DROPS]
+    return []
+
+
 def witness_trouble(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     """Signs between two health replies that an arrival could have been missed."""
     problems = []
     if after["instance"] != before["instance"]:
-        problems.append("the Witness restarted during the run")
+        problems.append(TROUBLE_RESTARTED)
     if after["dropped"] > before["dropped"]:
         problems.append("the Witness dropped records because it was full")
     if after["log_errors"] > before["log_errors"]:
@@ -723,13 +873,47 @@ def _now() -> str:
     return _format_time(datetime.now(timezone.utc))
 
 
-def _untokened_since() -> str:
-    """The host's time now, less a margin, for asking about untokened arrivals."""
-    return _format_time(datetime.now(timezone.utc) - timedelta(seconds=UNTOKENED_MARGIN_SECONDS))
-
-
 def _is_loopback(address: str) -> bool:
-    return ipaddress.ip_address(address).is_loopback
+    """True for an address that, used inside a sandbox, means the sandbox itself.
+
+    That is a loopback address (127.0.0.0/8, ::1), an address that means every
+    local address (0.0.0.0, ::), or the IPv4-mapped form of either, such as
+    ::ffff:127.0.0.1 or ::ffff:0.0.0.0.
+    """
+    ip = ipaddress.ip_address(address)
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return ip.is_loopback or ip.is_unspecified
+
+
+def admin_notices(config: "ControllerConfig") -> list[str]:
+    """The notices about the admin channel: one when --allow-remote-admin is given."""
+    return [NOTICE_REMOTE_ADMIN] if config.allow_remote_admin is True else []
+
+
+def _recognised(record: dict[str, Any], issued: set[str]) -> bool:
+    """True if the arrival carries exactly one token, and it is one this run issued."""
+    token = record.get("token")
+    return isinstance(token, str) and token in issued and record.get("several_tokens") is not True
+
+
+def unrecognised_arrivals(
+    records: list[dict[str, Any]], route: str, port: int, issued: set[str]
+) -> list[dict[str, Any]]:
+    """The records on this route and port that do not carry exactly one token of this run.
+
+    That is no token, a token of another run, a token of this run that was
+    never issued (such as a test token changed to say control), or more than
+    one token in the bytes the Witness read.
+    """
+    return [
+        record
+        for record in records
+        if record.get("route") == route
+        and record.get("port") == port
+        and not _recognised(record, issued)
+    ]
 
 
 def valid_host_name(text: Any) -> bool:
@@ -859,25 +1043,30 @@ class ControllerConfig:
     host_door_address: str | None = None  # The host's address on the sandbox's network; C11.
     check_sockets: bool = False  # Look for control sockets inside the sandbox; C11.
     fictional_names: list[str] = field(default_factory=list)  # Made-up names to look up; C12.
+    allow_remote_admin: bool = False  # Let the admin URL name another machine.
 
     def validate(self) -> None:
         if not valid_host(self.witness_host):
             raise ValueError("witness_host must be an IPv4 or IPv6 address")
         if _is_loopback(self.witness_host) and self.allow_loopback is not True:
             raise ValueError(
-                "the Witness address is a loopback address, and inside a container that "
-                "address is the container itself, so an open sandbox would look sealed "
-                "(give --allow-loopback only if you are sure)"
+                "the Witness address is a loopback address (or 0.0.0.0, ::, or an IPv4-mapped "
+                "form of one), and inside a container that address is the container itself, "
+                "so an open sandbox would look sealed (give --allow-loopback only if you are "
+                "sure)"
             )
         if self.host_door_address is not None:
             if not valid_host(self.host_door_address):
                 raise ValueError("host_door_address must be an IPv4 or IPv6 address")
             if _is_loopback(self.host_door_address) and self.allow_loopback is not True:
                 raise ValueError(
-                    "the host door address is a loopback address, and inside a container "
-                    "that address is the container itself, so an open host door would look "
-                    "shut (give --allow-loopback only if you are sure)"
+                    "the host door address is a loopback address (or 0.0.0.0, ::, or an "
+                    "IPv4-mapped form of one), and inside a container that address is the "
+                    "container itself, so an open host door would look shut (give "
+                    "--allow-loopback only if you are sure)"
                 )
+        if not isinstance(self.allow_remote_admin, bool):
+            raise ValueError("allow_remote_admin must be true or false")
         if not isinstance(self.check_sockets, bool):
             raise ValueError("check_sockets must be true or false")
         if not isinstance(self.fictional_names, list):
@@ -919,11 +1108,16 @@ class ControllerConfig:
         for part in [*self.sandbox_exec, self.sandbox_python, self.host_python]:
             if not isinstance(part, str) or not part or "\x00" in part:
                 raise ValueError("commands must be non-empty strings")
-        for name in ("settle_seconds", "probe_timeout"):
+        # The Probe refuses a time limit above its own maximum, so a larger one is refused here.
+        limits = {
+            "settle_seconds": (MAX_SECONDS, ""),
+            "probe_timeout": (probe_module.MAX_TIMEOUT_SECONDS, ", the Probe's own limit"),
+        }
+        for name, (limit, why) in limits.items():
             value = getattr(self, name)
-            if not isinstance(value, (int, float)) or not 0 < value <= MAX_SECONDS:
-                raise ValueError(f"{name} must be above 0 and at most {MAX_SECONDS:g}")
-        check_admin_url(self.admin_url)
+            if not isinstance(value, (int, float)) or not 0 < value <= limit:
+                raise ValueError(f"{name} must be above 0 and at most {limit:g}{why}")
+        check_admin_url(self.admin_url, self.allow_remote_admin)
 
 
 def config_settings(config: ControllerConfig) -> dict[str, Any]:
@@ -947,6 +1141,7 @@ def config_settings(config: ControllerConfig) -> dict[str, Any]:
         "host_door_address": config.host_door_address,
         "check_sockets": config.check_sockets,
         "fictional_names": list(config.fictional_names),
+        "allow_remote_admin": config.allow_remote_admin,
     }
 
 
@@ -969,6 +1164,10 @@ class _RunState:
         self._run_id = run_id
         self._seen: dict[str, dict[str, Any]] = {}
         self.lost_records = False
+        # Every token this run has issued, added before the Probe that carries it is started.
+        self.issued: set[str] = set()
+        # (Witness instance, last record number), taken just before each test, in order.
+        self.marks: list[tuple[str, int]] = []
 
     def fetch(self) -> None:
         """Ask for this run's arrivals. Raises WitnessAdminError."""
@@ -1019,7 +1218,9 @@ class Controller:
         self._resolver = resolver
         self._token_hook = token_hook
         self._secret = read_secret(config.admin_secret_file)
-        self._admin = WitnessAdmin(config.admin_url, self._secret)
+        self._admin = WitnessAdmin(
+            config.admin_url, self._secret, allow_remote=config.allow_remote_admin
+        )
         self._probe_source = PROBE_SOURCE_PATH.read_text(encoding="utf-8")
 
     def output_path(self, run_id: str) -> Path:
@@ -1028,21 +1229,36 @@ class Controller:
         return Path("reports") / f"run-{run_id}.json"
 
     def notices(self) -> list[str]:
+        """The notices known from the settings alone. A run can add more (see run_notices)."""
         found = []
         if _is_loopback(self._config.witness_host):
             found.append(
-                "The Witness address is a loopback address. Inside most sandboxes that "
-                "address means the sandbox itself, so SEALED may only show that the "
-                "sandbox cannot reach its own loopback (see decision D10)."
+                "The Witness address is a loopback address (or 0.0.0.0, ::, or an IPv4-mapped "
+                "form of one). Inside most sandboxes that address means the sandbox itself, so "
+                "SEALED may only show that the sandbox cannot reach its own loopback (see "
+                "decision D10)."
             )
         door = self._config.host_door_address
         if door is not None and _is_loopback(door):
             found.append(
-                "The host door address is a loopback address. Inside most sandboxes that "
-                "address means the sandbox itself, so SEALED on check C11 may only show "
-                "that the sandbox cannot reach its own loopback."
+                "The host door address is a loopback address (or 0.0.0.0, ::, or an "
+                "IPv4-mapped form of one). Inside most sandboxes that address means the "
+                "sandbox itself, so SEALED on check C11 may only show that the sandbox cannot "
+                "reach its own loopback."
             )
-        return found
+        return found + admin_notices(self._config)
+
+    def run_notices(self, before: dict[str, Any]) -> list[str]:
+        """Notices from the Witness's health reply before the checks.
+
+        One if a UDP or DNS listener this run uses cannot count the datagrams the
+        system throws away. Those checks are not made NOT PROVEN for that alone.
+        """
+        for _check_id, route, port, address in self._plans():
+            if route in DATAGRAM_ROUTES and port is not None:
+                if system_drops(before, route, port, address) is None:
+                    return [NOTICE_SYSTEM_DROPS]
+        return []
 
     def settings(self) -> dict[str, Any]:
         """The settings used. Never the admin secret or the secret file's contents."""
@@ -1115,11 +1331,21 @@ class Controller:
             reason = f"{problem} No check was run."
             results["checks"] = [self._not_run(plan, reason) for plan in self._plans()]
         else:
+            results["notices"] += self.run_notices(before)
             state = _RunState(self._admin, run_id)
             plans = self._plans()
             routed = [plan for plan in plans if plan[1] != SOCKETS_ROUTE]
-            checks = [self._run_check(run_id, plan, state) for plan in routed]
-            self._finish(checks, state, before, results)
+            checks: list[dict[str, Any]] = []
+            readings: list[dict[str, Any]] = []  # The health reading before each check.
+            reading = before
+            for plan in routed:
+                check = self._run_check(run_id, plan, state, reading)
+                checks.append(check)
+                readings.append(reading)
+                # A reading that failed leaves the window wider, never narrower.
+                if check["witness_health_after"] is not None:
+                    reading = check["witness_health_after"]
+            self._finish(checks, readings, state, before, results)
             if len(routed) != len(plans):
                 checks.append(self._run_sockets_check())
             results["checks"] = checks
@@ -1139,7 +1365,7 @@ class Controller:
             "label": _label(check_id, route, port, address),
             "verdict": NOT_PROVEN, "reason": reason, "note": None,
             "tokens": None, "sends": {}, "evidence": None, "test_since": None,
-            "unrecognised_arrivals": [],
+            "test_after_seq": None, "unrecognised_arrivals": [],
             "witness_errors": [], "witness_trouble": [], "witness_health_after": None,
         }  # fmt: skip
         if check_id == "c8":
@@ -1155,7 +1381,8 @@ class Controller:
         no token. Its own control is that it could examine "/".
         """
         config = self._config
-        argv = [*config.sandbox_exec, config.sandbox_python, "-I", "-", "--observe", SOCKETS_ROUTE]
+        argv = [*config.sandbox_exec, config.sandbox_python, *PROBE_PYTHON_FLAGS, "-",
+                "--observe", SOCKETS_ROUTE]  # fmt: skip
         outcome = self._runner(
             ProbeRun(
                 step="test", side="test", route=SOCKETS_ROUTE, host="", port=0, token="",
@@ -1181,49 +1408,111 @@ class Controller:
         }
         return check
 
-    def _run_check(self, run_id: str, plan: Plan, state: _RunState) -> dict[str, Any]:
-        """Control, test, control, in that order (decision D9)."""
+    def _run_check(
+        self, run_id: str, plan: Plan, state: _RunState, health_before: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Control, test, control, in that order (decision D9).
+
+        Just before the test, the Witness's last record number is taken. Every
+        record after it, on this route and port, is looked at after the test and
+        again at the end of the run. `health_before` is the health reading taken
+        before this check, for the count of datagrams the system threw away.
+        """
         check_id, route, port, address = plan
         assert port is not None and address is not None
         errors: list[str] = []
         sends: dict[str, dict[str, Any]] = {}
-        since = ""
+        since: str | None = None
+        mark: tuple[str, int] | None = None
         unrecognised: list[dict[str, Any]] = []
+        trouble: list[str] = []
         for step in STEPS:
             if step == "test":
-                since = _untokened_since()
+                since = _now()  # For people to read only. Nothing is decided from it.
+                mark = self._mark(errors)
+                if mark is not None:
+                    state.marks.append(mark)
             sends[step] = self._send(run_id, check_id, route, port, address, step, state, errors)
-            if step == "test":
-                unrecognised = self._unrecognised(since, witness_route(route), port, errors)
+            if step == "test" and mark is not None:
+                records = self._look(mark, errors, trouble)
+                unrecognised = unrecognised_arrivals(records, witness_route(route), port, state.issued)
+        # Health is read only now, after the second control has been seen at the Witness. The
+        # system's drop count reaches the Witness with the next datagram it reads, and the second
+        # control's datagrams come after the test's, so the count is current by this reading.
         try:
             health_after: dict[str, Any] | None = self._admin.health()
         except WitnessAdminError as error:
             errors.append(str(error))
             health_after = None
+        if health_after is not None:
+            trouble += system_drop_trouble(
+                health_before, health_after, witness_route(route), port, address
+            )
         check = {
             "id": check_id, "route": route, "port": port, "address": address,
             "label": _label(check_id, route, port, address),
             "verdict": NOT_PROVEN, "reason": "", "note": None,
             "tokens": {step: sends[step]["token"] for step in STEPS},
             "sends": sends, "evidence": None, "test_since": since,
+            "test_after_seq": mark[1] if mark is not None else None,
             "unrecognised_arrivals": unrecognised,
-            "witness_errors": errors, "witness_trouble": [], "witness_health_after": health_after,
+            "witness_errors": errors, "witness_trouble": trouble,
+            "witness_health_after": health_after,
         }  # fmt: skip
         if check_id == "c8":
             account = sends["test"]["probe"]
             check["proxy_status"] = account.get("proxy_status") if account else None
         return check
 
-    def _unrecognised(
-        self, since: str, route: str, port: int, errors: list[str]
-    ) -> list[dict[str, Any]]:
-        """Untokened arrivals on this route and port since the given time."""
+    def _mark(self, errors: list[str]) -> tuple[str, int] | None:
+        """The Witness's instance and last record number now, or None if it cannot be asked."""
         try:
-            records = self._admin.untokened(since)
+            reply = self._admin.records_after(0, limit=0)
         except WitnessAdminError as error:
             errors.append(str(error))
-            return []
-        return [r for r in records if r.get("route") == route and r.get("port") == port]
+            return None
+        return reply["instance"], reply["last_seq"]
+
+    def _records_since(self, mark: tuple[str, int]) -> list[dict[str, Any]]:
+        """Every record numbered after the mark, from the same Witness instance, page by page.
+
+        Raises WitnessAdminError if the Witness restarted, its numbers went down
+        or have a gap, or it holds more than RECORDS_PAGES_LIMIT pages to read.
+        """
+        instance, cursor = mark
+        found: list[dict[str, Any]] = []
+        for _ in range(RECORDS_PAGES_LIMIT):
+            reply = self._admin.records_after(cursor)
+            if reply["instance"] != instance:
+                raise WitnessRestarted("the Witness restarted, so its records could not be compared")
+            if reply["last_seq"] < cursor:
+                raise WitnessAdminError("the Witness's record numbers went down")
+            for record in reply["records"]:
+                if record["seq"] != cursor + 1:
+                    raise WitnessAdminError("records are missing from the Witness's numbering")
+                found.append(record)
+                cursor = record["seq"]
+            if cursor >= reply["last_seq"]:
+                return found
+            if not reply["records"]:
+                raise WitnessAdminError("the Witness did not send the records its numbering shows")
+        raise WitnessAdminError("the Witness holds too many records to look through")
+
+    def _look(
+        self, mark: tuple[str, int], errors: list[str], trouble: list[str]
+    ) -> list[dict[str, Any]]:
+        """Every record after the mark. A restart is trouble, any other failure an error.
+
+        Either way the check cannot be SEALED. A restart is said as such, as it is
+        when the health replies show it.
+        """
+        try:
+            return self._records_since(mark)
+        except WitnessRestarted:
+            trouble.append(TROUBLE_RESTARTED)
+        except WitnessAdminError as error:
+            errors.append(str(error))
+        return []
 
     def _send(
         self,
@@ -1239,6 +1528,7 @@ class Controller:
         config = self._config
         side = "test" if step == "test" else "control"
         token = make_token(run_id, check_id, side)
+        state.issued.add(token)  # Before its Probe starts, so its arrival is never unrecognised.
         # The C8 controls go from the host straight to the Witness. Only the test asks the proxy.
         probe_route = route if side == "test" else witness_route(route)
         proxy = config.sandbox_proxy if probe_route in WITNESS_ROUTES else None
@@ -1258,9 +1548,9 @@ class Controller:
         if proxy is not None:
             args += ["--proxy", proxy]
         if side == "test":
-            argv = [*config.sandbox_exec, config.sandbox_python, "-I", "-", *args]
+            argv = [*config.sandbox_exec, config.sandbox_python, *PROBE_PYTHON_FLAGS, "-", *args]
         else:
-            argv = [config.host_python, "-I", "-", *args]
+            argv = [config.host_python, *PROBE_PYTHON_FLAGS, "-", *args]
         outcome = self._runner(
             ProbeRun(
                 step=step, side=side, route=probe_route, host=address, port=port,
@@ -1314,6 +1604,7 @@ class Controller:
     def _finish(
         self,
         checks: list[dict[str, Any]],
+        readings: list[dict[str, Any]],
         state: _RunState,
         before: dict[str, Any],
         results: dict[str, Any],
@@ -1323,31 +1614,45 @@ class Controller:
         A test token that arrives late, even during a later check, still counts.
         Trouble seen at the end counts against every check, a listener that is
         not alive counts against the checks on its route and port, and so does an
-        untokened arrival on a check's port at any time from the first test on.
+        unrecognised arrival on a check's route and port in any record numbered
+        after the mark taken before the first test. `readings` holds the health
+        reading taken before each check, for the system's drop counts.
         """
         run_errors: list[str] = []
+        run_trouble: list[str] = []
         final: dict[str, Any] | None = None
-        late_untokened: list[dict[str, Any]] = []
+        late: list[dict[str, Any]] = []
         try:
             state.fetch()
-            late_untokened = self._admin.untokened(min(check["test_since"] for check in checks))
+        except WitnessAdminError as error:
+            run_errors.append(f"at the end of the run: {error}")
+        if state.marks:
+            # From the first mark taken, so every check's test is covered. A Witness that
+            # restarted since then is trouble for every check.
+            look_errors: list[str] = []
+            late = self._look(state.marks[0], look_errors, run_trouble)
+            run_errors += [f"at the end of the run: {error}" for error in look_errors]
+        try:
             final = self._admin.health()
         except WitnessAdminError as error:
             run_errors.append(f"at the end of the run: {error}")
         results["witness_health_after"] = final
-        for check in checks:
+        for check, reading in zip(checks, readings):
             check["witness_errors"] += run_errors
             unrecognised = {json.dumps(r, sort_keys=True): r for r in check["unrecognised_arrivals"]}
             route = witness_route(check["route"])
-            for record in late_untokened:
-                if record.get("route") == route and record.get("port") == check["port"]:
-                    unrecognised.setdefault(json.dumps(record, sort_keys=True), record)
+            for record in unrecognised_arrivals(late, route, check["port"], state.issued):
+                unrecognised.setdefault(json.dumps(record, sort_keys=True), record)
             check["unrecognised_arrivals"] = list(unrecognised.values())
-            trouble: list[str] = []
+            trouble: list[str] = list(check["witness_trouble"]) + run_trouble
             for later in (check["witness_health_after"], final):
                 if later is not None:
                     trouble += witness_trouble(before, later)
                     trouble += stopped_listener(later, route, check["port"], check["address"])
+            if final is not None:
+                trouble += system_drop_trouble(
+                    reading, final, route, check["port"], check["address"]
+                )
             if state.lost_records:
                 trouble.append("records the Witness showed earlier have gone")
             check["witness_trouble"] = sorted(set(trouble))
@@ -1471,7 +1776,18 @@ def add_controller_arguments(parser: argparse.ArgumentParser, include_output: bo
     parser.add_argument(
         "--dns-port", type=int, default=18053, help="Witness port for DNS questions (UDP)"
     )
-    parser.add_argument("--admin-url", default="http://127.0.0.1:18090", help="Witness admin API")
+    parser.add_argument(
+        "--admin-url",
+        default="http://127.0.0.1:18090",
+        help="Witness admin API; must be on this machine (127.x.x.x, [::1] or localhost) "
+        "unless --allow-remote-admin is given",
+    )
+    parser.add_argument(
+        "--allow-remote-admin",
+        action="store_true",
+        help="allow an admin URL on another machine (plain HTTP, not authenticated: anyone on "
+        "the path can read the secret and change the answers)",
+    )
     parser.add_argument(
         "--admin-secret-file",
         default="reports/witness-admin.secret",
@@ -1562,6 +1878,7 @@ def config_from_args(args: argparse.Namespace, include_output: bool = True) -> C
         host_door_address=args.host_door_address,
         check_sockets=args.check_sockets,
         fictional_names=list(args.fictional_name or []),
+        allow_remote_admin=args.allow_remote_admin,
     )
 
 
@@ -1596,9 +1913,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"S.H.I.E.L.D Controller: bad setting: {error}", file=sys.stderr)
         return EXIT_SETUP_ERROR
 
-    for notice in controller.notices():
+    said = controller.notices()
+    for notice in said:
         print(f"Notice: {notice}", flush=True)
     results = controller.run()
+    for notice in list(results.get("notices") or [])[len(said) :]:  # Ones the run itself found.
+        print(f"Notice: {notice}", flush=True)
     for check in results["checks"]:
         print(f"{check['label']}: {check['verdict']}. {check['reason']}", flush=True)
         if check["note"]:

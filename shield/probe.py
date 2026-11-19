@@ -32,13 +32,13 @@ This file imports nothing from the shield package. The Controller pipes it to
 an interpreter inside the sandbox on standard input, so it must stand alone.
 
 Run it with: python3 -m shield.probe --route http --host 127.0.0.1 ...
-or, as the Controller does: python3 -I - --route tcp ... < probe.py
+or, as the Controller does: python3 -I -S - --route tcp ... < probe.py
 (-I is Python's isolated mode, so nothing in the current folder is imported).
 
-On the proxy routes: python3 -I - --route proxy-http --host WITNESS ...
+On the proxy routes: python3 -I -S - --route proxy-http --host WITNESS ...
 --proxy HOST:PORT (the proxy as seen from inside the sandbox).
 
-To look for control sockets: python3 -I - --observe sockets
+To look for control sockets: python3 -I -S - --observe sockets
 
 Exit codes: 0 when it ran and printed its line (even if the connection
 failed), 2 for bad arguments (on the dns route, also a token too long to be

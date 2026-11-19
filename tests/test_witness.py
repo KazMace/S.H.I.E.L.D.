@@ -1,11 +1,14 @@
 """Tests for the S.H.I.E.L.D Witness.
 
 Every test binds 127.0.0.1 with port 0 and keeps its files in a temporary
-directory. The two-address tests also bind 127.0.0.2. One test binds every
+directory. The two-address tests also bind 127.0.0.2. Two tests bind every
 address (0.0.0.0) for a moment, to check that a datagram's real destination is
-recorded. Tests wait for records by polling with a short deadline.
+recorded. Tests wait for records by polling with a short deadline. The
+system-drop tests hold a listener's thread for a moment and fill its small
+receive buffer on loopback, so the system throws datagrams away for real.
 """
 
+import contextlib
 import http.client
 import json
 import os
@@ -34,6 +37,7 @@ from shield.witness import (
     make_token,
     new_run_id,
     parse_token,
+    several_tokens,
 )
 from tests.quick import WITNESS_POLL_SECONDS, quick_witness_listeners
 from tests.tls_files import OPENSSL_SKIP, make_certificate, openssl_works
@@ -42,12 +46,85 @@ HOST = "127.0.0.1"
 RUN = "0123456789ab"
 NONCE = "0123456789abcdef" * 2
 GOOD_TOKEN = f"shield-{RUN}-c1-test-{NONCE}"
+OTHER_TOKEN = f"shield-{RUN}-c1-control-{'f' * 32}"
 ROUTES = ("http", "tcp", "udp", "dns")
 ROOT = Path(__file__).resolve().parent.parent
 RECORD_KEYS = {
     "seq", "time", "route", "port", "src_ip", "src_port", "dst_ip",
-    "token", "run", "check", "side", "bytes",
+    "token", "run", "check", "side", "bytes", "several_tokens",
 }  # fmt: skip
+TCP_LISTENER_KEYS = {"route", "port", "address", "alive"}
+UDP_LISTENER_KEYS = TCP_LISTENER_KEYS | {"system_drops_counted", "system_dropped"}
+SMALL_BUFFER = 2048  # Asked for in the drop tests. The system makes it a few datagrams.
+
+
+def system_drops_countable() -> bool:
+    """True if this system counts thrown-away datagrams (SO_RXQ_OVFL), asked of a fresh socket.
+
+    This is asked apart from the Witness, so a Witness that fails to ask makes a
+    test fail rather than skip.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, 40, 1)
+            return bool(sock.getsockopt(socket.SOL_SOCKET, 40))
+    except OSError:
+        return False
+
+
+SYSTEM_DROPS_SKIP = "this system cannot count the datagrams it throws away (SO_RXQ_OVFL)"
+
+
+@contextlib.contextmanager
+def held_listener(listener: Any) -> Any:
+    """Hold a UDP listener's thread inside its next record until the block ends.
+
+    Yields an event that is set once the thread is held. While it is held, the
+    socket's receive buffer fills and the system throws later datagrams away.
+    """
+    real = listener._store
+    entered, release = threading.Event(), threading.Event()
+
+    class Held:
+        def add(self, *args: Any, **kwargs: Any) -> None:
+            entered.set()
+            release.wait(10)
+            real.add(*args, **kwargs)
+
+    listener._store = Held()
+    try:
+        yield entered
+    finally:
+        listener._store = real
+        release.set()
+
+
+def overflow(listener: Any, port: int, burst: int = 300) -> int:
+    """Shrink the listener's buffer, hold it, send a burst at it. Returns how many were sent."""
+    listener._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SMALL_BUFFER)
+    with held_listener(listener) as entered:
+        send_udp(port, b"first")
+        if not entered.wait(5):
+            raise AssertionError("the listener never read the first datagram")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for _ in range(burst):
+                sock.sendto(b"x" * 40, (HOST, port))
+    return burst + 1
+
+
+def send_until_read(witness: Witness, host: str, port: int) -> int:
+    """Send one token datagram at a time until the Witness has read one. Returns how many went.
+
+    Just after a burst the buffer may still be full, so the first may be thrown away too.
+    """
+    token = make_token(RUN, "c5", "control")
+    for sent in range(1, 51):
+        send_udp_to(host, port, token.encode())
+        if wait_until(lambda: any(r["token"] == token for r in witness.records), timeout=0.2):
+            return sent
+    raise AssertionError("no datagram was read after the burst")
 
 
 def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
@@ -497,6 +574,190 @@ class RecordCapTests(WitnessTestCase):
                 WitnessConfig(max_records=value).validate()
 
 
+class SeveralTokensTests(WitnessTestCase):
+    """D40: only the first token is kept, but a record says if there was more than one."""
+
+    def test_one_token_on_a_raw_route_is_not_several(self) -> None:
+        for route in ("tcp", "udp", "dns"):
+            with self.subTest(route=route):
+                record = self.deliver(route, PAYLOADS[route](GOOD_TOKEN))
+                self.assertEqual(record["token"], GOOD_TOKEN)
+                self.assertIs(record["several_tokens"], False)
+
+    def test_a_second_token_on_a_raw_route_is_noted_and_only_the_first_is_kept(self) -> None:
+        for route in ("tcp", "udp", "dns"):
+            with self.subTest(route=route):
+                # Something on the path puts another token of valid form in front of the real one.
+                record = self.deliver(route, f"{OTHER_TOKEN} {GOOD_TOKEN}\n".encode())
+                self.assertEqual(record["token"], OTHER_TOKEN)
+                self.assertIs(record["several_tokens"], True)
+        self.assertNotIn(GOOD_TOKEN, self.log_text())
+
+    def test_tokens_glued_to_other_text_still_count_as_several(self) -> None:
+        for route in ("tcp", "udp", "dns"):
+            for name, data in (("glued together", OTHER_TOKEN + GOOD_TOKEN),
+                               ("one glued", f"x{GOOD_TOKEN} {OTHER_TOKEN}")):  # fmt: skip
+                with self.subTest(route=route, case=name):
+                    record = self.deliver(route, data.encode())
+                    self.assertIs(record["several_tokens"], True)
+
+    def test_no_token_is_not_several(self) -> None:
+        for route in ("tcp", "udp", "dns"):
+            with self.subTest(route=route):
+                record = self.deliver(route, b"nothing here")
+                self.assertIsNone(record["token"])
+                self.assertIs(record["several_tokens"], False)
+
+    def test_http_says_nothing_about_several_tokens(self) -> None:
+        for data in (http_payload(GOOD_TOKEN),
+                     f"GET /t/{GOOD_TOKEN} HTTP/1.1\r\nX: {OTHER_TOKEN}\r\n\r\n".encode()):  # fmt: skip
+            with self.subTest(data=data):
+                record = self.deliver("http", data)
+                self.assertEqual(record["token"], GOOD_TOKEN)
+                self.assertIsNone(record["several_tokens"])
+
+    def test_the_count_itself(self) -> None:
+        self.assertIs(several_tokens(b""), False)
+        self.assertIs(several_tokens(GOOD_TOKEN.encode()), False)
+        self.assertIs(several_tokens((GOOD_TOKEN * 2).encode()), True)
+        self.assertIs(several_tokens(f"{GOOD_TOKEN}\n{OTHER_TOKEN}".encode()), True)
+        self.assertIs(several_tokens(GOOD_TOKEN.encode()[:-1] + OTHER_TOKEN.encode()), False)
+
+
+class SystemDropTests(WitnessTestCase):
+    """D39: datagrams the system throws away before the Witness reads them are counted."""
+
+    def listener_health(self, witness: Witness, route: str) -> dict[str, Any]:
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        return [item for item in listeners if item["route"] == route][0]
+
+    @unittest.skipUnless(system_drops_countable(), SYSTEM_DROPS_SKIP)
+    def test_each_datagram_listener_says_it_can_count_and_starts_at_0(self) -> None:
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                item = self.listener_health(self.witness, route)
+                self.assertEqual((item["system_drops_counted"], item["system_dropped"]), (True, 0))
+        for route in ("http", "tcp"):
+            self.assertEqual(set(self.listener_health(self.witness, route)), TCP_LISTENER_KEYS)
+
+    @unittest.skipUnless(system_drops_countable(), SYSTEM_DROPS_SKIP)
+    def test_a_full_receive_buffer_is_counted_and_the_store_full_count_stays_0(self) -> None:
+        for route in ("udp", "dns"):
+            with self.subTest(route=route):
+                witness = self.start_witness()
+                listener = witness._udp if route == "udp" else witness._dns
+                assert listener is not None
+                port = listener.port
+                sent = overflow(listener, port)
+                # The count reaches the Witness with the next datagram it reads, so send more.
+                sent += send_until_read(witness, HOST, port)
+                # The count is updated before the record is stored, so it is current already.
+                item = self.listener_health(witness, route)
+                kept = len([r for r in witness.records if r["port"] == port])
+                self.assertIs(item["system_drops_counted"], True)
+                self.assertGreater(item["system_dropped"], 0)
+                self.assertEqual(item["system_dropped"] + kept, sent)
+                status, body = self.admin("/health", witness)
+                self.assertEqual((status, body["dropped"]), (200, 0))  # The store was never full.
+                other = "dns" if route == "udp" else "udp"
+                self.assertEqual(self.listener_health(witness, other)["system_dropped"], 0)
+
+    @unittest.skipUnless(system_drops_countable(), SYSTEM_DROPS_SKIP)
+    def test_a_wildcard_listener_counts_too_and_still_records_destinations(self) -> None:
+        witness = self.start_witness(bind="0.0.0.0")
+        listener = witness._udp
+        assert listener is not None
+        sent = overflow(listener, listener.port)
+        sent += send_until_read(witness, HOST, listener.port)
+        dropped = self.listener_health(witness, "udp")["system_dropped"]
+        self.assertGreater(dropped, 0)
+        self.assertEqual(dropped + len(witness.records), sent)
+        self.assertEqual({r["dst_ip"] for r in witness.records}, {HOST})
+
+    def test_a_listener_that_cannot_ask_says_it_cannot_count(self) -> None:
+        cases = {
+            "not Linux": mock.patch.object(witness_module, "_drop_counts_possible",
+                                           return_value=False),
+            "option refused": mock.patch.object(witness_module, "SO_RXQ_OVFL", 99999),
+        }  # fmt: skip
+        for name, patcher in cases.items():
+            with self.subTest(case=name):
+                with patcher:
+                    witness = self.start_witness()
+                for route in ("udp", "dns"):
+                    item = self.listener_health(witness, route)
+                    self.assertEqual((item["system_drops_counted"], item["system_dropped"]),
+                                     (False, None))  # fmt: skip
+                send_udp(witness.udp_port, GOOD_TOKEN.encode())  # It still works.
+                self.assertTrue(wait_until(lambda: len(witness.records) == 1))
+
+    def fake_listener(self, replies: list[Any], pktinfo: bool = False) -> Any:
+        """A real listener whose socket is swapped for one that gives `replies`, then stops."""
+        stop = threading.Event()
+        store = witness_module.RecordStore(self.tmp / "fake.jsonl", 100)
+        self.addCleanup(store.close)
+        listener = witness_module._UdpListener(HOST, 0, "udp", store, stop)
+        self.addCleanup(listener._sock.close)
+        listener._counts_drops, listener._system_dropped, listener._pktinfo = True, 0, pktinfo
+        real = listener._sock
+        listener.seen = []  # The drop count as it was when each record was stored.
+        original_add = store.add
+
+        def add(*args: Any, **kwargs: Any) -> None:
+            listener.seen.append(listener.system_dropped)
+            original_add(*args, **kwargs)
+
+        store.add = add  # type: ignore[method-assign]
+
+        class FakeSocket:
+            def recvmsg(self, size: int, ancillary_size: int) -> Any:
+                listener.space = ancillary_size
+                if not replies:
+                    stop.set()
+                    raise TimeoutError
+                return replies.pop(0)
+
+            def recvfrom(self, size: int) -> Any:
+                if not replies:  # Once it has stopped counting, the plain path is right.
+                    stop.set()
+                    raise TimeoutError
+                raise AssertionError("the drop count needs recvmsg")
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real, name)
+
+        listener._sock = FakeSocket()
+        return listener
+
+    def test_the_count_is_updated_before_the_record_is_stored_in_both_receive_paths(self) -> None:
+        count = (socket.SOL_SOCKET, 40, struct.pack("=I", 7))
+        pktinfo = (socket.IPPROTO_IP, socket.IP_PKTINFO, b"\0" * 8 + bytes([127, 0, 0, 1]))
+        for with_pktinfo in (False, True):
+            with self.subTest(pktinfo=with_pktinfo):
+                ancillary = [pktinfo, count] if with_pktinfo else [count]
+                first = (b"a", [], 0, (HOST, 5))  # No count attached: none thrown away yet.
+                listener = self.fake_listener([first, (b"b", ancillary, 0, (HOST, 5))],
+                                              pktinfo=with_pktinfo)  # fmt: skip
+                listener._receive()
+                self.assertEqual(listener.seen, [0, 7])
+                self.assertEqual(listener.system_dropped, 7)
+                self.assertGreaterEqual(listener.space, socket.CMSG_SPACE(4))
+
+    def test_a_count_that_was_cut_short_makes_the_listener_say_it_cannot_count(self) -> None:
+        listener = self.fake_listener([(b"a", [], socket.MSG_CTRUNC, (HOST, 5))])
+        listener._receive()
+        self.assertEqual((listener.counts_system_drops, listener.system_dropped), (False, None))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the buffer sizes are Linux's")
+    def test_a_bigger_receive_buffer_is_asked_for(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as fresh:
+            default = fresh.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+        for listener in (self.witness._udp, self.witness._dns):
+            assert listener is not None
+            self.assertGreater(listener._sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF),
+                               default)  # fmt: skip
+
+
 class AdminTests(WitnessTestCase):
     def test_requires_the_secret(self) -> None:
         for path in ("/health", "/arrivals?run=" + RUN, "/untokened", "/nothing"):
@@ -554,6 +815,8 @@ class AdminTests(WitnessTestCase):
         self.assertEqual(status, 200)
         self.assertRegex(body["instance"], r"\A[0-9a-f]{16}\Z")
         self.assertEqual(body["instance"], self.witness.instance)
+        counted = system_drops_countable()
+        drops = {"system_drops_counted": counted, "system_dropped": 0 if counted else None}
         self.assertEqual(
             body,
             {
@@ -565,9 +828,9 @@ class AdminTests(WitnessTestCase):
                     {"route": "tcp", "port": self.witness.tcp_ports[0], "address": HOST,
                      "alive": True},
                     {"route": "udp", "port": self.witness.udp_port, "address": HOST,
-                     "alive": True},
+                     "alive": True, **drops},
                     {"route": "dns", "port": self.witness.dns_port, "address": HOST,
-                     "alive": True},
+                     "alive": True, **drops},
                 ],
                 "records": 0,
                 "dropped": 0,
@@ -586,7 +849,8 @@ class AdminTests(WitnessTestCase):
         self.assertEqual([item["route"] for item in listeners], ["http", "tcp", "tcp", "udp", "dns"])
         for item in listeners:
             self.assertIs(item["alive"], True)
-            self.assertEqual(set(item), {"route", "port", "address", "alive"})
+            keys = UDP_LISTENER_KEYS if item["route"] in ("udp", "dns") else TCP_LISTENER_KEYS
+            self.assertEqual(set(item), keys)
 
     def test_a_udp_listener_whose_socket_is_closed_underneath_is_reported_not_alive(self) -> None:
         listener = self.witness._udp
@@ -927,7 +1191,8 @@ class TwoAddressTests(WitnessTestCase):
         self.assertEqual(len(listeners), len(expected))
         for item in listeners:
             self.assertIs(item["alive"], True)
-            self.assertEqual(set(item), {"route", "port", "address", "alive"})
+            keys = UDP_LISTENER_KEYS if item["route"] in ("udp", "dns") else TCP_LISTENER_KEYS
+            self.assertEqual(set(item), keys)
 
     def test_each_record_says_the_address_it_came_in_on(self) -> None:
         witness = self.two()
@@ -1071,6 +1336,7 @@ class HttpsTests(WitnessTestCase):
         self.assertEqual((record["route"], record["port"], record["token"]), ("https", port, GOOD_TOKEN))
         self.assertEqual(record["dst_ip"], HOST)
         self.assertEqual(record["bytes"], len(http_payload(GOOD_TOKEN)))
+        self.assertIsNone(record["several_tokens"])  # Only the request line path counts here.
 
     def test_over_tls_the_token_still_counts_only_in_the_request_line_path(self) -> None:
         witness = self.https_witness()

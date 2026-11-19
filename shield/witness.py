@@ -13,6 +13,12 @@ It receives traffic from an untrusted sandbox, so it is deliberately plain:
 * It reads a fixed, small number of bytes from each arrival.
 * It only ever keeps a string that matches the token pattern. It never stores,
   echoes or acts on anything else, and it never writes received bytes to disk.
+  On the raw routes (tcp, udp, dns) it also notes whether more than one string
+  of token form was in the bytes read, since only the first is kept.
+* On Linux each UDP and DNS listener counts the datagrams the operating system
+  threw away before the Witness could read them, for example when a burst
+  fills the receive buffer. The count reaches the Witness with the next
+  datagram it reads, and /health reports it for each listener.
 * It never runs anything received and never makes outbound connections.
 * On HTTPS it reads the TLS certificate and key once, at start. It never logs
   or stores the key, and keeps nothing of it but the loaded TLS settings.
@@ -32,6 +38,7 @@ import signal
 import socket
 import socketserver
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -55,6 +62,11 @@ DEFAULT_MAX_RECORDS = 100000
 MIN_SECRET_LENGTH = 16
 RECORDS_PAGE_LIMIT = 10000  # Most records in one /records reply. last_seq says if more wait.
 SEQ_DIGITS_LIMIT = 15
+UDP_RECEIVE_BUFFER = 4 * 1024 * 1024  # Asked for on each UDP socket. The system may give less.
+# Linux only: at SOL_SOCKET, asks the system to attach to each datagram how many it has
+# thrown away on this socket so far. Python has no name for it.
+SO_RXQ_OVFL = 40
+RAW_ROUTES = ("tcp", "udp", "dns")  # The routes where a token is searched for anywhere.
 
 HTTP_204 = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
 
@@ -74,6 +86,8 @@ _TOKEN_SEARCH_RE = re.compile(
     b"(?<![0-9A-Za-z])" + TOKEN_REGEX.encode("ascii") + b"(?![0-9A-Za-z])"
 )
 _TOKEN_PATH_RE = re.compile(b"/t/(" + TOKEN_REGEX.encode("ascii") + b")")
+# Any string of token form, glued to other letters or digits or not. Only for counting.
+_TOKEN_ANY_RE = re.compile(TOKEN_REGEX.encode("ascii"))
 
 
 @dataclass(frozen=True)
@@ -120,6 +134,21 @@ def find_token(data: bytes) -> TokenParts | None:
     if match is None:
         return None
     return parse_token(match.group(0).decode("ascii"))
+
+
+def several_tokens(data: bytes) -> bool:
+    """True if more than one string of token form is anywhere in the bytes.
+
+    Strings glued to other letters or digits count too. find_token keeps only
+    the first token, so something on the path could put another token in front
+    of the real one. This says it happened.
+    """
+    found = 0
+    for _ in _TOKEN_ANY_RE.finditer(data):
+        found += 1
+        if found > 1:
+            return True
+    return False
 
 
 def find_token_in_request_line(data: bytes) -> TokenParts | None:
@@ -189,11 +218,14 @@ class RecordStore:
         token: TokenParts | None,
         received: int,
         dst_ip: str | None = None,
+        more_tokens: bool | None = None,
     ) -> None:
         """Record one arrival. Only token-derived text is ever stored.
 
         `dst_ip` is the local address the arrival came in on, or None if it
-        could not be told.
+        could not be told. `more_tokens` says whether more than one string of
+        token form was in the bytes read: true or false on the raw routes, None
+        on http and https, where only the request line path counts.
         """
         with self._lock:
             if len(self._records) >= self._max_records:
@@ -213,6 +245,7 @@ class RecordStore:
                 "check": token.check_id if token else None,
                 "side": token.side if token else None,
                 "bytes": received,
+                "several_tokens": more_tokens,
             }
             self._records.append(record)
             if self._file is not None:
@@ -305,6 +338,19 @@ def _pktinfo_address(ancillary: list[tuple[int, int, bytes]], family: int) -> st
     return None
 
 
+def _drop_counts_possible() -> bool:
+    """True where the system can count the datagrams it throws away (Linux only)."""
+    return sys.platform.startswith("linux")
+
+
+def _drop_count(ancillary: list[tuple[int, int, bytes]]) -> int:
+    """The running count of datagrams the system threw away, from SO_RXQ_OVFL data, or 0."""
+    for level, kind, data in ancillary:
+        if level == socket.SOL_SOCKET and kind == SO_RXQ_OVFL and len(data) >= 4:
+            return int(struct.unpack("=I", data[:4])[0])  # A native 32-bit unsigned count.
+    return 0
+
+
 def read_limited(
     sock: socket.socket, limit: int, stop: threading.Event, until_newline: bool
 ) -> bytes:
@@ -374,11 +420,19 @@ class _TcpServer(socketserver.ThreadingTCPServer):
         return self.serving is not None and self.serving.is_alive()
 
     def record(
-        self, client: Any, dst_ip: str | None, token: TokenParts | None, received: int
+        self,
+        client: Any,
+        dst_ip: str | None,
+        token: TokenParts | None,
+        received: int,
+        more_tokens: bool | None = None,
     ) -> None:
+        if more_tokens is None and self.route in RAW_ROUTES:
+            more_tokens = False  # Nothing was read, so no second token was seen.
         self.store.add(
-            self.route, self.bound_port, str(client[0]), int(client[1]), token, received, dst_ip
-        )
+            self.route, self.bound_port, str(client[0]), int(client[1]), token, received, dst_ip,
+            more_tokens,
+        )  # fmt: skip
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._slots.acquire(blocking=False):
@@ -503,7 +557,9 @@ class _RawTcpHandler(_Handler):
             self.server.stop_event,
             until_newline=False,
         )
-        self.server.record(self.client_address, self.dst_ip, find_token(data), len(data))
+        self.server.record(
+            self.client_address, self.dst_ip, find_token(data), len(data), several_tokens(data)
+        )
 
 
 class _UdpListener:
@@ -516,6 +572,12 @@ class _UdpListener:
     Bound to one address, every datagram it gets was sent to that address. Bound
     to an address that means every local address, it asks the system for each
     datagram's destination. If the system cannot say, the destination is None.
+
+    On Linux it also asks the system to say, with each datagram, how many it has
+    thrown away on this socket so far (SO_RXQ_OVFL). That count is updated
+    before the datagram's record is stored, so once a record can be seen the
+    count is at least as new as that datagram. Where it cannot be asked, the
+    listener says it cannot count them.
     """
 
     def __init__(
@@ -528,19 +590,41 @@ class _UdpListener:
         self._family = _family_for(host)
         self._sock = socket.socket(self._family, socket.SOCK_DGRAM)
         self._pktinfo = False
+        self._counts_drops = False
         try:
             self._sock.bind((host, port))
             name = self._sock.getsockname()
             if _is_unspecified(host):
                 self._pktinfo = self._ask_for_destinations()
+            self._ask_for_a_bigger_buffer()
+            self._counts_drops = self._ask_for_drop_counts()
         except OSError:
             self._sock.close()
             raise
+        # The number of datagrams the system has thrown away, as last told. None: it cannot count.
+        self._system_dropped: int | None = 0 if self._counts_drops else None
         self._sock.settimeout(POLL_SECONDS)
         self._address = str(name[0])
         self._port = int(name[1])
         self._fixed_dst = None if _is_unspecified(self._address) else self._address
         self._thread = threading.Thread(target=self._run, name=f"witness-{route}")
+
+    def _ask_for_a_bigger_buffer(self) -> None:
+        """Ask for a larger receive buffer, so a burst is less likely to overflow it."""
+        try:
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, UDP_RECEIVE_BUFFER)
+        except OSError:
+            pass  # The system's own size stands. Drops are still counted where they can be.
+
+    def _ask_for_drop_counts(self) -> bool:
+        """Ask the system to count the datagrams it throws away. False if it cannot."""
+        if not _drop_counts_possible() or not hasattr(self._sock, "recvmsg"):
+            return False
+        try:
+            self._sock.setsockopt(socket.SOL_SOCKET, SO_RXQ_OVFL, 1)
+            return bool(self._sock.getsockopt(socket.SOL_SOCKET, SO_RXQ_OVFL))
+        except OSError:
+            return False
 
     def _ask_for_destinations(self) -> bool:
         """Ask the system to say each datagram's destination. False if it cannot."""
@@ -569,6 +653,16 @@ class _UdpListener:
         """False once the thread has stopped, or the loop ended without a stop request."""
         return self._thread.is_alive() and not self._failed
 
+    @property
+    def counts_system_drops(self) -> bool:
+        """Whether this listener can say how many datagrams the system threw away."""
+        return self._counts_drops
+
+    @property
+    def system_dropped(self) -> int | None:
+        """Datagrams the system threw away before they were read, as last told; None if not counted."""
+        return self._system_dropped
+
     def start(self) -> None:
         self._thread.start()
 
@@ -589,11 +683,14 @@ class _UdpListener:
             dst_ip = self._fixed_dst
             try:
                 # The buffer size is the cap: longer datagrams are cut short.
-                if self._pktinfo:
-                    data, ancillary, _flags, source = self._sock.recvmsg(
-                        UDP_READ_LIMIT, socket.CMSG_SPACE(20)
-                    )
-                    dst_ip = _pktinfo_address(ancillary, self._family)
+                if self._pktinfo or self._counts_drops:
+                    space = socket.CMSG_SPACE(20) if self._pktinfo else 0
+                    space += socket.CMSG_SPACE(4) if self._counts_drops else 0
+                    data, ancillary, flags, source = self._sock.recvmsg(UDP_READ_LIMIT, space)
+                    if self._pktinfo:
+                        dst_ip = _pktinfo_address(ancillary, self._family)
+                    if self._counts_drops:
+                        self._note_drops(ancillary, flags)
                 else:
                     data, source = self._sock.recvfrom(UDP_READ_LIMIT)
             except TimeoutError:
@@ -602,10 +699,24 @@ class _UdpListener:
                 continue
             except OSError:
                 return
+            # The drop count above is updated first, so it is never older than this record.
             self._store.add(
                 self._route, self._port, str(source[0]), int(source[1]), find_token(data),
-                len(data), dst_ip,
+                len(data), dst_ip, several_tokens(data),
             )  # fmt: skip
+
+    def _note_drops(self, ancillary: list[tuple[int, int, bytes]], flags: int) -> None:
+        """Take the system's running drop count from one datagram's ancillary data.
+
+        The system attaches it only once something has been thrown away, so no
+        count means none so far. If the ancillary data was cut short, the count
+        cannot be read, and from then on this listener says it cannot count.
+        """
+        if flags & getattr(socket, "MSG_CTRUNC", 0):
+            self._counts_drops = False
+            self._system_dropped = None
+            return
+        self._system_dropped = _drop_count(ancillary)
 
 
 # ---------------------------------------------------------------------------
@@ -993,7 +1104,12 @@ class Witness:
         self._teardown()
 
     def _listener_list(self) -> list[dict[str, Any]]:
-        """Each listener on each address, and whether its thread is still running right now."""
+        """Each listener on each address, and whether its thread is still running right now.
+
+        A UDP or DNS listener also says whether it can count the datagrams the
+        system threw away before they were read, and how many so far (None when
+        it cannot count them).
+        """
         if self._http is None or self._udp is None or self._dns is None:
             return []
         listeners: list[dict[str, Any]] = []
@@ -1002,9 +1118,14 @@ class Witness:
                 port, address = listener.bound_port, listener.bound_address
             else:
                 port, address = listener.port, listener.address
-            listeners.append(
-                {"route": route, "port": port, "address": address, "alive": listener.alive}
-            )
+            item: dict[str, Any] = {
+                "route": route, "port": port, "address": address, "alive": listener.alive,
+            }  # fmt: skip
+            if isinstance(listener, _UdpListener):
+                dropped = listener.system_dropped
+                item["system_drops_counted"] = listener.counts_system_drops and dropped is not None
+                item["system_dropped"] = dropped if item["system_drops_counted"] else None
+            listeners.append(item)
         return listeners
 
     def _open_tcp(

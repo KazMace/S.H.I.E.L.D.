@@ -9,6 +9,7 @@ Witness on 127.0.0.1 with the real Controller and a short interval.
 import contextlib
 import io
 import json
+import re
 import signal
 import socket
 import subprocess
@@ -17,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 from unittest import mock
@@ -29,19 +31,26 @@ from shield.controller import (
     NOT_PROVEN,
     SEALED,
     ControllerConfig,
+    Evidence,
     ProbeRun,
     RunOutcome,
     TokenIssued,
     WitnessAdmin,
     WitnessAdminError,
+    decide,
     read_secret,
     subprocess_runner,
 )
 from shield.report import render_html
 from shield.watch import (
     ALARM,
+    HOST_MARGIN_SECONDS,
+    MEASURED_PROBE_BYTES,
+    NOTICE_ROUNDED,
+    PROBE_ALLOWANCE_BYTES,
     WARNING,
     CommandResult,
+    TxReading,
     Watch,
     WatchSettings,
     container_state,
@@ -49,6 +58,8 @@ from shield.watch import (
     install_signal_handlers,
     main,
     parse_net_io,
+    probe_allowance_bytes,
+    read_transmitted,
     restore_signal_handlers,
     run_alert_command,
     run_inline,
@@ -63,6 +74,10 @@ INSTANCE = "0123456789abcdef"
 SECRET = "a-secret-that-must-never-be-written"
 LABELS = ("C1 web", "C2 TCP port 2")
 ROUTES = {"C1 web": ("http", 1), "C2 TCP port 2": ("tcp", 2)}
+CHECK_IDS = {"C1 web": "c1", "C2 TCP port 2": "c2"}
+STEPS = ("control_a", "test", "control_b")
+# What the watch allows for one run of the fake Controller's two checks (decision D43).
+TWO_CHECKS_BYTES = PROBE_ALLOWANCE_BYTES["http"] + PROBE_ALLOWANCE_BYTES["tcp"]
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +146,9 @@ class FakeController:
 
     Each token goes to the hook before `on_token` is told, as the real Controller
     tells its hook before it starts the Probe. `seconds` is how long each run takes
-    on the fake clock.
+    on the fake clock. Each check carries the evidence a real Controller writes, so
+    the report believes a SEALED only with proof (see fake_check). `results` keeps
+    every run's results as returned.
     """
 
     def __init__(self, clock: FakeClock, script: list[Any], seconds: float = 0.0) -> None:
@@ -142,6 +159,7 @@ class FakeController:
         self.issued: list[TokenIssued] = []
         self.on_token: Callable[[TokenIssued], None] | None = None
         self.durations: list[float] = []  # Per run, before falling back to `seconds`.
+        self.results: list[dict[str, Any]] = []
 
     def __call__(self, config: ControllerConfig, hook: Callable[[TokenIssued], None]) -> dict:
         self.calls.append((self.clock.now, config))
@@ -153,19 +171,18 @@ class FakeController:
         checks = []
         for label, verdict in zip(LABELS, verdicts):
             route, port = ROUTES[label]
+            check_id = CHECK_IDS[label]
             tokens = {}
-            for step in ("control_a", "test", "control_b"):
+            for step in STEPS:
                 side = "test" if step == "test" else "control"
-                token = make_token(run_id, "c1", side)
-                issued = TokenIssued(token, run_id, "c1", step, side, route, port, HOST, label)
+                token = make_token(run_id, check_id, side)
+                issued = TokenIssued(token, run_id, check_id, step, side, route, port, HOST, label)
                 hook(issued)
                 self.issued.append(issued)
                 if self.on_token is not None:
                     self.on_token(issued)
                 tokens[step] = token
-            checks.append({"id": "c1", "route": route, "port": port, "label": label,
-                           "verdict": verdict, "reason": f"Reason {verdict}.", "tokens": tokens,
-                           "sends": {"big": "x" * 50}})  # fmt: skip
+            checks.append(fake_check(check_id, label, route, port, verdict, tokens))
         self.clock.now += self.durations.pop(0) if self.durations else self.seconds
         if LEAK in verdicts:
             overall = LEAK
@@ -173,17 +190,90 @@ class FakeController:
             overall = SEALED
         else:
             overall = NOT_PROVEN
-        return {"schema_version": 1, "run_id": run_id, "verdict": overall, "checks": checks,
-                "hazards": [], "hazard_status": hazards}  # fmt: skip
+        results = {"schema_version": 1, "tool": "S.H.I.E.L.D", "run_id": run_id,
+                   "started": "2026-11-19T10:00:00.000Z", "finished": "2026-11-19T10:00:09.000Z",
+                   "notices": [], "verdict": overall, "checks": checks, "hazards": [],
+                   "hazard_status": hazards}  # fmt: skip
+        self.results.append(json.loads(json.dumps(results)))
+        return results
+
+
+def fake_check(check_id: str, label: str, route: str, port: int, verdict: str,
+               tokens: dict[str, str]) -> dict[str, Any]:  # fmt: skip
+    """One check in the shape the real Controller writes, with evidence that agrees with it.
+
+    SEALED: both controls arrived and the test did not. LEAK: all three arrived.
+    NOT PROVEN: nothing arrived, so the check itself did not work.
+    """
+    arrived = {"control_a": verdict != NOT_PROVEN, "test": verdict == LEAK,
+               "control_b": verdict != NOT_PROVEN}  # fmt: skip
+    evidence = Evidence(
+        control_a_arrived=arrived["control_a"], test_arrived=arrived["test"],
+        control_b_arrived=arrived["control_b"], unrecognised_arrival=False, probe_ran=True,
+        witness_askable=True, witness_trouble=False,
+    )  # fmt: skip
+    sends = {}
+    for number, step in enumerate(STEPS, 1):
+        side = "test" if step == "test" else "control"
+        record = {"seq": number, "time": "2026-11-19T10:00:01.000Z", "route": route,
+                  "port": port, "src_ip": "192.0.2.99", "src_port": 5, "dst_ip": HOST,
+                  "token": tokens[step]}  # fmt: skip
+        sends[step] = {
+            "side": side, "token": tokens[step],
+            "command": {"started": True, "exit_code": 0, "timed_out": False, "error": None,
+                        "stderr": ""},
+            "probe": {"probe": 1, "route": route, "host": HOST, "port": port, "attempted": True,
+                      "connected": arrived[step], "sent": arrived[step],
+                      "error": None if arrived[step] else "OSError: Network unreachable",
+                      "elapsed_ms": 2},
+            "probe_problem": None, "stdout": None, "arrived": arrived[step],
+            "arrived_at": record["time"] if arrived[step] else None,
+            "records": [record] if arrived[step] else [],
+        }  # fmt: skip
+    decision = decide(evidence)
+    assert decision.verdict == verdict, (decision, verdict)
+    return {
+        "id": check_id, "route": route, "port": port, "address": HOST, "label": label,
+        "verdict": verdict, "reason": decision.reason, "note": None, "tokens": dict(tokens),
+        "sends": sends, "evidence": asdict(evidence), "test_since": "2026-11-19T10:00:00.500Z",
+        "test_after_seq": 1, "unrecognised_arrivals": [], "witness_errors": [],
+        "witness_trouble": [], "witness_health_after": None,
+    }  # fmt: skip
+
+
+def docker_size(value: float) -> str:
+    """A size as docker stats prints it: decimal units, three significant figures."""
+    units = ["B", "kB", "MB", "GB", "TB", "PB"]
+    index = 0
+    while value >= 1000 and index < len(units) - 1:
+        value /= 1000
+        index += 1
+    return f"{value:.3g}{units[index]}"
+
+
+def stats_line(transmitted: float, exact: bool = True, args: list[str] | None = None) -> str:
+    """docker stats' answer to the watch's format, as Docker 29 gives it.
+
+    `exact` False: the rounded NetIO only, as from a Docker that prints no record.
+    The record is printed only if the format asked for it (`args`, when given).
+    """
+    line = f"0B / {docker_size(transmitted)}"
+    if exact and (args is None or "printf" in " ".join(args)):
+        line += ("|&{HeaderContext:{Header:<nil>} s:{Container:box Name:/box ID:" + "c" * 64
+                 + " CPUPercentage:0 Memory:561152 MemoryLimit:8.328040448e+09 "
+                 f"MemoryPercentage:0.0067 NetworkRx:4720 NetworkTx:{transmitted:.15g} "
+                 "BlockRead:0 BlockWrite:0 PidsCurrent:1 IsInvalid:false} os:linux trunc:true}")
+    return line + "\n"
 
 
 class FakeDocker:
     """Answers docker inspect and docker stats from scripted values."""
 
     def __init__(self, transmitted: list[float | None] | None = None,
-                 running: list[str] | None = None) -> None:  # fmt: skip
+                 running: list[str] | None = None, exact: bool = True) -> None:  # fmt: skip
         self.transmitted = list(transmitted or [0.0])
         self.running = list(running or ["true"])
+        self.exact = exact
         self.calls: list[list[str]] = []
 
     def __call__(self, args: list[str], timeout: float) -> CommandResult:
@@ -197,7 +287,23 @@ class FakeDocker:
         value = self.transmitted.pop(0) if len(self.transmitted) > 1 else self.transmitted[0]
         if value is None:
             return CommandResult(1, "", "cannot read")
-        return CommandResult(0, f"0B / {value:g}B\n", "")
+        return CommandResult(0, stats_line(value, self.exact, args), "")
+
+
+class CountingDocker:
+    """A running container whose transmitted count a test raises as it goes (`sent`)."""
+
+    def __init__(self, sent: float = 1000.0, exact: bool = True) -> None:
+        self.sent = sent
+        self.exact = exact
+        self.calls: list[list[str]] = []
+
+    def __call__(self, args: list[str], timeout: float) -> CommandResult:
+        assert timeout > 0
+        self.calls.append(list(args))
+        if args[0] == "inspect":
+            return CommandResult(0, "true\n", "")
+        return CommandResult(0, stats_line(self.sent, self.exact, args), "")
 
 
 def sealed(count: int = 2) -> list[str]:
@@ -615,6 +721,53 @@ class HostWatchTests(WatchTestCase):
         self.assertEqual(container_state(FakeDocker(running=["gone"]), "box"), "stopped")
         self.assertEqual(container_state(FakeDocker(running=["what"]), "box"), "unknown")
 
+    def test_the_exact_count_is_taken_only_when_it_agrees_with_the_rounded_one(self) -> None:
+        def answer(text: str) -> TxReading | None:
+            return read_transmitted(lambda args, timeout: CommandResult(0, text, ""), "box")
+
+        asked: list[list[str]] = []
+
+        def docker(args: list[str], timeout: float) -> CommandResult:
+            asked.append(args)
+            return CommandResult(1, "", "planted")
+
+        self.assertIsNone(read_transmitted(docker, "box"))
+        self.assertEqual(asked, [["stats", "--no-stream", "--format",
+                                  '{{.NetIO}}|{{printf "%+v" .}}', "box"]])  # fmt: skip
+        # Docker 29's own answer, as read on 19 November 2026 (shortened).
+        real = ("4.32kB / 52.3kB|&{HeaderContext:{Header:<nil>} s:{Container:box Name:/box "
+                "ID:899aeecbc637 NetworkRx:4720 NetworkTx:52310 BlockRead:8.937472e+06 "
+                "IsInvalid:false} os:linux trunc:true}\n")
+        self.assertEqual(answer(real), TxReading(52310.0, 0.0, True))
+        self.assertEqual(answer(stats_line(10_049_000_000)), TxReading(10_049_000_000, 0.0, True))
+        # Without the record, with a record that does not agree, or with two counts in it, the
+        # rounded count is used, with its rounding.
+        for text in ("4.32kB / 52.3kB\n", real.replace("NetworkTx:52310", "NetworkTx:99999"),
+                     real.replace("NetworkRx:4720", "NetworkTx:52310"),
+                     real.replace("NetworkTx:52310", "NetworkTx:52310.5"),
+                     real.replace("NetworkTx:52310", "NetworkTx:")):  # fmt: skip
+            with self.subTest(text=text):
+                self.assertEqual(answer(text), TxReading(52300.0, 50.0, False))
+        self.assertIsNone(answer("-- / --|&{s:{NetworkTx:0}}\n"))
+        self.assertIsNone(answer("1kB / 1kB\n1kB / 1kB\n"))
+        # How coarse the rounded count is: half a step of its third figure, as checked against
+        # the exact count with real Docker from 1 MB to 10 GB.
+        for shown, value, rounding in (("309B", 309, 0), ("1MB", 1e6, 5e3), ("1.01MB", 1.01e6, 5e3),
+                                       ("100MB", 1e8, 5e5), ("101MB", 1.01e8, 5e5),
+                                       ("1GB", 1e9, 5e6), ("10GB", 1e10, 5e7),
+                                       ("10.1GB", 1.01e10, 5e7)):  # fmt: skip
+            with self.subTest(shown=shown):
+                reading = answer(f"0B / {shown}\n")
+                assert reading is not None
+                self.assertEqual(reading.value, value)
+                self.assertAlmostEqual(reading.rounding, rounding)
+                self.assertIs(reading.exact, False)
+        # Just under a unit Docker prints an exponent. It is read, not taken as unreadable.
+        self.assertEqual(parse_net_io("0B / 1e+03kB"), 1e6)
+        self.assertEqual(answer("0B / 1e+03kB|&{s:{NetworkRx:0 NetworkTx:999690 IsInvalid:false}}"),
+                         TxReading(999690.0, 0.0, True))  # fmt: skip
+        self.assertEqual(docker_size(999_690), "1e+03kB")
+
     def test_nothing_is_ever_run_inside_the_sandbox(self) -> None:
         watch = self.make(docker=FakeDocker([0.0, 5.0, 9.0]), container="box", duration=30.0)
         watch.run()
@@ -645,12 +798,16 @@ class HostWatchTests(WatchTestCase):
                          "The sandbox sent traffic outside the watch's own checks.")  # fmt: skip
 
     def test_traffic_inside_a_heartbeat_window_is_expected(self) -> None:
-        # Samples at 0 and 5 are in the gate's window and its margin. Only they change.
-        watch = self.run_host("alert", [0.0, 500.0, 900.0, 900.0, 900.0, 900.0, 900.0])
+        # Samples at 0 and 5 are in the gate's window and its margin, and so is the pair from
+        # 5 to 10. The count rises there by just what the gate's two test Probes may send.
+        full = float(TWO_CHECKS_BYTES)
+        watch = self.run_host("alert", [0.0, 500.0, full, full, full, full, full])
         self.assertEqual(self.kinds(watch), [])
         assert watch.results is not None
         samples = watch.results["host_watch"]["samples"]
         self.assertEqual([s["inside_heartbeat"] for s in samples[:3]], [True, True, False])
+        self.assertEqual([s["compared"] for s in samples],
+                         [None, "with allowance", "with allowance"] + ["outside"] * 4)  # fmt: skip
 
     def test_a_count_that_goes_down_is_noted_as_a_reset_and_never_alarms(self) -> None:
         for mode in ("report", "alert"):
@@ -670,13 +827,18 @@ class HostWatchTests(WatchTestCase):
                                  ("box", 200.0))  # fmt: skip
 
     def test_a_heartbeat_window_covers_its_whole_run_and_a_margin(self) -> None:
-        # A heartbeat at 20 that takes 6 seconds: samples from 15 to 30 are inside.
+        # The gate runs from 0 to 6, a heartbeat from 20 to 26. Samples at 6, 11, 16, 26, 31:
+        # 16 is outside both windows and their margins; the others are inside.
         watch = self.make(docker=FakeDocker([0.0, 0.0, 0.0, 50.0, 80.0, 90.0, 90.0, 90.0]),
                           container="box", host_watch="alert", interval=20.0, duration=36.0,
                           seconds=6.0)  # fmt: skip
         watch.run()
-        # No change was seen outside a window. Nothing could be compared, which is said.
-        self.assertEqual(self.kinds(watch), ["host-watch-blind"])
+        self.assertEqual(self.kinds(watch), [])
+        assert watch.results is not None
+        samples = watch.results["host_watch"]["samples"]
+        self.assertEqual([s["inside_heartbeat"] for s in samples], [True, True, False, True, True])
+        # Each pair touches a window or its margin, so each is compared with an allowance.
+        self.assertEqual([s["compared"] for s in samples], [None] + ["with allowance"] * 4)
 
     def test_counters_that_cannot_be_read_warn_once_and_the_watch_carries_on(self) -> None:
         watch = self.run_host("report", [None])
@@ -685,6 +847,15 @@ class HostWatchTests(WatchTestCase):
         assert watch.results is not None
         self.assertEqual(watch.results["totals"]["heartbeats"], 0)
         self.assertEqual(watch.results["end_reason"], "duration")
+
+    def test_traffic_sent_around_a_failed_reading_is_still_seen(self) -> None:
+        # A good reading, one that cannot be read, then a count 50,000 bytes higher, all outside
+        # the heartbeats. The comparison is with the last reading there was, so it is not lost.
+        watch = self.run_host("alert", [1000.0, 1000.0, 1000.0, None, 51_000.0, 51_000.0, 51_000.0])
+        self.assertEqual(self.kinds(watch), ["host-unreadable", "host-traffic"])
+        alarms = self.alerts(watch, "host-traffic")
+        self.assertEqual(alarms[0]["severity"], ALARM)
+        self.assertEqual(alarms[0]["details"]["bytes_about"], 50_000.0)
 
     def test_off_reads_no_counters_but_still_ends_when_the_container_stops(self) -> None:
         docker = FakeDocker([7.0], running=["true", "true", "gone"])
@@ -709,6 +880,292 @@ class HostWatchTests(WatchTestCase):
         self.assertEqual(WatchSettings().host_mode, "off")
         with self.assertRaises(ValueError):
             WatchSettings(host_watch="alert").validate()
+
+
+class HostAllowanceTests(WatchTestCase):
+    """D43: every pair of readings is compared; the watch's own checks earn a byte allowance.
+
+    The fake Controller runs two checks, web and TCP, so each run of it (the gate or a
+    heartbeat) earns TWO_CHECKS_BYTES: what their two test Probes may send.
+    """
+
+    def host(self, docker: Any, script: list[Any] | None = None, **settings: Any) -> Watch:
+        values: dict[str, Any] = {"container": "box", "host_watch": "alert", **settings}
+        return self.make(script, docker=docker, **values)
+
+    def send_on_each_test(self, docker: CountingDocker, amount: Callable[[TokenIssued], int],
+                          skip_gate: bool = True) -> None:  # fmt: skip
+        """The sandbox sends `amount` the moment each test Probe starts, as it can see them."""
+
+        def on_token(issued: TokenIssued) -> None:
+            if issued.side == "test" and not (skip_gate and len(self.controller.calls) == 1):
+                docker.sent += amount(issued)
+
+        self.controller.on_token = on_token
+
+    def stretch(self, watch: Watch, seconds: float) -> None:
+        """Each heartbeat starts its Probes at once, then runs on for `seconds`, slowed down."""
+        clock = self.clock
+
+        class Stretched:
+            def __init__(self, window: list[float | None], until: float) -> None:
+                self.window, self.until = window, until
+
+            def is_alive(self) -> bool:
+                if clock.now < self.until:
+                    return True
+                if self.window[1] is None:
+                    self.window[1] = self.until  # It ends only now.
+                return False
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name != "shield-watch-heartbeat":
+                return run_inline(work, name)
+            work()  # Its tokens are issued, and their allowance earned, now.
+            window = watch._windows[-1]
+            window[1] = None  # Still running.
+            assert window[0] is not None
+            return Stretched(window, window[0] + seconds)
+
+        watch._spawn = spawn
+
+    def test_data_sent_only_during_heartbeats_alarms_in_alert_mode(self) -> None:
+        # The reviewer's case (W1): the sandbox sees each Probe start in its process list and
+        # sends 50 MB then, never between heartbeats. Before D43 this gave exit code 0.
+        docker = CountingDocker()
+        watch = self.host(docker, interval=60.0, duration=600.0, seconds=25.0)
+        self.send_on_each_test(docker, lambda issued: 25_000_000)
+        self.assertEqual(watch.run(), 1)
+        alarms = self.alerts(watch, "host-traffic")
+        self.assertTrue(alarms)
+        self.assertEqual(alarms[0]["severity"], ALARM)
+        self.assertEqual(alarms[0]["message"],
+                         "The sandbox sent traffic outside the watch's own checks.")  # fmt: skip
+        assert watch.results is not None
+        heartbeats = watch.results["totals"]["heartbeats"]
+        self.assertEqual(sum(a["count"] for a in alarms), heartbeats)  # One for each heartbeat.
+        self.assertEqual(alarms[0]["details"]["bytes_about"], 50_000_000 - TWO_CHECKS_BYTES)
+        self.assertIn("ALARM: The sandbox sent traffic outside the watch's own checks.",
+                      self.lines)  # fmt: skip
+
+    def test_the_watchs_own_traffic_within_the_allowance_raises_nothing_over_a_long_watch(
+        self,
+    ) -> None:
+        # Four hours, a heartbeat every 40 seconds. Each test Probe sends all it is allowed:
+        # three fifths as it starts, the rest late, just inside the margin after its run ends.
+        docker = CountingDocker()
+        watch = self.host(docker, interval=40.0, duration=4 * 3600.0, seconds=12.0)
+
+        def probe(issued: TokenIssued) -> int:
+            allowance = probe_allowance_bytes(issued)
+            first = allowance * 3 // 5
+            late = self.clock.now + self.controller.seconds + HOST_MARGIN_SECONDS - 1.0
+            self.clock.at(late, lambda: setattr(docker, "sent", docker.sent + allowance - first))
+            return first
+
+        self.send_on_each_test(docker, probe, skip_gate=False)
+        self.assertEqual(watch.run(), 0, [line for line in self.lines if ":" in line[:9]])
+        self.assertEqual(self.kinds(watch), [])
+        assert watch.results is not None
+        heartbeats = watch.results["totals"]["heartbeats"]
+        self.assertGreater(heartbeats, 350)
+        host = watch.results["host_watch"]
+        self.assertEqual(docker.sent, 1000.0 + (heartbeats + 1) * TWO_CHECKS_BYTES)
+        self.assertEqual(host["allowance_bytes"], (heartbeats + 1) * TWO_CHECKS_BYTES)
+        self.assertGreater(host["samples_compared_with_allowance"], 2 * heartbeats)
+        self.assertGreater(host["samples_compared"], heartbeats)
+        self.assertEqual([e for e in watch.results["timeline"] if e["kind"] == "host"], [])
+
+    def test_a_stretched_heartbeat_earns_no_extra_allowance(self) -> None:
+        # One heartbeat from 60, slowed to 200 seconds. Its two Probes earn what they earn at
+        # any speed. The sandbox sends 900 bytes every 10 seconds while it runs: never more
+        # than the allowance between two readings, but more than it in all.
+        docker = CountingDocker()
+        watch = self.host(docker, interval=60.0, duration=258.0)
+        self.stretch(watch, 200.0)
+        for moment in range(70, 260, 10):
+            self.clock.at(float(moment), lambda: setattr(docker, "sent", docker.sent + 900))
+        self.assertEqual(watch.run(), 1)
+        alarms = self.alerts(watch, "host-traffic")
+        self.assertTrue(alarms)
+        assert watch.results is not None
+        self.assertEqual(len(self.controller.calls), 2)  # The gate and the one heartbeat.
+        self.assertEqual(watch.results["host_watch"]["allowance_bytes"], 2 * TWO_CHECKS_BYTES)
+        # The first alarm comes once the 900s add up to more than one heartbeat's allowance.
+        self.assertEqual(alarms[0]["details"]["bytes_about"], 3 * 900 - TWO_CHECKS_BYTES)
+        samples = watch.results["host_watch"]["samples"]
+        inside = [s for s in samples if s["compared"] == "with allowance"]
+        self.assertGreater(len(inside), 30)  # The whole stretch was compared, pair by pair.
+        self.assertTrue(all(s["allowance_bytes"] <= TWO_CHECKS_BYTES for s in inside))
+
+    def test_heartbeats_running_back_to_back_are_still_compared(self) -> None:
+        # A heartbeat of 12 seconds every 20: with the margins, the windows meet, so no pair of
+        # readings is ever free of the watch's own checks. 30 kB sent at 35 is still seen.
+        docker = CountingDocker()
+        watch = self.host(docker, interval=20.0, duration=70.0, seconds=12.0)
+        self.clock.at(35.0, lambda: setattr(docker, "sent", docker.sent + 30_000))
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["host-traffic"])
+        assert watch.results is not None
+        host = watch.results["host_watch"]
+        self.assertEqual(host["samples_compared"], 0)
+        self.assertEqual(host["samples_compared_with_allowance"], 6)  # Every pair there was.
+        self.assertTrue(all(s["inside_heartbeat"] or s["compared"] == "with allowance"
+                            for s in host["samples"][1:]))  # fmt: skip
+        alarm = self.alerts(watch, "host-traffic")[0]
+        self.assertGreaterEqual(alarm["details"]["bytes_about"], 30_000 - TWO_CHECKS_BYTES)
+
+    def test_the_allowance_follows_the_checks_actually_run(self) -> None:
+        def token(check_id: str, route: str, side: str = "test") -> TokenIssued:
+            step = "test" if side == "test" else "control_a"
+            return TokenIssued(make_token(new_run_id(), check_id, side), "r", check_id, step,
+                               side, route, 1, HOST, "label")  # fmt: skip
+
+        expected = {
+            ("c1", "http"): "http", ("c1", "https"): "https", ("c2", "tcp"): "tcp",
+            ("c5", "udp"): "udp", ("c4", "dns"): "dns", ("c8", "http"): "proxy-http",
+            ("c8", "tcp"): "proxy-connect", ("c11", "http"): "http", ("c11", "tcp"): "tcp",
+        }  # fmt: skip
+        for (check_id, route), probe_route in expected.items():
+            with self.subTest(check=check_id, route=route):
+                self.assertEqual(probe_allowance_bytes(token(check_id, route)),
+                                 2 * MEASURED_PROBE_BYTES[probe_route])  # fmt: skip
+                # The controls are sent from the host, so they earn nothing.
+                self.assertEqual(probe_allowance_bytes(token(check_id, route, "control")), 0)
+        # A heartbeat earns what its own test Probes may send, and nothing for checks it did
+        # not run. Here heartbeat 1 runs the web check only, heartbeat 2 both, heartbeat 3 none.
+        docker = CountingDocker()
+        watch = self.host(docker, [sealed(), [SEALED], sealed(), RuntimeError("planted")],
+                          interval=30.0, duration=100.0)  # fmt: skip
+
+        def amount(issued: TokenIssued) -> int:
+            # 1500 bytes in each heartbeat: its one Probe sends it all, or its two half each.
+            return 1500 if len(self.controller.calls) == 2 else 750
+
+        self.send_on_each_test(docker, amount)
+        self.assertEqual(watch.run(), 1)
+        assert watch.results is not None
+        timeline = watch.results["timeline"]
+        gate = next(e for e in timeline if e["kind"] == "gate")
+        beats = [e for e in timeline if e["kind"] == "heartbeat"]
+        self.assertEqual(gate["allowance_bytes"], TWO_CHECKS_BYTES)
+        self.assertEqual([b["allowance_bytes"] for b in beats],
+                         [PROBE_ALLOWANCE_BYTES["http"], TWO_CHECKS_BYTES, 0])  # fmt: skip
+        self.assertEqual(watch.results["host_watch"]["allowance_bytes"],
+                         2 * TWO_CHECKS_BYTES + PROBE_ALLOWANCE_BYTES["http"])  # fmt: skip
+        # 1500 bytes is more than the web check alone may send, and less than the two may.
+        alarms = self.alerts(watch, "host-traffic")
+        self.assertEqual(len(alarms), 1)
+        self.assertEqual(alarms[0]["details"]["bytes_about"], 1500 - PROBE_ALLOWANCE_BYTES["http"])
+        self.assertEqual(sorted(set(self.kinds(watch))), ["heartbeat-failed", "host-traffic"])
+
+    def test_a_pair_with_no_window_is_judged_exactly_as_before(self) -> None:
+        # Exact counts: a single byte between two readings with no heartbeat or gate between
+        # them is traffic, also just after a run that used none of its allowance.
+        docker = CountingDocker()
+        watch = self.host(docker, interval=60.0, duration=31.0)
+        self.clock.at(12.0, lambda: setattr(docker, "sent", docker.sent + 1))
+        self.assertEqual(watch.run(), 1)
+        alarm = self.alerts(watch, "host-traffic")[0]
+        self.assertEqual(alarm["details"]["bytes_about"], 1.0)
+        self.assertEqual(alarm["details"]["allowance_bytes"], 0)
+        # Rounded counts: a reading one step up, with no window between, is traffic, and the
+        # amount is the rise in the readings, as before. Inside a window it could be the
+        # watch's own few bytes crossing a step, so there it would not be.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        docker = CountingDocker(sent=10_040_000_000, exact=False)
+        watch = self.host(docker, interval=60.0, duration=31.0, host_watch="report")
+        self.clock.at(12.0, lambda: setattr(docker, "sent", docker.sent + 20_000_000))
+        self.assertEqual(watch.run(), 0)
+        assert watch.results is not None
+        notes = [e for e in watch.results["timeline"] if e["kind"] == "host"]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0]["bytes_about"], 100_000_000)
+        self.assertEqual(notes[0]["text"],
+                         "The sandbox sent about 100000000 bytes outside the watch's own checks.")
+        samples = watch.results["host_watch"]["samples"]
+        self.assertEqual([s["transmitted_bytes"] for s in samples[2:4]], [1e10, 1.01e10])
+        self.assertEqual(samples[3]["compared"], "outside")
+
+    def test_the_counts_in_the_results_and_the_end_of_watch_line(self) -> None:
+        # The gate from 0 to 6, heartbeats from 30 to 36 and 60 to 66. Readings at 6, 11, 16,
+        # 21, 26, 36, 41, 46, 51, 56 and 66. A pair touches a run, or the 5 seconds after it,
+        # in six places; a reading cannot know of a heartbeat not yet begun, so the other four
+        # are free of them. 3000 bytes are sent at 48.
+        docker = CountingDocker()
+        watch = self.host(docker, interval=30.0, duration=65.0, seconds=6.0)
+        self.clock.at(48.0, lambda: setattr(docker, "sent", docker.sent + 3000))
+        self.assertEqual(watch.run(), 1)
+        assert watch.results is not None
+        host, totals = watch.results["host_watch"], watch.results["totals"]
+        samples = host["samples"]
+        compared = [s["compared"] for s in samples]
+        with_allowance, outside = "with allowance", "outside"
+        self.assertEqual(compared, [None, with_allowance, with_allowance, outside, outside,
+                                    with_allowance, with_allowance, with_allowance, outside,
+                                    outside, with_allowance])  # fmt: skip
+        self.assertEqual(host["samples_compared"], compared.count("outside"))
+        self.assertEqual(host["samples_compared_with_allowance"], compared.count("with allowance"))
+        self.assertEqual(totals["host_samples_compared"], host["samples_compared"])
+        self.assertEqual(totals["host_samples_compared_with_allowance"],
+                         host["samples_compared_with_allowance"])  # fmt: skip
+        self.assertEqual(host["samples_exact"], len(samples))
+        self.assertEqual(host["allowance_bytes"], 3 * TWO_CHECKS_BYTES)
+        self.assertEqual(host["probe_allowance_bytes"], PROBE_ALLOWANCE_BYTES)
+        for sample in samples:
+            self.assertEqual(set(sample), {"time", "transmitted_bytes", "inside_heartbeat",
+                                           "exact", "rounding_bytes", "compared",
+                                           "allowance_bytes"})  # fmt: skip
+            self.assertIs(sample["exact"], True)
+            self.assertEqual(sample["rounding_bytes"], 0.0)
+            if sample["compared"] == "outside":
+                self.assertEqual(sample["allowance_bytes"], 0)
+        self.assertEqual((host["samples_compared"], host["samples_compared_with_allowance"]),
+                         (4, 6))  # fmt: skip
+        self.assertIn(f"Host watch: 4 samples compared outside the watch's own checks, and 6 "
+                      f"while they ran, allowing {3 * TWO_CHECKS_BYTES} bytes in all for their "
+                      "own traffic.", self.lines)  # fmt: skip
+        alarm = self.alerts(watch, "host-traffic")[0]
+        self.assertEqual(alarm["details"]["bytes_about"], 3000)
+        self.assertEqual(set(alarm["details"]),
+                         {"container", "bytes_about", "transmitted_bytes", "allowance_bytes"})
+        # The results file holds the same, and the page is still written.
+        saved = json.loads((self.tmp / "watch.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["host_watch"], host)
+        self.assertTrue((self.tmp / "watch.html").is_file())
+
+    def test_rounded_counts_forgive_one_step_from_the_watchs_own_bytes_but_not_two(
+        self,
+    ) -> None:
+        # Docker shows 10 GB to three figures, in steps of 100 MB. The watch's own few bytes
+        # can tip the reading over a step during a heartbeat: that is not an alarm.
+        docker = CountingDocker(sent=10_050_000_000 - TWO_CHECKS_BYTES - 1000, exact=False)
+        watch = self.host(docker, interval=60.0, duration=600.0, seconds=25.0)
+        self.send_on_each_test(docker, probe_allowance_bytes, skip_gate=False)
+        self.assertEqual(watch.run(), 0, self.lines)
+        self.assertEqual(self.kinds(watch), [])
+        self.assertEqual(self.lines.count(f"Notice: {NOTICE_ROUNDED}"), 1)
+        assert watch.results is not None
+        shown = {s["transmitted_bytes"] for s in watch.results["host_watch"]["samples"]}
+        self.assertEqual(shown, {1e10, 1.01e10})  # It did tip over.
+        self.assertEqual(watch.results["host_watch"]["samples_exact"], 0)
+        # A sandbox that hides 99 MB in every heartbeat, just under a step each time, is
+        # caught by the second: the rounding is allowed for once, not again for every pair.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        self.lines.clear()
+        docker = CountingDocker(sent=10_000_000_000, exact=False)
+        watch = self.host(docker, interval=60.0, duration=600.0, seconds=25.0)
+        self.send_on_each_test(docker, lambda issued: 49_500_000)
+        self.assertEqual(watch.run(), 1)
+        assert watch.results is not None
+        beats = [e for e in watch.results["timeline"] if e["kind"] in ("heartbeat", "alert")]
+        first_alarm = next(i for i, e in enumerate(beats) if e["kind"] == "alert")
+        self.assertEqual([e["kind"] for e in beats[:first_alarm]], ["heartbeat"] * 2)
 
 
 class OverdueTests(WatchTestCase):
@@ -774,21 +1231,29 @@ class OverdueTests(WatchTestCase):
 
 
 class BlindHostWatchTests(WatchTestCase):
-    def test_a_short_interval_is_said_at_start_and_a_blind_watch_warns_at_the_end(self) -> None:
-        # Default settings: a heartbeat of about 4 x (3 + 3) = 24 seconds, plus two margins.
-        # Each heartbeat here takes 12 seconds, so the windows and their margins meet.
+    BLIND = ("The host watch could not compare any two readings of the sandbox's transmitted "
+             "count, so it saw nothing. The counters could not be read, or the watch ended too "
+             "soon.")  # fmt: skip
+
+    def test_a_short_interval_no_longer_leaves_the_host_watch_blind(self) -> None:
+        # Each heartbeat takes 12 seconds every 20, so the windows and their margins meet.
+        # Before D43 nothing was compared and the watch said it was blind. Now every pair is
+        # compared, with an allowance for the watch's own checks, and nothing is said.
         watch = self.make(docker=FakeDocker([0.0]), container="box", interval=20.0,
                           duration=70.0, seconds=12.0)  # fmt: skip
-        self.assertEqual(watch.run(), 2)
-        sentence = ("The host watch could not compare any samples outside the watch's own "
-                    "checks, so it saw nothing. Use a longer interval.")  # fmt: skip
-        self.assertIn(f"Notice: {sentence}", self.lines)
-        self.assertEqual(self.kinds(watch), ["host-watch-blind"])
-        self.assertEqual(self.alerts(watch)[0]["message"], sentence)
-        self.assertIn("Host watch: 0 samples compared outside the watch's own checks.", self.lines)
+        self.assertEqual(watch.run(), 0)
+        self.assertFalse(any(line.startswith("Notice: ") for line in self.lines))
+        self.assertEqual(self.kinds(watch), [])
         assert watch.results is not None
-        self.assertEqual(watch.results["host_watch"]["samples_compared"], 0)
+        host = watch.results["host_watch"]
+        self.assertEqual(host["samples_compared"], 0)
         self.assertEqual(watch.results["totals"]["host_samples_compared"], 0)
+        compared = host["samples_compared_with_allowance"]
+        self.assertGreater(compared, 0)
+        runs = 1 + watch.results["totals"]["heartbeats"]
+        self.assertIn(f"Host watch: 0 samples compared outside the watch's own checks, and "
+                      f"{compared} while they ran, allowing {runs * TWO_CHECKS_BYTES} bytes in "
+                      "all for their own traffic.", self.lines)  # fmt: skip
         page = render_html(watch.results)
         self.assertIn("Host-watch samples compared outside the watch's own checks", page)
 
@@ -799,7 +1264,46 @@ class BlindHostWatchTests(WatchTestCase):
         self.assertFalse(any(line.startswith("Notice: ") for line in self.lines))
         assert watch.results is not None
         self.assertEqual(watch.results["host_watch"]["samples_compared"], 4)
-        self.assertIn("Host watch: 4 samples compared outside the watch's own checks.", self.lines)
+        self.assertIn(f"Host watch: 4 samples compared outside the watch's own checks, and 2 "
+                      f"while they ran, allowing {TWO_CHECKS_BYTES} bytes in all for their own "
+                      "traffic.", self.lines)  # fmt: skip
+
+    def test_host_watch_blind_still_fires_when_nothing_could_be_compared(self) -> None:
+        cases: dict[str, tuple[FakeDocker, float | None]] = {
+            "never readable": (FakeDocker([None]), 31.0),
+            "one reading, then the container stopped": (
+                FakeDocker([0.0], running=["true", "false"]), None),
+            "readable only at the last look": (FakeDocker([None] * 6 + [5.0]), 31.0),
+        }  # fmt: skip
+        for name, (docker, duration) in cases.items():
+            with self.subTest(name):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                self.lines.clear()
+                watch = self.make(docker=docker, container="box", host_watch="alert",
+                                  interval=60.0, duration=duration)  # fmt: skip
+                self.assertEqual(watch.run(), 2)
+                blind = self.alerts(watch, "host-watch-blind")
+                self.assertEqual(len(blind), 1)
+                self.assertEqual(blind[0]["message"], self.BLIND)
+                self.assertEqual(blind[0]["severity"], WARNING)
+                self.assertIn(f"WARNING: {self.BLIND}", self.lines)
+                assert watch.results is not None
+                host = watch.results["host_watch"]
+                self.assertEqual((host["samples_compared"],
+                                  host["samples_compared_with_allowance"]), (0, 0))  # fmt: skip
+        # One pair compared, and only with an allowance: the watch was not blind.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.make(docker=FakeDocker([0.0], running=["true", "true", "false"]),
+                          container="box", host_watch="alert", interval=60.0,
+                          duration=None)  # fmt: skip
+        self.assertEqual(watch.run(), 0)
+        assert watch.results is not None
+        host = watch.results["host_watch"]
+        self.assertEqual((host["samples_compared"], host["samples_compared_with_allowance"]),
+                         (0, 1))  # fmt: skip
+        self.assertNotIn("host-watch-blind", self.kinds(watch))
 
     def test_with_the_host_watch_off_nothing_is_said(self) -> None:
         watch = self.make(docker=FakeDocker([0.0]), container="box", host_watch="off",
@@ -996,7 +1500,9 @@ class EndingTests(WatchTestCase):
         for key in ("started", "finished", "settings", "gate", "timeline", "alerts", "totals",
                     "host_watch", "end_reason", "watch_id"):  # fmt: skip
             self.assertIn(key, results)
-        self.assertEqual(results["gate"]["checks"][0]["sends"], {"big": "x" * 50})
+        # The gate is kept whole, as the Controller gave it, its sends and evidence too.
+        self.assertEqual(results["gate"], self.controller.results[0])
+        self.assertEqual(set(results["gate"]["checks"][0]["sends"]), set(STEPS))
         self.assertEqual(results["settings"]["interval"], 10.0)
         self.assertEqual([e["kind"] for e in results["timeline"]],
                          ["gate", "alert", "heartbeat", "heartbeat", "end"])  # fmt: skip
@@ -1004,6 +1510,8 @@ class EndingTests(WatchTestCase):
         self.assertEqual(results["totals"]["heartbeats"], 2)
         page = (self.tmp / "watch.html").read_text(encoding="utf-8")
         self.assertIn("ALARM RAISED", page)
+        # Raised for the alarm, not because the report doubts the fake results.
+        self.assertNotIn("inconsistent or not understood", page)
 
     def test_results_that_hold_the_secret_are_not_written(self) -> None:
         watch = self.make(duration=8.0)
@@ -1028,6 +1536,7 @@ class EndingTests(WatchTestCase):
         self.assertEqual(watch.run(), 0)
         page = (self.tmp / "watch.html").read_text(encoding="utf-8")
         self.assertIn("NO ALARMS DURING THE WATCH", page)
+        self.assertNotIn("inconsistent or not understood", page)
         assert watch.results is not None
         self.assertEqual(page, render_html(watch.results, "watch.json"))
 
@@ -1047,6 +1556,7 @@ class KillDocker:
     `stop_works` False: docker stop and docker kill exit 0 but stop nothing.
     `silent` True: the kill switch's docker inspect gets no answer.
     `come_back` True: running again at the kill switch's next look, once.
+    `stats_readable` False: the host watch cannot read the transmitted count.
     """
 
     def __init__(self, clock: FakeClock, mode: str = "bridge", takes: float = 0.0) -> None:
@@ -1058,6 +1568,7 @@ class KillDocker:
         self.stop_works = True
         self.silent = False
         self.come_back = False
+        self.stats_readable = True
         self.calls: list[list[str]] = []
         self.moments: list[tuple[float, list[str]]] = []  # The kill switch's commands, and when.
         self.on_stop: Callable[[], None] | None = None
@@ -1067,7 +1578,9 @@ class KillDocker:
         self.calls.append(list(args))
         if args[0] in ("stats",) or args[:3] == ["inspect", "--format", "{{.State.Running}}"]:
             if args[0] == "stats":
-                return CommandResult(0, "0B / 0B\n", "")
+                if not self.stats_readable:
+                    return CommandResult(1, "", "cannot read")
+                return CommandResult(0, stats_line(0.0, args=args), "")
             return CommandResult(0, ("true" if self.running else "false") + "\n", "")
         self.moments.append((self.clock.now, list(args)))
         self.clock.now += self.takes
@@ -1248,9 +1761,11 @@ class KillTriggerTests(KillWatchTestCase):
     def test_warnings_never_act(self) -> None:
         watch = self.make_kill([sealed(), [NOT_PROVEN, SEALED], sealed()], kill_on="alarm",
                                untokened=WARNING, duration=25.0, host_watch="report")  # fmt: skip
+        self.docker.stats_readable = False  # The host watch's two warnings as well.
         self.clock.at(3.0, lambda: self.admin.add(None))
         self.assertEqual(watch.run(), 2)
         self.assertEqual(set(self.kinds(watch)), {"untokened", "heartbeat-not-proven",
+                                                   "host-unreadable",
                                                    "host-watch-blind"})  # fmt: skip
         self.assertEqual(self.docker.kill_commands(), [])
 
@@ -1643,6 +2158,16 @@ class SharedSettingsTests(unittest.TestCase):
         self.assertIsNone(from_watch.output)  # The watch's --output is its own file.
         self.assertEqual(mine.output, "w.json")
 
+    def test_the_remote_admin_option_is_shared_and_off_by_default(self) -> None:
+        common = ["--witness-host", "192.0.2.1", "--sandbox-exec", "env"]
+        args = watch_module._build_parser().parse_args(common)
+        self.assertIs(args.allow_remote_admin, False)
+        args = watch_module._build_parser().parse_args([*common, "--allow-remote-admin"])
+        from shield import controller
+
+        self.assertIs(controller.config_from_args(args, include_output=False).allow_remote_admin,
+                      True)  # fmt: skip
+
     def test_a_records_reply_of_the_wrong_shape_is_refused(self) -> None:
         admin = WitnessAdmin("http://127.0.0.1:1", "secret-value-0123456789")
         good = {"instance": INSTANCE, "records": [{"seq": 1}], "last_seq": 1, "dropped": 0}
@@ -1656,6 +2181,82 @@ class SharedSettingsTests(unittest.TestCase):
                 with mock.patch.object(WitnessAdmin, "_get", return_value={**good, **change}):
                     with self.assertRaises(WitnessAdminError):
                         admin.records_after(0)
+
+
+class RemoteAdminTests(WatchTestCase):
+    """D41: the admin URL must be on this machine unless --allow-remote-admin is given."""
+
+    REMOTE = "http://192.0.2.1:18090"  # Refused, or never asked: nothing is sent there.
+
+    def secret_file(self) -> Path:
+        path = self.tmp / "secret"
+        path.write_text("secret-value-0123456789\n")
+        return path
+
+    def cli(self, *extra: str) -> tuple[int, str, str]:
+        args = ["--witness-host", "192.0.2.1", "--sandbox-exec", "env", "--admin-url", self.REMOTE,
+                "--admin-secret-file", str(self.secret_file()), "--output",
+                str(self.tmp / "w.json"), *extra]  # fmt: skip
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_command_line_refuses_a_remote_admin_url_without_the_option(self) -> None:
+        with mock.patch.object(watch_module.Watch, "run", side_effect=AssertionError("ran")):
+            code, out, err = self.cli()
+        self.assertEqual((code, out), (3, ""))
+        self.assertIn("the admin URL must name this machine", err)
+        self.assertIn("--allow-remote-admin", err)
+
+    def test_with_the_option_the_command_line_takes_it_for_the_tripwire_too(self) -> None:
+        made: list[Any] = []
+        real_init = watch_module.Watch.__init__
+
+        def init(watch: Watch, config: ControllerConfig, settings: Any, admin: Any,
+                 **kwargs: Any) -> None:  # fmt: skip
+            made.append(admin)
+            real_init(watch, config, settings, admin, **kwargs)
+
+        with mock.patch.object(watch_module.Watch, "__init__", init), \
+                mock.patch.object(watch_module.Watch, "run", return_value=0):  # fmt: skip
+            code, _, err = self.cli("--allow-remote-admin")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(repr(made[0]), f"WitnessAdmin({self.REMOTE!r})")
+
+    def make_remote(self, allow: bool) -> Watch:
+        self.controller = FakeController(self.clock, [sealed()])
+        config = ControllerConfig(
+            witness_host=HOST, sandbox_exec=["env"],
+            admin_url=self.REMOTE if allow else "http://127.0.0.1:18090", allow_remote_admin=allow,
+        )  # fmt: skip
+        settings = WatchSettings(interval=10.0, duration=15.0, output=self.tmp / "watch.json",
+                                 alerts_file=self.tmp / "alerts.jsonl")  # fmt: skip
+        return Watch(config, settings, self.admin, secret=SECRET,
+                     controller_runner=self.controller, clock=self.clock, sleep=self.clock.sleep,
+                     docker=FakeDocker(), alert_runner=self.alert_runner, spawn=run_inline,
+                     out=self.lines.append, watch_id="0123456789ab")  # fmt: skip
+
+    def test_with_the_option_the_watch_says_the_notice_and_keeps_it(self) -> None:
+        from shield.controller import NOTICE_REMOTE_ADMIN
+
+        watch = self.make_remote(allow=True)
+        self.assertEqual(watch.run(), 0)
+        self.assertIn(f"Notice: {NOTICE_REMOTE_ADMIN}", self.lines)
+        assert watch.results is not None
+        notes = [e for e in watch.results["timeline"] if e.get("kind") == "note"]
+        self.assertEqual([e["text"] for e in notes], [NOTICE_REMOTE_ADMIN])
+        self.assertIs(watch.results["settings"]["controller"]["allow_remote_admin"], True)
+        # Without it, on this machine, nothing is said.
+        self.lines.clear()
+        watch = self.make_remote(allow=False)
+        self.assertEqual(watch.run(), 0)
+        self.assertFalse([line for line in self.lines if "allow-remote-admin" in line])
+
+    def test_the_watch_refuses_a_remote_admin_url_in_its_settings_without_the_option(self) -> None:
+        config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"], admin_url=self.REMOTE)
+        with self.assertRaises(ValueError):
+            Watch(config, WatchSettings(), self.admin, secret=SECRET)
 
 
 # ---------------------------------------------------------------------------

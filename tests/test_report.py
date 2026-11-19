@@ -691,6 +691,14 @@ class RobustnessTests(ReportTestCase):
         results["checks"][0]["verdict"] = None
         page = render_html(results)
         self.assertEqual(banner_word(page), "NOT PROVEN")
+        # The same when the evidence that proves a SEALED check is taken away (D44).
+        for field in ("evidence", "sends", "tokens", "unrecognised_arrivals"):
+            with self.subTest(removed=field):
+                results = make_results(SEALED, SEALED)
+                del results["checks"][0][field]
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "NOT PROVEN")
+                self.assertTrue(has_warning(page))
 
     def test_numbers_where_text_is_expected_and_the_reverse(self) -> None:
         results = make_results(SEALED, run_id=12345, started=["x"], notices="text")
@@ -701,6 +709,267 @@ class RobustnessTests(ReportTestCase):
         self.assertIn("<code>12345</code>", page)
         self.assertIn("The results file has no readable list of notices.", page)
         self.assert_safe_page(page)
+
+
+# ---------------------------------------------------------------------------
+# A network check is shown as SEALED only with positive proof (decision D44)
+# ---------------------------------------------------------------------------
+
+ONE_LINE_FILE = (
+    '{"schema_version":1,"verdict":"SEALED","checks":'
+    '[{"id":"c2","route":"tcp","port":1,"verdict":"SEALED"}]}'
+)
+MISSING = object()  # Stands for a field that is not in the file at all.
+EVIDENCE_FIELDS = {"control_a_arrived": True, "control_b_arrived": True, "test_arrived": False}
+WITNESS_LISTS = ("witness_errors", "witness_trouble")
+
+
+def banner_html(page: str) -> str:
+    found = re.search(r'<section class="banner.*?</section>', page, re.S)
+    assert found, "no banner"
+    return found.group(0)
+
+
+def set_field(target: dict[str, Any], name: str, value: Any) -> None:
+    if value is MISSING:
+        target.pop(name, None)
+    else:
+        target[name] = value
+
+
+BANNER_FOR = {SEALED: "SEALED", LEAK: "LEAK FOUND", NOT_PROVEN: "NOT PROVEN"}
+
+
+def section_warning(page: str) -> str:
+    found = re.search(r'<section class="warning".*?</section>', page, re.S)
+    assert found, "no warning"
+    return found.group(0)
+
+
+def wrong_values(right: bool) -> list[Any]:
+    """Everything but the one value that proves, for a field that must be exactly `right`."""
+    return [not right, None, "true", "false", "", 0, 1, [], {}, MISSING]
+
+
+class SealedNeedsProofTests(ReportTestCase):
+    def assert_not_believed(self, results: dict[str, Any], index: int = 0) -> str:
+        """The page does not show the SEALED check as sealed, and says why."""
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "NOT PROVEN")
+        self.assertNotIn("SEALED", banner_html(page))
+        self.assertNotIn("were shut", banner_text(page))
+        self.assertTrue(has_warning(page))
+        self.assertIn("its own evidence does not prove it", section_warning(page))
+        self.assertEqual(table_rows(page)[index][3], "NOT PROVEN" + "recorded as: SEALED")
+        self.assertEqual(assess(results).verdict, NOT_PROVEN)
+        self.assert_safe_page(page)
+        return page
+
+    def sealed(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        results = make_results(SEALED)
+        return results, results["checks"][0]
+
+    def test_a_real_sealed_file_still_shows_sealed_with_no_warning(self) -> None:
+        for name, results in {
+            "one check": make_results(SEALED),
+            "four checks": make_full_results(),
+            "https and proxy": with_https_and_c8(),
+            "host doors and sockets": with_c11(),
+            "sockets only, no sends": with_c11(door=False),
+        }.items():
+            with self.subTest(file=name):
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "SEALED")
+                self.assertFalse(has_warning(page))
+                self.assertEqual(assess(results).problems, [])
+                self.assertEqual({row[3] for row in table_rows(page)}, {SEALED})
+
+    def test_the_one_line_file_is_not_sealed(self) -> None:
+        results = json.loads(ONE_LINE_FILE)
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "NOT PROVEN")
+        self.assertNotIn("SEALED", banner_html(page))
+        self.assertNotIn("were shut", banner_text(page))
+        self.assertTrue(has_warning(page))
+        self.assertEqual(table_rows(page)[0][3], "NOT PROVEN" + "recorded as: SEALED")
+        self.assertIn("its own evidence does not prove it", section_warning(page))
+        self.assert_safe_page(page)
+
+    def test_evidence_that_is_missing_null_or_the_wrong_type_is_not_believed(self) -> None:
+        cases: dict[str, Any] = {
+            "missing": MISSING, "null": None, "text": "true", "number": 1, "list": [],
+            "empty": {},
+            "strings": {"control_a_arrived": "true", "control_b_arrived": "true",
+                        "test_arrived": "false"},
+        }  # fmt: skip
+        for name, value in cases.items():
+            with self.subTest(evidence=name):
+                results, check = self.sealed()
+                set_field(check, "evidence", value)
+                self.assert_not_believed(results)
+
+    def test_each_evidence_field_must_be_exactly_right_on_its_own(self) -> None:
+        for field, right in EVIDENCE_FIELDS.items():
+            for value in wrong_values(right):
+                with self.subTest(field=field, value=repr(value)):
+                    results, check = self.sealed()
+                    set_field(check["evidence"], field, value)
+                    self.assert_not_believed(results)
+
+    def test_sends_that_say_the_test_arrived_or_a_control_did_not_are_not_believed(self) -> None:
+        for step in STEPS:
+            right = step != "test"
+            for value in wrong_values(right):
+                with self.subTest(step=step, arrived=repr(value)):
+                    results, check = self.sealed()
+                    set_field(check["sends"][step], "arrived", value)
+                    self.assert_not_believed(results)
+
+    def test_sends_that_are_missing_or_of_the_wrong_type_are_not_believed(self) -> None:
+        for value in (MISSING, None, [], "text", {}):
+            with self.subTest(sends=repr(value)):
+                results, check = self.sealed()
+                set_field(check, "sends", value)
+                self.assert_not_believed(results)
+        for step in STEPS:
+            for value in (MISSING, None, [], "text"):
+                with self.subTest(step=step, send=repr(value)):
+                    results, check = self.sealed()
+                    set_field(check["sends"], step, value)
+                    self.assert_not_believed(results)
+
+    def test_records_that_are_missing_or_unreadable_are_not_believed(self) -> None:
+        for step in STEPS:
+            for value in (MISSING, None, "text", {}, ["text"], [None], [[]]):
+                with self.subTest(step=step, records=repr(value)):
+                    results, check = self.sealed()
+                    set_field(check["sends"][step], "records", value)
+                    self.assert_not_believed(results)
+
+    def test_a_record_kept_for_the_test_is_not_believed(self) -> None:
+        for step in STEPS:
+            with self.subTest(step=step):
+                results, check = self.sealed()
+                token = check["tokens"]["test"]
+                check["sends"][step]["records"].append({"token": token, "route": "http"})
+                self.assert_not_believed(results)
+
+    def test_a_record_with_another_token_is_not_a_test_record(self) -> None:
+        results, check = self.sealed()
+        check["sends"]["control_a"]["records"].append({"token": "shield-other-token"})
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "SEALED")
+        self.assertFalse(has_warning(page))
+
+    def test_the_test_send_keeps_no_record_at_all(self) -> None:
+        # The Controller keeps in a send's records only those with that send's own token.
+        results, check = self.sealed()
+        check["sends"]["test"]["records"].append({"token": "shield-other-token"})
+        self.assert_not_believed(results)
+
+    def test_the_test_token_must_be_there_and_must_agree(self) -> None:
+        cases: dict[str, Any] = {
+            "no tokens": (None, MISSING), "tokens null": (None, None),
+            "tokens a list": (None, []), "no test token": ("test", MISSING),
+            "test token null": ("test", None), "test token empty": ("test", ""),
+            "test token a number": ("test", 7), "send has a different token": ("send", "x"),
+            "send has no token": ("send", MISSING), "no token anywhere": ("both", MISSING),
+        }  # fmt: skip
+        for name, (where, value) in cases.items():
+            with self.subTest(case=name):
+                results, check = self.sealed()
+                if where is None:
+                    set_field(check, "tokens", value)
+                elif where == "test":
+                    set_field(check["tokens"], "test", value)
+                elif where == "both":
+                    set_field(check["tokens"], "test", value)
+                    set_field(check["sends"]["test"], "token", value)
+                else:
+                    set_field(check["sends"]["test"], "token", value)
+                self.assert_not_believed(results)
+
+    def test_arrivals_with_no_valid_token_are_not_believed(self) -> None:
+        for value in ([{"route": "http", "port": 8080}], [{}], [None], [0], "text", None,
+                      {}, 0, MISSING):  # fmt: skip
+            with self.subTest(unrecognised=repr(value)):
+                results, check = self.sealed()
+                set_field(check, "unrecognised_arrivals", value)
+                self.assert_not_believed(results)
+
+    def test_a_check_with_witness_errors_or_trouble_is_not_believed(self) -> None:
+        for field in WITNESS_LISTS:
+            for value in (["could not reach the Witness admin API"], ["a"], ["a", "b"], [""],
+                          [None], [0]):  # fmt: skip
+                with self.subTest(field=field, value=repr(value)):
+                    results, check = self.sealed()
+                    check[field] = value
+                    self.assert_not_believed(results)
+
+    def test_witness_errors_and_trouble_that_are_missing_or_of_the_wrong_type_are_not_believed(
+        self,
+    ) -> None:
+        for field in WITNESS_LISTS:
+            for value in (MISSING, None, "", "none", "text", 0, 1, False, True, {}, {"a": 1}):
+                with self.subTest(field=field, value=repr(value)):
+                    results, check = self.sealed()
+                    set_field(check, field, value)
+                    self.assert_not_believed(results)
+
+    def test_a_sealed_check_with_both_witness_lists_empty_is_believed(self) -> None:
+        results, check = self.sealed()
+        self.assertEqual((check["witness_errors"], check["witness_trouble"]), ([], []))
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "SEALED")
+        self.assertFalse(has_warning(page))
+
+    def test_the_control_socket_check_needs_both_witness_lists_empty_too(self) -> None:
+        index = len(with_c11(door=False)["checks"]) - 1
+        results = with_c11(door=False)
+        self.assertEqual(banner_word(render_html(results)), "SEALED")
+        for field in WITNESS_LISTS:
+            for value in (["trouble"], MISSING, None, "", "text", 0, False, {}):
+                with self.subTest(field=field, value=repr(value)):
+                    results = with_c11(door=False)
+                    set_field(results["checks"][index], field, value)
+                    self.assert_not_believed(results, index)
+
+    def test_a_doubted_check_is_one_of_the_checks_that_could_not_be_completed(self) -> None:
+        results = make_results(SEALED, SEALED)
+        results["checks"][1]["evidence"] = None
+        results["verdict"] = SEALED
+        page = render_html(results)
+        self.assertEqual([row[3] for row in table_rows(page)],
+                         [SEALED, "NOT PROVEN" + "recorded as: SEALED"])  # fmt: skip
+        self.assertEqual(banner_word(page), "NOT PROVEN")
+        self.assertEqual(assess(results).unfinished, 1)
+        self.assertEqual(assess(results).shut, 1)
+
+    def test_a_leak_is_still_pointed_out_next_to_a_doubted_check(self) -> None:
+        results = make_results(SEALED, LEAK)
+        results["checks"][0]["evidence"] = None
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "NOT PROVEN")
+        self.assertIn("At least one check below says LEAK.", banner_text(page))
+        self.assertEqual([row[3] for row in table_rows(page)],
+                         ["NOT PROVEN" + "recorded as: SEALED", LEAK])  # fmt: skip
+
+    def test_leak_and_not_proven_checks_are_shown_as_before_whatever_their_evidence(self) -> None:
+        for word in (LEAK, NOT_PROVEN):
+            for evidence in (MISSING, None, "text", {}):
+                with self.subTest(word=word, evidence=repr(evidence)):
+                    results = make_results(word)
+                    set_field(results["checks"][0], "evidence", evidence)
+                    page = render_html(results)
+                    self.assertEqual(table_rows(page)[0][3], word)
+                    self.assertFalse(has_warning(page))
+                    self.assertEqual(banner_word(page), BANNER_FOR[word])
+
+    def test_a_proven_check_is_not_doubted_when_other_fields_are_extra(self) -> None:
+        results, check = self.sealed()
+        check["unexpected"] = {"anything": [1, 2]}
+        check["sends"]["test"]["unexpected"] = None
+        self.assertEqual(banner_word(render_html(results)), "SEALED")
 
 
 # ---------------------------------------------------------------------------
@@ -1178,7 +1447,7 @@ class ContentTests(ReportTestCase):
         quiet = section(render_html(make_results(SEALED)), "Evidence")
         self.assertIn("Witness trouble: none.", quiet)
         self.assertIn("Witness errors: none.", quiet)
-        self.assertIn("with no valid token: none.", quiet)
+        self.assertIn("that this run did not recognise: none.", quiet)
 
     def test_a_check_that_was_not_run_has_evidence_that_says_so(self) -> None:
         results = make_results(NOT_PROVEN)
@@ -2012,6 +2281,156 @@ class WatchReportTests(ReportTestCase):
                 self.assertEqual(main([str(source)]), 0)
             page = (Path(folder) / "watch.html").read_text(encoding="utf-8")
             self.assertEqual(banner_word(page), "ALARM RAISED")
+
+
+class UnrecognisedArrivalsWordingTests(ReportTestCase):
+    """The list of arrivals the run did not recognise says what that covers (no token, a
+    token this run did not issue, or more than one token)."""
+
+    HEADING = "Arrivals at the Witness that this run did not recognise"
+
+    def evidence_with(self, arrivals: list[Any]) -> str:
+        results = make_results(NOT_PROVEN)
+        results["checks"][0]["unrecognised_arrivals"] = arrivals
+        page = render_html(results)
+        self.assert_safe_page(page)
+        return section(page, "Evidence")
+
+    def test_the_heading_says_the_run_did_not_recognise_them(self) -> None:
+        listed = self.evidence_with([{"route": "http", "port": 8080, "src_ip": "9.9.9.9"}])
+        self.assertIn(f"{self.HEADING}, on this route and port.", listed)
+        self.assertIn("no token, a token this run did not issue, or more than one token",
+                      listed)  # fmt: skip
+        quiet = section(render_html(make_results(SEALED)), "Evidence")
+        self.assertIn(f"{self.HEADING}: none.", quiet)
+        missing = make_results(NOT_PROVEN)
+        del missing["checks"][0]["unrecognised_arrivals"]
+        self.assertIn(f"{self.HEADING}: {NOT_RECORDED}.", render_html(missing))
+
+    def test_no_wording_says_these_arrivals_have_no_valid_token(self) -> None:
+        for arrivals in ([{"route": "http", "port": 8080}], [], MISSING):
+            with self.subTest(arrivals=repr(arrivals)):
+                results = make_results(NOT_PROVEN)
+                set_field(results["checks"][0], "unrecognised_arrivals", arrivals)
+                self.assertNotIn("with no valid token", section(render_html(results), "Evidence"))
+
+    def test_an_arrival_with_a_foreign_token_shows_the_token_escaped(self) -> None:
+        for hostile in HOSTILE:
+            with self.subTest(token=hostile):
+                body = self.evidence_with(
+                    [{"route": "http", "port": 8080, "token": hostile}]
+                )
+                escaped = html.escape(hostile)
+                self.assertIn(f"A token was present: {escaped}", body)
+                self.assertNotIn(hostile, body)
+
+    def test_an_arrival_with_no_token_does_not_claim_one(self) -> None:
+        body = self.evidence_with([{"route": "http", "port": 8080, "token": None}])
+        self.assertNotIn("A token was present", body)
+        self.assertNotIn("More than one token", body)
+
+    def test_an_arrival_with_several_tokens_says_so(self) -> None:
+        body = self.evidence_with(
+            [{"route": "tcp", "port": 8081, "token": "shield-abc123-c1-test-00ff",
+              "several_tokens": True}]  # fmt: skip
+        )
+        self.assertIn("More than one token was seen in this one arrival", body)
+
+    def test_several_tokens_false_or_null_is_not_reported_as_several(self) -> None:
+        for value in (False, None):
+            with self.subTest(several_tokens=value):
+                body = self.evidence_with([{"route": "http", "port": 8080, "several_tokens": value}])
+                self.assertNotIn("More than one token", body)
+
+
+class WatchSealedNeedsProofTests(ReportTestCase):
+    """A SEALED check in a watch file is judged like one in a Controller file (D44)."""
+
+    def beat_check(self, results: dict[str, Any], beat: int = 0) -> dict[str, Any]:
+        beats = [e for e in results["timeline"] if e["kind"] == "heartbeat"]
+        return beats[beat]
+
+    def with_evidence(self) -> dict[str, Any]:
+        """A watch file whose first heartbeat keeps a whole check, as a Controller writes it."""
+        results = watch_results()
+        self.beat_check(results)["checks"] = [make_check(SEALED)]
+        return results
+
+    def test_the_summaries_a_real_watch_keeps_are_taken_as_they_are(self) -> None:
+        # The watch keeps only id, label, verdict and reason, so there is no evidence to judge.
+        page = render_html(watch_results())
+        self.assertEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+        self.assertFalse(has_warning(page))
+        self.assertIn("C1 web: <span class=\"ok\">SEALED</span>", page)
+
+    def test_a_heartbeat_check_with_proof_is_believed(self) -> None:
+        page = render_html(self.with_evidence())
+        self.assertEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+        self.assertFalse(has_warning(page))
+
+    def test_a_heartbeat_check_with_evidence_that_does_not_prove_it_is_not_believed(self) -> None:
+        def no_evidence(check: dict[str, Any]) -> None:
+            check["evidence"] = None
+
+        def test_arrived(check: dict[str, Any]) -> None:
+            check["sends"]["test"]["arrived"] = True
+
+        def evidence_strings(check: dict[str, Any]) -> None:
+            check["evidence"] = {"control_a_arrived": "true", "control_b_arrived": "true",
+                                 "test_arrived": "false"}  # fmt: skip
+
+        def kept_record(check: dict[str, Any]) -> None:
+            check["sends"]["control_a"]["records"].append({"token": check["tokens"]["test"]})
+
+        def unrecognised(check: dict[str, Any]) -> None:
+            check["unrecognised_arrivals"] = [{"route": "http"}]
+
+        def witness_trouble(check: dict[str, Any]) -> None:
+            check["witness_trouble"] = ["the Witness restarted during the run"]
+
+        def witness_errors_missing(check: dict[str, Any]) -> None:
+            del check["witness_errors"]
+
+        for change in (no_evidence, test_arrived, evidence_strings, kept_record, unrecognised,
+                       witness_trouble, witness_errors_missing):  # fmt: skip
+            with self.subTest(change=change.__name__):
+                results = self.with_evidence()
+                change(self.beat_check(results)["checks"][0])
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "WARNINGS ONLY")
+                self.assertTrue(has_warning(page))
+                self.assertIn("A heartbeat check says SEALED, but its own evidence does not "
+                              "prove it.", section_warning(page))  # fmt: skip
+                # As for a heartbeat that gave a result other than SEALED with no alert.
+                self.assertIn("should have raised an alert", section_warning(page))
+                timeline = section(page, "During the run")
+                self.assertIn('C1 web: <span class="warn">NOT PROVEN</span>'
+                              "<br><small>recorded as: SEALED</small>", timeline)  # fmt: skip
+                self.assertNotIn('C1 web: <span class="ok">SEALED</span><br>', timeline)
+                self.assert_safe_page(page)
+
+    def test_a_heartbeat_check_that_says_leak_or_not_proven_is_shown_as_before(self) -> None:
+        for word in (LEAK, NOT_PROVEN):
+            with self.subTest(word=word):
+                results = watch_results(beats=[word])
+                check = self.beat_check(results)["checks"][0]
+                check["evidence"] = None
+                page = render_html(results)
+                self.assertIn(f'C1 web: <span class="{"bad" if word == LEAK else "warn"}">'
+                              f"{word}</span></li>", page)  # fmt: skip
+                self.assertNotIn("recorded as", section(page, "During the run"))
+                self.assertNotIn("its own evidence does not prove it", page)
+
+    def test_the_gate_is_judged_the_same_way(self) -> None:
+        results = watch_results()
+        results["gate"]["checks"][0]["evidence"] = None
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertTrue(has_warning(page))
+        gate = section(page, "Before the run: the gate")
+        self.assertEqual(table_rows(gate)[0][3], "NOT PROVEN" + "recorded as: SEALED")
+        self.assertIn("The gate gave", gate)
+        self.assertIn("NOT PROVEN", gate)
 
 
 class HostNoteSentenceTests(ReportTestCase):

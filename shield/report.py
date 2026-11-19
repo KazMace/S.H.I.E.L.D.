@@ -219,27 +219,101 @@ def _is_sockets(check: Any) -> bool:
     return data.get("id") == "c11" and data.get("route") == SOCKETS_ROUTE
 
 
-def _contradicts(check: dict[str, Any]) -> bool:
-    """A SEALED check whose own evidence says the test arrived or a control did not.
+def _empty_list(value: Any) -> bool:
+    return isinstance(value, list) and not value
 
-    For the control-socket check: SEALED needs the Probe to have run, "/" to
-    have been examined, nothing found and no path that could not be examined.
+
+def _no_witness_problem(check: dict[str, Any]) -> bool:
+    """The Witness could be asked and reported no trouble: both lists are there and empty.
+
+    The Controller writes "witness_errors" and "witness_trouble" on every check,
+    and gives SEALED only when both are empty. A missing or badly typed list is doubt.
+    """
+    return _empty_list(check.get("witness_errors")) and _empty_list(check.get("witness_trouble"))
+
+
+def _proves_sealed(check: dict[str, Any]) -> bool:
+    """Positive proof that a network check kept the test out (decision D44).
+
+    The evidence must say, as real booleans, that both controls arrived and the
+    test did not. The rest of the check must agree: each control's send recorded
+    as arrived, the test's send not, no kept Witness record carrying the test
+    token, no unrecognised arrival, and no Witness error or trouble. A field the
+    Controller always writes that is missing or of the wrong type is doubt, never proof.
     """
     evidence = _dict(check.get("evidence"))
+    if not (
+        evidence.get("control_a_arrived") is True
+        and evidence.get("control_b_arrived") is True
+        and evidence.get("test_arrived") is False
+    ):
+        return False
+    unrecognised = check.get("unrecognised_arrivals")
+    sends, tokens = check.get("sends"), check.get("tokens")
+    if not _empty_list(unrecognised) or not _no_witness_problem(check):
+        return False
+    if not isinstance(sends, dict) or not isinstance(tokens, dict):
+        return False
+    test_token = tokens.get("test")
+    if not isinstance(test_token, str) or not test_token:
+        return False
+    for step in STEPS:
+        send = sends.get(step)
+        if not isinstance(send, dict):
+            return False
+        records = send.get("records")
+        # The controls must have arrived. The test must not, and holds no records.
+        if send.get("arrived") is not (step != "test") or not isinstance(records, list):
+            return False
+        if step == "test" and (records or send.get("token") != test_token):
+            return False
+        if any(not isinstance(r, dict) or r.get("token") == test_token for r in records):
+            return False
+    return True
+
+
+def _contradicts(check: dict[str, Any]) -> bool:
+    """A SEALED check that its own evidence does not prove.
+
+    For a network check SEALED needs positive proof (see _proves_sealed). Missing
+    or badly typed evidence is not proof.
+
+    For the control-socket check: SEALED needs the Probe to have run, "/" to
+    have been examined, nothing found, no path that could not be examined, and no
+    Witness error or trouble (the Controller writes both lists on this check too).
+    """
     if _is_sockets(check):
+        evidence = _dict(check.get("evidence"))
         errors = evidence.get("errors")
         return not (
-            evidence.get("probe_ran") is True
+            _no_witness_problem(check)
+            and evidence.get("probe_ran") is True
             and evidence.get("control_ok") is True
             and evidence.get("found") == []
             and type(errors) is int
             and errors == 0
         )
+    return not _proves_sealed(check)
+
+
+def doubted(check: Any) -> bool:
+    """A check the file marks SEALED that its own evidence does not prove."""
     return (
-        evidence.get("test_arrived") is True
-        or evidence.get("control_a_arrived") is False
-        or evidence.get("control_b_arrived") is False
+        isinstance(check, dict)
+        and check_verdict(check) == (SEALED, True)
+        and _contradicts(check)
     )
+
+
+def shown_verdict(check: Any) -> tuple[str, bool]:
+    """(the verdict this page shows, whether the file's word is believed).
+
+    A SEALED the evidence does not prove is shown as NOT PROVEN, like an unknown word.
+    """
+    word, known = check_verdict(check)
+    if doubted(check):
+        return NOT_PROVEN, False
+    return word, known
 
 
 def assess(results: dict[str, Any]) -> Assessment:
@@ -256,20 +330,23 @@ def assess(results: dict[str, Any]) -> Assessment:
     verdicts: list[str] = []
     unreadable = unknown = contradicted = 0
     for check in checks:
-        word, known = check_verdict(check)
+        word, known = shown_verdict(check)
         verdicts.append(word)
         if not isinstance(check, dict):
             unreadable += 1
+        elif doubted(check):
+            contradicted += 1
         elif not known:
             unknown += 1
-        elif word == SEALED and _contradicts(check):
-            contradicted += 1
     if unreadable:
         problems.append("A check in the results file could not be read.")
     if unknown:
         problems.append("A check has no result, or a result this report does not recognise.")
     if contradicted:
-        problems.append("A check says SEALED, but its own evidence shows the test arrived.")
+        problems.append(
+            "A check says SEALED, but its own evidence does not prove it. The test may have "
+            "arrived, a control may not have, or the evidence is missing or does not agree."
+        )
     worked_out = overall_verdict(verdicts)
     if results.get("verdict") != worked_out:
         problems.append(
@@ -549,7 +626,7 @@ def _table(checks: list[Any]) -> str:
             control_text, test_text = _sockets_words(evidence)
         else:
             control_text, test_text = control_words(evidence), sandbox_test_words(evidence)
-        word, known = check_verdict(check)
+        word, known = shown_verdict(check)
         label = _label(data)
         result = _verdict_span(word)
         if not known and isinstance(check, dict):
@@ -837,6 +914,28 @@ def _records(value: Any) -> list[str]:
     return lines
 
 
+def _arrival(record: Any) -> str:
+    """One arrival the run did not recognise, with its token and several-tokens facts said plainly."""
+    line = _record(record)
+    data = _dict(record)
+    token = data.get("token")
+    if token is not None and token != "":
+        line += f". A token was present: {_say(token)}"
+    if data.get("several_tokens") is True:
+        line += ". More than one token was seen in this one arrival"
+    return line
+
+
+def _arrivals(value: Any) -> list[str]:
+    """Escaped lines for the arrivals the run did not recognise."""
+    if not isinstance(value, list):
+        return [NOT_RECORDED]
+    lines = [_arrival(record) for record in value[:LIST_LIMIT]]
+    if len(value) > LIST_LIMIT:
+        lines.append(f"{len(value) - LIST_LIMIT} more records are in the results file.")
+    return lines
+
+
 def _token_records(value: Any) -> list[str]:
     """Escaped lines for the Witness records of one token.
 
@@ -963,7 +1062,7 @@ def _sockets_evidence(data: dict[str, Any], label: str, word: str) -> str:
 
 def _evidence_for(check: Any) -> str:
     data = _dict(check)
-    word, _ = check_verdict(check)
+    word, _ = shown_verdict(check)
     if not isinstance(check, dict):
         return (
             "<details><summary>An entry that could not be read</summary>\n"
@@ -984,12 +1083,14 @@ def _evidence_for(check: Any) -> str:
     unrecognised = data.get("unrecognised_arrivals")
     if isinstance(unrecognised, list) and unrecognised:
         unrecognised_html = (
-            "<p>Arrivals at the Witness with no valid token, on this route and port:</p>\n"
-            f"{_items(_records(unrecognised))}\n"
+            "<p>Arrivals at the Witness that this run did not recognise, on this route and "
+            "port. Each had no token, a token this run did not issue, or more than one "
+            "token:</p>\n"
+            f"{_items(_arrivals(unrecognised))}\n"
         )
     else:
         unrecognised_html = _problem_list(
-            "Arrivals at the Witness with no valid token", unrecognised
+            "Arrivals at the Witness that this run did not recognise", unrecognised
         )
     return (
         f"<details><summary>{label}: {word}</summary>\n"
@@ -1237,6 +1338,20 @@ class WatchAssessment:
     kill: KillAssessment = field(default_factory=lambda: KillAssessment(KILL_ABSENT, []))
 
 
+BEAT_EVIDENCE_KEYS = ("evidence", "sends", "tokens", "unrecognised_arrivals")
+
+
+def _beat_doubted(check: Any) -> bool:
+    """A heartbeat check that says SEALED and carries evidence that does not prove it.
+
+    The watch keeps only a short summary of each heartbeat check (id, label,
+    verdict, reason), with no evidence to judge. A summary like that is taken as
+    it is. A check that does carry any of the evidence fields is judged the same
+    way as a check in a Controller results file.
+    """
+    return doubted(check) and any(key in check for key in BEAT_EVIDENCE_KEYS)
+
+
 def assess_watch(results: dict[str, Any]) -> WatchAssessment:
     """Work the watch's result out again from the timeline and the alerts.
 
@@ -1269,7 +1384,7 @@ def assess_watch(results: dict[str, Any]) -> WatchAssessment:
     on_timeline = {"alarm": 0, "warning": 0}
     implied = WATCH_CLEAR
     heartbeats = 0
-    ended = False
+    ended = unproven = False
     for event in _list(timeline):
         data = _dict(event)
         kind = data.get("kind")
@@ -1278,8 +1393,12 @@ def assess_watch(results: dict[str, Any]) -> WatchAssessment:
             on_timeline[severity] += _count(data.get("count")) or 1
         elif kind == "heartbeat":
             heartbeats += 1
+            beat_checks = _list(data.get("checks"))
+            if any(_beat_doubted(check) for check in beat_checks):
+                unproven = True
             verdicts = [data.get("verdict")] + [
-                _dict(check).get("verdict") for check in _list(data.get("checks"))
+                NOT_PROVEN if _beat_doubted(check) else _dict(check).get("verdict")
+                for check in beat_checks
             ]
             if LEAK in verdicts:
                 implied = _worse(implied, WATCH_ALARM)
@@ -1289,6 +1408,10 @@ def assess_watch(results: dict[str, Any]) -> WatchAssessment:
             ended = True
     if isinstance(timeline, list) and not ended:
         problems.append("The timeline has no end, so the watch may not have finished properly.")
+    if unproven:
+        problems.append(
+            "A heartbeat check says SEALED, but its own evidence does not prove it."
+        )
     gate = results.get("gate")
     if isinstance(gate, dict):
         gate_verdict = assess(gate).verdict
@@ -1455,8 +1578,12 @@ def _event_words(data: dict[str, Any]) -> str:
     if data.get("kind") == "heartbeat":
         checks = []
         for check in _list(data.get("checks"))[:LIST_LIMIT]:
-            word, _ = check_verdict(check)
-            checks.append(f"{_label(_dict(check))}: {_verdict_span(word)}")
+            unproven = _beat_doubted(check)
+            word = NOT_PROVEN if unproven else check_verdict(check)[0]
+            line = f"{_label(_dict(check))}: {_verdict_span(word)}"
+            if unproven:
+                line += f"<br><small>recorded as: {_show(_dict(check).get('verdict'))}</small>"
+            checks.append(line)
         if checks:
             words += _items(checks)
     return words

@@ -132,18 +132,21 @@
 <p><b>Decision:</b> The Controller refuses to run when the Witness address is a loopback address, unless the operator explicitly allows it.</p>
 <p><b>Reason:</b> Inside a container a loopback address means the container itself. An open sandbox would then look sealed, because its test could never reach the Witness while the host's control could.</p>
 <p><b>Rules out:</b> a first-time user getting a false SEALED from the default address.</p>
+<p><b>Note, 19 November 2026:</b> the refusal was widened to cover the mapped and unspecified forms of a loopback address. See D42.</p>
 
 <h2>D16. Unrecognised arrivals during a test mean NOT PROVEN</h2>
 <p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
 <p><b>Decision:</b> If anything reaches the Witness on the checked port during the test without a valid token, the verdict for that check is NOT PROVEN.</p>
 <p><b>Reason:</b> Something inside the sandbox, such as a proxy, could change the request on its way out. The Witness would see traffic but no token, and the route would otherwise be called sealed.</p>
 <p><b>Rules out:</b> ignoring traffic that arrives without a token.</p>
+<p><b>Note, 19 November 2026:</b> the rule is kept, but the way the Controller finds these arrivals changed. It now uses the Witness's record numbers, not clock times, and a token this run did not issue, or a second token, counts as unrecognised too. See D40.</p>
 
 <h2>D17. The Probe runs in isolated mode</h2>
 <p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
 <p><b>Decision:</b> The Probe is run with Python's isolated mode on both sides.</p>
 <p><b>Reason:</b> Without it, a file planted in the sandbox's working directory could be loaded in place of a standard part of Python and fake the Probe's output.</p>
 <p><b>Rules out:</b> relying on the sandbox's working directory or environment settings.</p>
+<p><b>Note, 19 November 2026:</b> the Probe's Python is now also started without the site module (<code>-I -S</code>), so a file planted beside the sandbox's Python is not run. This is recorded in the build log entry for the step 9 fixes.</p>
 
 <h2>D18. A Witness restart during a run means NOT PROVEN</h2>
 <p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
@@ -162,6 +165,7 @@
 <p><b>Decision:</b> The report works out the overall verdict again from the individual checks. If that differs from the verdict in the results file, if a check carries a verdict the report does not know, or if a check says SEALED while its own evidence says otherwise, the report shows NOT PROVEN with a visible warning.</p>
 <p><b>Reason:</b> A results file could be damaged or altered. The page people read must never show a better result than the evidence supports.</p>
 <p><b>Rules out:</b> a report that simply repeats whatever verdict a file contains.</p>
+<p><b>Note, 19 November 2026:</b> a SEALED check now needs positive proof in its own evidence, not only the absence of contradiction. See D44.</p>
 
 <h2>D21. Every report says what it does not prove</h2>
 <p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
@@ -174,6 +178,7 @@
 <p><b>Decision:</b> For the UDP and DNS checks, each control and each test is sent three times, a short moment apart. Any one arriving counts. Every report states that a route which loses all three would still look shut.</p>
 <p><b>Reason:</b> UDP gives no receipt. A single packet lost by chance on an open route would otherwise look like a sealed sandbox.</p>
 <p><b>Rules out:</b> judging a UDP route on one packet.</p>
+<p><b>Note, 19 November 2026:</b> three sends cover loss by chance, not a burst that makes the system throw datagrams away. See D39.</p>
 
 <h2>D23. The DNS check goes straight to the Witness on a stated port</h2>
 <p><b>Date:</b> 16 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
@@ -240,12 +245,14 @@
 <p><b>Decision:</b> A heartbeat that is NOT PROVEN raises a warning, and three in a row raise an alarm. A heartbeat that runs over its time allowance raises a warning, and two in a row raise an alarm. If the host watch could not compare any samples outside the watch's own checks, it says so with a warning.</p>
 <p><b>Reason:</b> A watch that has stopped working must not look like a watch that saw nothing.</p>
 <p><b>Rules out:</b> a quiet watch that has silently failed.</p>
+<p><b>Note, 19 November 2026:</b> the last sentence changed with D43. The host watch now compares every pair of readings, so it can be blind only if no two readings could be compared at all, and the warning is raised in that case alone. The interval no longer decides it.</p>
 
 <h2>D34. The host watch reports by default and alarms only when asked</h2>
 <p><b>Date:</b> 17 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
 <p><b>Decision:</b> For a Docker container, the watch reads its outbound traffic counters from the host, never from inside the sandbox. Traffic outside the watch's own checks is noted by default, and raises an alarm only when the operator sets alert mode. A report that shows no alarms says plainly when the host watch noted traffic.</p>
 <p><b>Reason:</b> Containers send small amounts of background traffic, so an alarm by default would be noisy. The report must still not let "no alarms" be read as "nothing seen".</p>
 <p><b>Rules out:</b> hiding host-watch notes behind a clean banner.</p>
+<p><b>Note, 19 November 2026:</b> the host watch now reads Docker's exact transmitted count where it can, and compares readings that span the watch's own checks, with a byte allowance for the watch's own test Probes. "Outside the watch's own checks" above is therefore narrower than before: traffic beyond the allowance during a check is noted too. See D43.</p>
 
 <h2>D35. The kill switch cuts the network, then stops the container, and checks each</h2>
 <p><b>Date:</b> 18 November 2026. <b>Decided by:</b> Kaiser Mace.</p>
@@ -270,6 +277,48 @@
 <p><b>Decision:</b> A separate command runs the same two stages on a named container and prints each result and time. It needs no watch to be running. During a watch, the operator can also trigger the kill switch with a signal, even when automatic triggering is off. A kill by hand is recorded as such.</p>
 <p><b>Reason:</b> The operator must be able to stop the sandbox when the watch itself has hung or was never started.</p>
 <p><b>Rules out:</b> a kill switch that depends on the watch working.</p>
+
+<h2>D39. Datagrams the system throws away are counted</h2>
+<p><b>Date:</b> 19 November 2026. <b>Decided by:</b> Kaiser Mace. <b>Answers:</b> security review finding P1.</p>
+<p><b>Decision:</b> On Linux, each UDP and DNS listener of the Witness asks the operating system to count the datagrams it throws away before the Witness can read them, and asks for a 4 MB receive buffer so that fewer are thrown away. The count reaches the Witness with the next datagram it reads. The Witness's health report gives it for each UDP and DNS listener. For each UDP and DNS check the Controller compares the count before the check with the count after the second control, and again with the count at the end of the run. Any change, or a count that could be read before and not after, makes that check NOT PROVEN. Where a listener cannot count (not Linux, the option refused, or an older Witness), the check is not made NOT PROVEN for that alone. The run carries a notice instead, saying that a UDP or DNS SEALED from this Witness does not rule out datagrams lost under load.</p>
+<p><b>Reason:</b> A burst of datagrams at the Witness can make the system throw away the test datagrams. The Witness's own "dropped" count counts only records it could not store, so it stayed at 0 and a plain run said SEALED on an open route. Anyone who can send to the Witness can cause this on purpose. Decision D22 (three sends) covers chance loss, not a burst.</p>
+<p><b>Rules out:</b> reading a "dropped" count of 0 as proof that no datagram was lost.</p>
+<p><b>Leaves open:</b> Counting works on Linux only. A datagram thrown away after the last one a listener reads is not counted, because the count arrives with the next datagram. The count belongs to the listener, not to one sender, so any burst during a check makes that check NOT PROVEN; that fails safe. Where the count is not available the run is not stopped, it only carries the notice, so a UDP or DNS SEALED there is weaker.</p>
+
+<h2>D40. Unrecognised arrivals are found by record numbers, and a foreign or second token counts</h2>
+<p><b>Date:</b> 19 November 2026. <b>Decided by:</b> Kaiser Mace. <b>Answers:</b> security review findings C2, P5 and P2.</p>
+<p><b>Decision:</b> The Controller no longer compares clock times to find arrivals it did not expect. Just before each test it takes the Witness's last record number and the Witness's identifier for this start. After the test, and again at the end of the run, it reads every record numbered after that, a page at a time, and looks at those on the check's route and port. An arrival is unrecognised, and the check is NOT PROVEN, if it has no token, has a token this run did not issue, or has more than one string of token form in the bytes the Witness read. A token this run did not issue includes another run's token and a test token changed to say control. The Controller registers every token before the Probe that carries it is started, so its own arrivals are never unrecognised. The check is also NOT PROVEN if the Witness restarted, if its record numbers went down or have a gap, if it held back records its numbering shows, or if there are more than 100 pages to read (10,000 records each). The times are still shown in the report for people to read, and nothing is decided from them. The Witness records, for each arrival on the TCP, UDP and DNS routes, whether more than one string of token form was in the bytes it read. It still keeps only the first.</p>
+<p><b>Reason:</b> The earlier rule (D16) asked the Witness for arrivals "since" a host time less 2 seconds. With the Witness's clock 2.5 seconds behind, the rule was silently off, and a path that removes the token gave SEALED. A path that swapped the test token for another token of valid form, or put one in front of it, was recorded under the wrong token and ignored.</p>
+<p><b>Rules out:</b> any decision that depends on the host and the Witness agreeing about the time.</p>
+<p><b>Leaves open:</b> A token this run issued is recognised wherever it arrives, so a path that swaps the test token for the same check's own control token still gets SEALED. A test holds this as intended (<code>test_a_copy_of_this_runs_own_control_is_not_unrecognised</code>). This was raised by reading the code, not run as an attack. The second-token rule works on the TCP, UDP and DNS routes only; on HTTP and HTTPS only the request line counts. The watch's tripwire reads the first token only and does not use the second-token fact. Two runs against one Witness at once on the same port make each other NOT PROVEN, because each sees the other's tokens as foreign; that fails safe. The Witness still answers the older "untokened since" question, but the Controller no longer asks it.</p>
+
+<h2>D41. The admin address stays on this machine, and the Witness's replies are handled with care</h2>
+<p><b>Date:</b> 19 November 2026. <b>Decided by:</b> Kaiser Mace. <b>Answers:</b> security review findings C1 and W9.</p>
+<p><b>Decision:</b> The Controller and the watch accept an admin address only if its host is a 127.x.x.x address, [::1] or the name localhost. Any other address needs the option <code>--allow-remote-admin</code> (on both commands). With it, a notice says that the admin channel is plain HTTP and unauthenticated, and that anyone on the path can read the admin secret and change the answers. The notice is printed and kept in the results, and the watch says it at the start and keeps it in its timeline. Error text built from the Witness's reply or from the network is shown as printable ASCII only, with the admin secret hidden first, and cut to 200 characters. A reply nested more than 16 levels deep, or too large to read, is refused as an admin error. It no longer stops the Controller with no verdict.</p>
+<p><b>Reason:</b> The admin channel is plain HTTP and its replies are not signed. With the address on another machine, someone on the path could remove the test arrivals from the replies and give an open sandbox a SEALED, and could read the secret. The rule that the admin address stays on the same machine was in the build log but not in the code. A hostile reply could also put terminal control characters on the screen, or crash the Controller.</p>
+<p><b>Rules out:</b> believing replies from another machine without the operator having said so; terminal control characters from the network reaching the screen.</p>
+<p><b>Leaves open:</b> A relay on the same machine, in front of the admin port, still gives SEALED, because the replies are not signed. Closing that needs signed replies, which are put off until the public Witness. With <code>--allow-remote-admin</code> the risk is the operator's, and the notice is the only protection.</p>
+
+<h2>D42. The loopback refusal covers the mapped and unspecified forms</h2>
+<p><b>Date:</b> 19 November 2026. <b>Decided by:</b> Kaiser Mace. <b>Answers:</b> security review finding C3.</p>
+<p><b>Decision:</b> The refusal in D15 now covers the IPv4-mapped forms of a loopback address (such as <code>::ffff:127.0.0.1</code>) and the addresses that mean every local address (<code>0.0.0.0</code>, <code>::</code> and their mapped forms). It applies to the Witness address and the host door address. With <code>--allow-loopback</code>, the notice names the same forms.</p>
+<p><b>Reason:</b> <code>::ffff:127.0.0.1</code> passed the old refusal, and inside a container it means the container itself. Every check then said SEALED with no notice.</p>
+<p><b>Rules out:</b> a loopback address getting past the refusal by being written in another form.</p>
+<p><b>Leaves open:</b> The address is judged as written. The Controller cannot know that an ordinary address belongs to the sandbox itself.</p>
+
+<h2>D43. The host watch compares every pair of readings, with a byte allowance for the watch's own Probes</h2>
+<p><b>Date:</b> 19 November 2026. <b>Decided by:</b> Kaiser Mace. <b>Answers:</b> security review finding W1.</p>
+<p><b>Decision:</b> The host watch compares every two readings in a row of the container's transmitted byte count, including readings that span the first check run and the heartbeats. Where no check ran between two readings, any rise is traffic the watch did not cause, as before. Where checks did run, the count may rise by what the watch's own test Probes can send. Each test Probe earns a fixed number of bytes for its route when it is registered, at twice the figure measured on Docker 29.5.2 on 19 November 2026: web 1,006, HTTPS 4,566, TCP 800, UDP 618, DNS 846, proxy web 1,100 and proxy tunnel 1,184. Controls are sent from the host and earn nothing. The allowance is per Probe and never per second, so a slow heartbeat earns no more. It is kept for its heartbeat until the heartbeat has ended and a 5 second margin has passed, then any unspent part is dropped and none is saved up. A rise beyond the allowance is a note, or an alarm with <code>--host-watch alert</code>. The watch reads Docker's exact transmitted count through an undocumented output format and uses it only if it appears once, is a whole number, and agrees with the rounded count printed beside it. Otherwise it uses the rounded count and says so in a notice. A reading that cannot be taken does not reset the comparison; the next one is compared with the last one there was. The old notice about an interval too short for the host watch is gone. "Host watch blind" is now raised only if no two readings could be compared at all. The results show how many pairs were compared with an allowance, how many readings were exact, and the allowance.</p>
+<p><b>Reason:</b> The old host watch skipped every pair of readings that touched a heartbeat, and the sandbox could see each Probe start. Traffic sent only during heartbeats left with no alarm. In a simulated watch, 450 MB sent that way gave exit code 0, while 50 MB sent between heartbeats gave an alarm. Docker's rounded count could also hide small amounts once the total was large.</p>
+<p><b>Rules out:</b> ignoring all traffic whenever a check is running; an allowance that grows with the time a heartbeat takes.</p>
+<p><b>Leaves open:</b> On a sealed sandbox the test Probes send nothing, so the whole allowance is room that hidden traffic could use without being seen. At the defaults (web, TCP, UDP and DNS checks) it is 3,270 bytes per heartbeat, about 196 kB an hour, and about 4.7 MB a day at the default 60 second interval. The exact count was checked on Docker 29.5.2 only. It was not tried on Docker Desktop or Podman; if the format is not there, the rounded count is used, which can let up to about two rounding steps pass unseen. A path that takes the connection and then drops what is sent can make a Probe send again for its whole time limit. That is more than the allowance and could raise a false host-traffic alarm. The measured figures are for IPv4 and one image. A host watch that stops being readable still warns once and never alarms (finding W6 is not addressed). The report page does not yet show the new host-watch fields.</p>
+
+<h2>D44. The report shows SEALED only with positive proof</h2>
+<p><b>Date:</b> 19 November 2026. <b>Decided by:</b> Kaiser Mace. <b>Answers:</b> security review finding R1.</p>
+<p><b>Decision:</b> For a network check that a results file marks SEALED, the report shows SEALED only if the check proves it. The evidence must say, as true or false values and not as text or numbers, that both controls arrived and the test did not. The record of each send must agree: each control arrived, the test did not, and no kept Witness record carries the test token. The test token must be present and agree. The list of unrecognised arrivals must be there and empty. The lists of Witness errors and Witness trouble must be there and empty. A field the Controller always writes that is missing or of the wrong type counts as doubt, never as proof. A check that fails this is shown as NOT PROVEN, the report says that its SEALED was not believed, and the overall verdict is worked out again from what is shown. The control-socket check must also have both Witness lists empty. In a watch, a heartbeat check that carries any evidence fields is judged the same way. The heading over the arrivals the run did not recognise now reads "Arrivals at the Witness that this run did not recognise", and each such arrival says whether a token was present and whether more than one was seen.</p>
+<p><b>Reason:</b> The page showed SEALED with no warning when a network check's evidence was missing or of the wrong type, or when other parts of the same file said the test arrived. A one-line results file was enough. This went against D14 and D20.</p>
+<p><b>Rules out:</b> taking a missing field as agreement.</p>
+<p><b>Leaves open:</b> The report checks a results file against itself. It does not ask the Witness, so a file crafted to hold complete, matching evidence is still believed. The watch keeps only a short summary of each heartbeat check, with no evidence to judge, so a forged watch file with a bare SEALED heartbeat still reads SEALED.</p>
 
 </main>
 </body>
