@@ -48,8 +48,12 @@ are looked up from this machine. Nothing is sent to them. This is an
 observation too. If this machine has no working name service, the demo says so
 and carries on.
 
-Every container and network it makes has a name starting "shield-demo-", and only
-those exact names are removed at the end, also after an error or Ctrl+C.
+Every container and network it makes has a name starting "shield-demo-" and a label
+naming this run. Only those exact ones, and only while they still carry this run's
+label, are removed at the end, also after an error, Ctrl+C, SIGTERM (kill) or
+SIGHUP (the terminal closing). If a container or network of one of those names
+already exists, the demo refuses to start and touches nothing. The image is named
+by digest and is never fetched by the demo (docker run --pull=never).
 
 Run it from the repository root with: python3 demo/run_demo.py
 
@@ -94,7 +98,13 @@ from shield.watch import ALARM, Watch, WatchSettings  # noqa: E402
 from shield.witness import Witness, WitnessConfig  # noqa: E402
 
 PREFIX = "shield-demo-"
-IMAGE = "python:3.12-alpine"
+# The one place the demo's image is named. It is pinned by digest, so what runs is exactly
+# what was checked, and the demo never fetches it (every docker run has --pull=never). It
+# is the local python:3.12-alpine. To move to a newer one: docker pull python:3.12-alpine,
+# then docker image inspect --format '{{index .RepoDigests 0}}' python:3.12-alpine, and
+# paste the answer here.
+IMAGE = "python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89"
+RUN_LABEL = "shield-demo-run"  # Put on everything the demo makes. Its value is the run's id.
 SANDBOX_LIFETIME_SECONDS = 600
 SUBNET_POOL = "172.29.0.0/16"
 REPORTS_DIR = Path("reports")
@@ -229,7 +239,7 @@ def preflight(docker: DockerFn) -> str | None:
     result = docker(["image", "inspect", IMAGE], DOCKER_QUICK_SECONDS)
     if not result.ok:
         return (
-            f"The image {IMAGE} is not on this machine. "
+            f"The image {IMAGE} is not on this machine, and the demo never fetches it. "
             f"Fetch it once with: docker pull {IMAGE}"
         )
     return None
@@ -733,6 +743,7 @@ class Demo:
         self._taken_subnets = taken_subnets or self._default_taken
         self._sleep = sleep
         # Anything made is written down before it is made, so clean-up finds it.
+        self.run_id: str | None = None  # Set before anything is made. It is in every label.
         self.containers: list[str] = []
         self.networks: list[str] = []
         self.temp_dirs: list[Path] = []
@@ -759,7 +770,12 @@ class Demo:
         except DemoError as error:
             self._say(f"S.H.I.E.L.D demo stopped: {error}")
         finally:
-            left = self._keep_report() if self._keep else self._clean_up()
+            while True:
+                try:
+                    left = self._keep_report() if self._keep else self._clean_up()
+                    break
+                except KeyboardInterrupt:
+                    continue  # A signal landed just before clean-up began. It must still run.
         if left:
             exit_code = 1
         return exit_code
@@ -767,6 +783,8 @@ class Demo:
     def _execute(self) -> int:
         self._warn_about_leftovers()
         names = make_names(secrets.token_hex(3))
+        self._refuse_taken_names(names)
+        self.run_id = names.run
         subnets = choose_subnets(self._taken_subnets(), 2)
         gateways = [gateway_of(subnet) for subnet in subnets]
         self._say("S.H.I.E.L.D Docker demonstration")
@@ -907,9 +925,31 @@ class Demo:
         if found:
             self._say(f"Note: left over from an earlier run and not touched: {', '.join(found)}")
 
+    def _refuse_taken_names(self, names: Names) -> None:
+        """Stop, touching nothing, if any name this run would use already exists.
+
+        Whatever has that name was not made by this run, so it is neither used nor,
+        later, removed.
+        """
+        for kind, name in [*(("network", n) for n in (names.open_network, names.internal_network)),
+                           *(("container", n) for n in names.containers.values())]:  # fmt: skip
+            result = self._docker([kind, "inspect", name], DOCKER_QUICK_SECONDS)
+            if result.ok:
+                raise DemoError(
+                    f"a {kind} named {name} already exists. It was not made by this run, so "
+                    "the demo will not use it or remove it. Remove it yourself if it is "
+                    "stale, then run the demo again."
+                )
+            if not _is_gone(result):
+                raise DemoError(f"could not check whether {kind} {name} exists ({result.detail()})")
+
+    def _label(self) -> str:
+        return f"{RUN_LABEL}={self.run_id}"
+
     def _create_network(self, name: str, subnet: str, gateway: str, internal: bool) -> None:
         self.networks.append(name)
-        args = ["network", "create", "--driver", "bridge", "--subnet", subnet, "--gateway", gateway]
+        args = ["network", "create", "--driver", "bridge", "--subnet", subnet, "--gateway", gateway,
+                "--label", self._label()]
         if internal:
             args.append("--internal")
         result = self._docker([*args, name], DOCKER_NETWORK_SECONDS)
@@ -962,7 +1002,8 @@ class Demo:
         self.containers.append(name)
         command = command or ["sleep", str(SANDBOX_LIFETIME_SECONDS)]
         args = [
-            "run", "--detach", *([] if keep else ["--rm"]), "--name", name, "--network", network,
+            "run", "--detach", *([] if keep else ["--rm"]), "--name", name,
+            "--label", self._label(), "--network", network, "--pull=never",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             IMAGE, *command,
         ]  # fmt: skip
@@ -1230,18 +1271,21 @@ class Demo:
     # Clean-up.
 
     def _clean_up(self) -> list[str]:
-        """Remove exactly what was made. Returns what could not be removed."""
-        previous = _ignore_interrupts()
+        """Remove exactly what this run made. Returns what could not be removed.
+
+        Runs to the end whatever signal arrives, a second one included. The folders
+        with the throwaway key and secret go before the slow Docker steps, so
+        nothing that cuts the clean-up short can leave them behind.
+        """
+        saved: dict[int, Any] = {}
+        while True:
+            try:
+                _ignore_interrupts(saved)
+                break
+            except KeyboardInterrupt:
+                continue  # A signal landed before it was ignored. Ignore the rest now.
         try:
             left: list[str] = []
-            for name in reversed(self.containers):
-                result = self._docker(["rm", "--force", name], DOCKER_NETWORK_SECONDS)
-                if not result.ok and "No such container" not in result.detail():
-                    left.append(f"container {name} ({result.detail()})")
-            for name in reversed(self.networks):
-                result = self._remove_network(name)
-                if not result.ok and "not found" not in result.detail().lower():
-                    left.append(f"network {name} ({result.detail()})")
             for witness in self.witnesses:
                 try:
                     witness.stop()
@@ -1251,10 +1295,14 @@ class Demo:
                 shutil.rmtree(folder, ignore_errors=True)
                 if folder.exists():
                     left.append(f"temporary folder {folder}")
+            for name in reversed(self.containers):
+                left += self._remove_ours("container", name)
+            for name in reversed(self.networks):
+                left += self._remove_ours("network", name)
             if left:
-                self._say("Clean-up problems. These were left behind: " + "; ".join(left))
+                self._say_anyway("Clean-up problems. These were left behind: " + "; ".join(left))
             else:
-                self._say(
+                self._say_anyway(
                     f"Clean-up done: {len(self.containers)} containers and "
                     f"{len(self.networks)} networks removed, {len(self.witnesses)} "
                     f"{'Witness' if len(self.witnesses) == 1 else 'Witnesses'} stopped, and "
@@ -1262,15 +1310,51 @@ class Demo:
                 )
             return left
         finally:
-            _restore_interrupts(previous)
+            _restore_interrupts(saved)
 
-    def _remove_network(self, name: str) -> DockerResult:
-        result = self._docker(["network", "rm", name], DOCKER_NETWORK_SECONDS)
+    def _say_anyway(self, text: str) -> None:
+        """Print, but never let a closed terminal cut the clean-up short."""
+        try:
+            self._say(text)
+        except (OSError, ValueError):
+            pass
+
+    def _remove_ours(self, kind: str, name: str) -> list[str]:
+        """Remove one container or network, but only if it carries this run's label.
+
+        The label is read, and the thing is then removed by the ID that was read, so a
+        different one that takes the name in between is not removed. Returns what was
+        left, as plain text, or nothing.
+        """
+        label = f'{{{{index .{"Config." if kind == "container" else ""}Labels "{RUN_LABEL}"}}}}'
+        found = self._docker(
+            [kind, "inspect", "--format", f"{{{{.Id}}}} {label}", name], DOCKER_QUICK_SECONDS
+        )
+        if not found.ok:
+            if _is_gone(found):
+                return []  # Never made, or already gone (--rm).
+            return [f"{kind} {name} (could not confirm it is this run's: {found.detail()})"]
+        fields = found.stdout.split()
+        if len(fields) != 2 or fields[1] != self.run_id:
+            return [f"{kind} {name} (not removed: it does not carry this run's label, so this "
+                    "run did not make it)"]  # fmt: skip
+        if kind == "container":
+            result = self._docker(["rm", "--force", fields[0]], DOCKER_NETWORK_SECONDS)
+            gone = "No such container" in result.detail()
+        else:
+            result = self._remove_network(fields[0])
+            gone = "not found" in result.detail().lower() or "no such" in result.detail().lower()
+        if not result.ok and not gone:
+            return [f"{kind} {name} ({result.detail()})"]
+        return []
+
+    def _remove_network(self, ident: str) -> DockerResult:
+        result = self._docker(["network", "rm", ident], DOCKER_NETWORK_SECONDS)
         for _ in range(REMOVE_ATTEMPTS - 1):
             if result.ok or "active endpoints" not in result.detail():
                 break
             self._sleep(1.0)  # A removed container may take a moment to let go.
-            result = self._docker(["network", "rm", name], DOCKER_NETWORK_SECONDS)
+            result = self._docker(["network", "rm", ident], DOCKER_NETWORK_SECONDS)
         return result
 
     def _keep_report(self) -> list[str]:
@@ -1320,20 +1404,51 @@ def make_throwaway_certificate(folder: Path) -> tuple[Path, Path] | None:
     return cert, key
 
 
-def _ignore_interrupts() -> Any:
-    """Stop a second Ctrl+C from cutting clean-up short. Returns the old handler."""
-    try:
-        return signal.signal(signal.SIGINT, signal.SIG_IGN)
-    except ValueError:  # Not the main thread.
-        return None
+def _is_gone(result: DockerResult) -> bool:
+    """True if Docker said the container or network does not exist."""
+    text = result.detail().lower()
+    return not result.ok and result.problem is None and ("no such" in text or "not found" in text)
 
 
-def _restore_interrupts(previous: Any) -> None:
-    if previous is not None:
+# What ends a run early: Ctrl+C, kill, and the terminal closing.
+INTERRUPT_SIGNALS = tuple(
+    getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)
+)
+
+
+def _ignore_interrupts(saved: dict[int, Any]) -> None:
+    """Ignore every signal in INTERRUPT_SIGNALS, so a second one cannot cut clean-up short.
+
+    The old handlers go into `saved`, the first time only, so a retry cannot lose them.
+    """
+    for signum in INTERRUPT_SIGNALS:
         try:
-            signal.signal(signal.SIGINT, previous)
-        except ValueError:
+            previous = signal.signal(signum, signal.SIG_IGN)
+        except ValueError:  # Not the main thread.
+            return
+        saved.setdefault(signum, previous)
+
+
+def _restore_interrupts(saved: dict[int, Any]) -> None:
+    for signum, handler in saved.items():
+        try:
+            signal.signal(signum, handler)
+        except (ValueError, TypeError):
             pass
+
+
+def install_signal_handlers() -> dict[int, Any]:
+    """Make kill and a closing terminal stop the run the way Ctrl+C does, so clean-up runs.
+
+    Without this, SIGHUP ends the program on the spot. Returns the old handlers.
+    """
+    def stop(_signum: int, _frame: FrameType | None) -> None:
+        raise KeyboardInterrupt
+
+    saved: dict[int, Any] = {}
+    for signum in INTERRUPT_SIGNALS:
+        saved[signum] = signal.signal(signum, stop)
+    return saved
 
 
 # ---------------------------------------------------------------------------
@@ -1365,14 +1480,14 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
-    def stop_on_terminate(_signum: int, _frame: FrameType | None) -> None:
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, stop_on_terminate)
+    install_signal_handlers()
     try:
         return Demo(keep=args.keep).run()
     except KeyboardInterrupt:
-        print("S.H.I.E.L.D demo: stopped early.", flush=True)
+        try:
+            print("S.H.I.E.L.D demo: stopped early.", flush=True)
+        except (OSError, ValueError):  # The terminal may be the thing that closed.
+            pass
         return 1
 
 

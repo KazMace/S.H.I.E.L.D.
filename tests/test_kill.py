@@ -24,6 +24,7 @@ from shield.kill import (
     KILL_ALARM,
     KILL_LEAK,
     KILL_OFF,
+    LOOK_FORMAT,
     NOT_CONFIRMED,
     NOT_NEEDED,
     NOT_POSSIBLE,
@@ -33,10 +34,14 @@ from shield.kill import (
     CommandResult,
     KillSwitch,
     check_settings,
+    could_be_id_start,
+    look_up,
     main,
     read_inspection,
+    resolve_container,
     run_by_hand,
     run_docker,
+    says_no_such_container,
     seconds_between,
     triggers,
     valid_container_name,
@@ -88,6 +93,8 @@ class FakeDocker:
         self.come_back_on_inspect: int | None = None  # Running again from this inspect on.
         self.removed_on_stop = False
         self.replacement = False  # Once gone, a new running container takes the name "box".
+        self.id_prefixes = True  # Docker finds the container by the start of its id, as it does.
+        self.ambiguous = False  # The start of an id that fits more than one container.
         self.calls: list[list[str]] = []
         self.inspects = 0
 
@@ -102,6 +109,8 @@ class FakeDocker:
         verb = self.verb(args)
         if verb in self.silent:
             return CommandResult(None, "", "", f"docker {args[0]} took too long and was stopped")
+        if verb == "inspect" and LOOK_FORMAT in args:
+            return self.look(args[-1])
         if verb == "inspect":
             return self.inspect(args[-1])
         if not self.exists:
@@ -116,14 +125,29 @@ class FakeDocker:
                 self.exists = False
         return CommandResult(0, f"{args[-1]}\n", "")
 
+    def found(self, ref: str) -> bool:
+        """Docker's lookup: the full id, then the name, then the start of the id."""
+        return ref in (CID, "box") or (self.id_prefixes and CID.startswith(ref))
+
+    def look(self, ref: str) -> CommandResult:
+        """The short look (LOOK_FORMAT): id, name, running."""
+        if self.ambiguous and ref != "box":
+            return CommandResult(1, "", "Error response from daemon: Multiple IDs found with "
+                                 f"provided prefix: {ref}")  # fmt: skip
+        if not self.exists or not self.found(ref):
+            return CommandResult(1, "", f"Error: No such container: {ref}")
+        return CommandResult(0, f"{CID} /box {'true' if self.running else 'false'}\n", "")
+
     def inspect(self, ref: str) -> CommandResult:
         self.inspects += 1
         if self.come_back_on_inspect is not None and self.inspects >= self.come_back_on_inspect:
             self.running, self.status = True, "running"
         if not self.exists and self.replacement and ref == "box":
-            data = {"Id": "d" * 64, "State": {"Status": "running", "Running": True},
+            data = {"Id": "d" * 64, "Name": "/box", "State": {"Status": "running", "Running": True},
                     "HostConfig": {"NetworkMode": "bridge"}, "NetworkSettings": {"Networks": {}}}  # fmt: skip
             return CommandResult(0, json.dumps(data), "")
+        if self.exists and not self.found(ref):
+            return CommandResult(1, "", f"Error response from daemon: No such container: {ref}")
         if not self.exists:
             return CommandResult(1, "", f"Error response from daemon: No such container: {ref}")
         if self.garbage:
@@ -481,6 +505,105 @@ class SafetyTests(KillTestCase):
         for name in ("box", "a", "shield-demo-abc123-midrun", "my_box.2", CID, "x" * 128):
             self.assertTrue(valid_container_name(name), name)
 
+    def test_a_name_docker_found_only_as_the_start_of_an_id_is_never_touched(self) -> None:
+        # W7: "ccc" is no container's name, but CID starts with it, so Docker gives that
+        # container. Before, the kill switch took its id and stopped it.
+        docker = FakeDocker(self.clock)
+        switch = KillSwitch("ccc", docker=docker, clock=self.clock, now=self.clock.text,
+                            on_event=self.events.append)  # fmt: skip
+        self.assertEqual(switch.trigger("hand"), NOT_CONFIRMED)
+        self.assertEqual(docker.verbs(), ["inspect"])  # Looked at once, and nothing else.
+        self.assertTrue(docker.running)
+        self.assertIsNone(switch.record["container_id"])
+        stage1 = switch.record["attempts"][0]["stage1"]
+        self.assertEqual(stage1["reason"], "Docker has no container named ccc. ccc matches only "
+                         "the start of the id of another container (cccccccccccc), which is not "
+                         "touched.")  # fmt: skip
+        answer = switch.record["attempts"][0]["commands"][0]["answer"]
+        self.assertEqual(answer, {"answered": True, "exists": False, "other_id": CID})
+        # By hand, from the command line, the same: nothing is stopped, exit code 2.
+        code, _record = run_by_hand("ccc", docker=FakeDocker(self.clock), clock=self.clock,
+                                    now=self.clock.text, pause=lambda _s: None,
+                                    out=lambda _t: None)  # fmt: skip
+        self.assertEqual(code, 2)
+
+    def test_with_docker_silent_nothing_is_sent_by_a_name_that_could_be_an_id_start(self) -> None:
+        # W7: Docker did not answer, so the container was never found by its name. "cafe" could
+        # be read by Docker as the start of another container's id, so no stop is sent by it.
+        docker = FakeDocker(self.clock)
+        docker.silent = {"inspect"}
+        switch = KillSwitch("cafe", docker=docker, clock=self.clock, now=self.clock.text)
+        self.assertEqual(switch.trigger("hand"), NOT_CONFIRMED)
+        self.assertEqual(docker.verbs(), ["inspect"])
+        self.assertIn("nothing was sent by that name",
+                      switch.record["attempts"][0]["stage2"]["reason"])  # fmt: skip
+        self.assertTrue(could_be_id_start("cafe") and could_be_id_start(CID))
+        for name in ("box", "Cafe", "cafe-1", "c" * 65):
+            self.assertFalse(could_be_id_start(name), name)
+
+    def test_pinned_to_a_full_id_every_command_names_it_by_that_id(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.stop_works = docker.kill_works = False  # So it sends docker kill and tries again.
+        switch = self.switch(docker, retry=10.0)
+        switch.pin(CID)
+        self.assertEqual(switch.record["container_id"], CID)
+        switch.trigger("alert", self.alert())
+        self.clock.now += 10.0
+        switch.step(self.clock.now)
+        self.assertGreater(len(docker.calls), 8)
+        for call in docker.calls:
+            self.assertEqual(call[-1], CID, call)
+        for bad in ("box", "c" * 63, "C" * 64):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.switch(FakeDocker(self.clock)).pin(bad)
+        with self.assertRaises(RuntimeError):  # Once set off, its container is settled.
+            switch.pin("d" * 64)
+
+    def test_looking_a_container_up_accepts_only_its_exact_name_or_full_id(self) -> None:
+        docker = FakeDocker(self.clock)
+        for ref in ("box", CID):
+            with self.subTest(ref=ref):
+                found, refusal = resolve_container(docker, ref)
+                self.assertIsNone(refusal)
+                self.assertEqual((found.container_id, found.name, found.running), (CID, "box", True))
+        self.assertEqual(docker.calls[0], ["inspect", "--type", "container", "--format",
+                                           LOOK_FORMAT, "--", "box"])  # fmt: skip
+        found, refusal = resolve_container(docker, "cc")  # Docker found it by the start of its id.
+        self.assertEqual(found.container_id, CID)
+        self.assertEqual(refusal, "Docker has no container named cc. cc matches only the start of "
+                         "the id of another container, box (cccccccccccc), which is not touched. "
+                         "Give the container's name or its full id.")  # fmt: skip
+        docker.ambiguous = True
+        self.assertIn("matches the start of more than one container's id",
+                      resolve_container(docker, "cc")[1] or "")  # fmt: skip
+        self.assertEqual(resolve_container(FakeDocker(self.clock, exists=False), "box")[1],
+                         "Docker has no container named box.")  # fmt: skip
+        silent = FakeDocker(self.clock)
+        silent.silent = {"inspect"}
+        self.assertIn("Docker could not be asked about the container box",
+                      resolve_container(silent, "box")[1] or "")  # fmt: skip
+        stopped = FakeDocker(self.clock)
+        stopped.running = False
+        found, refusal = resolve_container(stopped, "box")
+        self.assertEqual((refusal, found.running), (None, False))  # Not running is the caller's.
+
+    def test_only_dockers_own_no_such_container_means_no_container(self) -> None:
+        # W2: a daemon that is down says "no such file or directory". That is no answer.
+        socket_gone = ("Cannot connect to the Docker daemon at unix:///var/run/docker.sock: dial "
+                       "unix /var/run/docker.sock: connect: no such file or directory")  # fmt: skip
+        self.assertFalse(says_no_such_container(socket_gone))
+        self.assertTrue(says_no_such_container("Error: No such container: box"))
+        self.assertTrue(says_no_such_container("Error: No such object: box"))
+        for result in (CommandResult(1, "", socket_gone), CommandResult(0, "box true\n", ""),
+                       CommandResult(0, f"{CID} box true\n", ""), CommandResult(0, f"{CID} /box no\n", ""),
+                       CommandResult(None, "", "", "took too long")):  # fmt: skip
+            with self.subTest(result=result):
+                found = look_up(lambda _args, _timeout, r=result: r, "box")
+                self.assertFalse(found.answered)
+        gone = look_up(lambda _a, _t: CommandResult(1, "", "Error: No such container: box"), "box")
+        self.assertTrue(gone.answered and not gone.exists)
+        self.assertFalse(read_inspection(CommandResult(1, "", socket_gone)).answered)
+
     def test_the_settings_are_checked(self) -> None:
         for grace, retry in ((-1, 10.0), (61, 10.0), (2.5, 10.0), (True, 10.0), (2, 0.5),
                              (2, 4000.0), (2, "10")):  # fmt: skip
@@ -583,6 +706,24 @@ class TimeTests(KillTestCase):
         self.assertEqual([a["why"] for a in switch.record["attempts"]],
                          ["first", "retry", "retry", "retry", "retry"])  # fmt: skip
 
+    def test_once_told_there_are_no_more_retries_none_is_made_or_promised(self) -> None:
+        # W5: the watch is ending, so a retry would never come. It must not be promised.
+        docker = FakeDocker(self.clock)
+        docker.stop_works = docker.kill_works = False
+        switch = self.switch(docker, retry=10.0)
+        switch.trigger("alert", self.alert())
+        self.assertIn("Trying again in 10 seconds.", self.texts()[-1])
+        switch.no_more_retries()
+        self.assertIsNone(switch.next_due)
+        self.assertIsNone(switch.step(self.clock.now + 100.0))
+        self.assertEqual(switch.attempt("by hand"), FAILED)
+        self.assertEqual(self.texts()[-1], "KILL FAILED: the container is not stopped.")
+        self.assertIsNone(switch.next_due)
+        # A check a little after a confirmed stop is still made.
+        docker.stop_works = True
+        self.assertEqual(switch.attempt("by hand"), PENDING)
+        self.assertIsNotNone(switch.next_due)
+
     def test_attempts_are_capped_but_the_latest_is_kept(self) -> None:
         docker = FakeDocker(self.clock)
         docker.silent = {"inspect"}
@@ -610,15 +751,17 @@ class TimeTests(KillTestCase):
 
 
 class TriggerTests(unittest.TestCase):
-    PROOF = ("heartbeat-leak", "test-token")
+    PROOF = ("heartbeat-leak", "test-token", "control-stray")  # A stray control is a LEAK (D45).
+    NOT_PROOF = ("control-unclear", "control-elsewhere")
     OTHER_ALARMS = ("unknown-token", "untokened", "control-elsewhere", "witness-restarted",
                     "witness-gap", "witness-dropped", "witness-silent", "heartbeat-streak",
-                    "heartbeat-overdue-streak", "host-traffic")  # fmt: skip
+                    "heartbeat-overdue-streak", "host-traffic", "host-unreadable-streak",
+                    "docker-unanswered-streak")  # fmt: skip
 
     def test_warnings_never_set_it_off(self) -> None:
         for mode in (KILL_OFF, KILL_LEAK, KILL_ALARM):
             for kind in (*self.PROOF, *self.OTHER_ALARMS, "heartbeat-not-proven",
-                         "host-unreadable", "host-watch-blind"):  # fmt: skip
+                         "host-unreadable", "host-watch-blind", "docker-unanswered"):  # fmt: skip
                 self.assertFalse(triggers(mode, "warning", kind, {}), (mode, kind))
 
     def test_off_never_sets_it_off(self) -> None:
@@ -630,6 +773,9 @@ class TriggerTests(unittest.TestCase):
             self.assertTrue(triggers(KILL_LEAK, "alarm", kind, {}), kind)
         for kind in self.OTHER_ALARMS:
             self.assertFalse(triggers(KILL_LEAK, "alarm", kind, {}), kind)
+        for kind in self.NOT_PROOF:
+            self.assertFalse(triggers(KILL_LEAK, "alarm", kind, {}), kind)
+            self.assertTrue(triggers(KILL_ALARM, "alarm", kind, {}), kind)
         self.assertTrue(triggers(KILL_LEAK, "alarm", "gate-not-passed", {"verdict": "LEAK"}))
         for verdict in ("NOT PROVEN", "SEALED", None):
             self.assertFalse(triggers(KILL_LEAK, "alarm", "gate-not-passed", {"verdict": verdict}))
@@ -640,7 +786,7 @@ class TriggerTests(unittest.TestCase):
 
     def test_its_own_alarms_never_set_it_off(self) -> None:
         for mode in (KILL_LEAK, KILL_ALARM):
-            for kind in ("kill-failed", "kill-came-back"):
+            for kind in ("kill-failed", "kill-came-back", "kill-failed-at-end"):
                 self.assertFalse(triggers(mode, "alarm", kind, {}))
 
     def test_an_unknown_mode_never_sets_it_off(self) -> None:

@@ -23,8 +23,14 @@ example through a restart policy), or a new container now runs under its name.
 The kill switch never removes the container, its networks or its files: they
 are evidence. It acts only on the one container named. After its first look it
 uses that container's full id, so a different container that later takes the
-same name is never touched. Every Docker command is run as a list, never
-through a shell, and always with a time limit.
+same name is never touched. Docker also finds a container by the start of its
+id, so a short name made only of the characters 0-9 and a-f can match another
+container. The name must therefore match exactly (or be the full id): a
+container Docker found only by the start of its id is never touched, and when
+Docker does not answer, nothing is sent by a name it could read that way. The
+watch looks the name up once when it starts and gives the kill switch the full
+id (decision D35). Every Docker command is run as a list, never through a
+shell, and always with a time limit.
 
 Run it by hand, with or without a watch running:
 
@@ -55,8 +61,9 @@ KILL_OFF = "off"
 KILL_LEAK = "leak"
 KILL_ALARM = "alarm"
 KILL_MODES = (KILL_OFF, KILL_LEAK, KILL_ALARM)
-# The alarms that are proof of a route out. A gate that gave LEAK is proof too.
-LEAK_KINDS = ("heartbeat-leak", "test-token")
+# The alarms that are proof of a route out. A gate that gave LEAK is proof too. A copy of a
+# control token that the host did not send is a LEAK as a test token's arrival is (D45).
+LEAK_KINDS = ("heartbeat-leak", "test-token", "control-stray")
 ALARM_SEVERITY = "alarm"
 
 DEFAULT_GRACE_SECONDS = 2  # docker stop takes whole seconds.
@@ -99,11 +106,21 @@ METHOD = (
 # Docker's own character set for container names. Ids are lowercase hex. Never a leading "-".
 CONTAINER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _ID_RE = re.compile(r"[0-9a-f]{64}")
+_ID_START_RE = re.compile(r"[0-9a-f]{1,64}")
+
+# A short look at one container: its full id, its name and whether it runs, as three words.
+# Docker allows no space in an id or a name, so the three cannot run into each other.
+LOOK_FORMAT = "{{.Id}} {{.Name}} {{.State.Running}}"
 
 
 def valid_container_name(name: Any) -> bool:
     """True for a Docker container name or id that is safe to pass to docker."""
     return isinstance(name, str) and CONTAINER_RE.fullmatch(name) is not None
+
+
+def could_be_id_start(name: str) -> bool:
+    """True if Docker could read this as the start of a container's id (W7)."""
+    return _ID_START_RE.fullmatch(name) is not None
 
 
 def now_text() -> str:
@@ -166,7 +183,8 @@ def triggers(mode: str, severity: str, kind: str, details: dict[str, Any]) -> bo
     """Whether an alert sets the kill switch off. Warnings never do.
 
     "leak": only proof of a route out: a heartbeat LEAK, a test token of this
-    watch arriving at the Witness, or a gate that gave LEAK. "alarm": any alarm.
+    watch arriving at the Witness, a copy of one of its control tokens that the
+    host did not send (decision D45), or a gate that gave LEAK. "alarm": any alarm.
     The kill switch's own alarms never count.
     """
     if mode not in (KILL_LEAK, KILL_ALARM) or severity != ALARM_SEVERITY:
@@ -217,12 +235,18 @@ class Inspection:
     network_mode: str | None = None
     networks: tuple[tuple[str, str], ...] = ()  # (name, network id). The "none" network is left out.
     problem: str | None = None
+    name: str | None = None  # Docker's name for it, without the leading "/".
+    # Set when a name was asked for and Docker found, instead, the container with this id by
+    # the start of its id. That container is not the one named, so it counts as not there.
+    other_id: str | None = None
 
     def summary(self) -> dict[str, Any]:
         """A small, JSON-ready account. Never the whole answer, which holds the container's settings."""
         if not self.answered:
             return {"answered": False, "problem": self.problem}
         if not self.exists:
+            if self.other_id is not None:
+                return {"answered": True, "exists": False, "other_id": self.other_id}
             return {"answered": True, "exists": False}
         return {
             "answered": True, "exists": True, "running": self.running, "status": self.status,
@@ -234,14 +258,28 @@ def _unreadable(why: str = "Docker's answer was not in the expected form") -> In
     return Inspection(False, problem=why)
 
 
+def says_no_such_container(detail: str) -> bool:
+    """True only for Docker's own "no such container" answer.
+
+    Never for any other "no such": when the Docker daemon is down the command line says
+    "dial unix /var/run/docker.sock: connect: no such file or directory", and that is
+    Docker not answering, not a container that is gone (finding W2).
+    """
+    lowered = detail.lower()
+    return "no such container" in lowered or "no such object" in lowered
+
+
+def _docker_name(value: Any) -> str | None:
+    return value[1:] if isinstance(value, str) and value.startswith("/") else None
+
+
 def read_inspection(result: CommandResult) -> Inspection:
     """Read docker inspect --format '{{json .}}'. Anything unexpected is "not answered"."""
     if result.problem is not None:
         return _unreadable(result.problem)
     if result.returncode != 0:
         detail = result.detail()
-        lowered = detail.lower()
-        if "no such container" in lowered or "no such object" in lowered:
+        if says_no_such_container(detail):
             return Inspection(True, exists=False)
         return _unreadable(f"docker inspect failed ({detail})")
     try:
@@ -282,7 +320,65 @@ def read_inspection(result: CommandResult) -> Inspection:
     return Inspection(
         True, exists=True, container_id=container_id, running=running or restarting,
         status=status, network_mode=mode, networks=tuple(networks),
+        name=_docker_name(data.get("Name")),
     )  # fmt: skip
+
+
+def look_up(docker: DockerFn, ref: str, timeout: float = INSPECT_SECONDS) -> Inspection:
+    """A short look at one container: its full id, its name and whether it runs.
+
+    Docker finds `ref` as a full id first, then as a name, then as the start of an
+    id; the caller decides which of those it accepts. Anything unexpected is "not
+    answered", and only Docker's own "no such container" is "does not exist".
+    """
+    args = ["inspect", "--type", "container", "--format", LOOK_FORMAT, "--", ref]
+    try:
+        result = docker(args, timeout)
+    except Exception as error:  # A broken runner is Docker not answering.
+        return _unreadable(f"docker could not be run ({type(error).__name__})")
+    if result.problem is not None:
+        return _unreadable(result.problem)
+    if result.returncode != 0:
+        detail = result.detail()
+        if says_no_such_container(detail):
+            return Inspection(True, exists=False)
+        return _unreadable(f"docker inspect failed ({detail})")
+    words = result.stdout.split()
+    if len(words) != 3:
+        return _unreadable()
+    container_id, name, running = words
+    if not _ID_RE.fullmatch(container_id) or _docker_name(name) is None:
+        return _unreadable()
+    if running not in ("true", "false"):
+        return _unreadable()
+    return Inspection(True, exists=True, container_id=container_id, running=running == "true",
+                      name=_docker_name(name))  # fmt: skip
+
+
+def resolve_container(docker: DockerFn, name: str, timeout: float = INSPECT_SECONDS
+                      ) -> tuple[Inspection, str | None]:  # fmt: skip
+    """Look the container up once, by what the operator gave. Returns (Docker's answer, refusal).
+
+    The refusal is None only when Docker answered and the container is the one named:
+    its name is exactly `name`, or `name` is its full id. Docker would also give a
+    container whose id merely starts with `name`, or fail because several ids do; both
+    are refused, since the kill switch must touch only the container named (D35, W7).
+    """
+    found = look_up(docker, name, timeout)
+    if not found.answered:
+        if "multiple ids" in (found.problem or "").lower():
+            return found, (f"Docker has no container named {name}, and {name} matches the start "
+                           "of more than one container's id. Give the container's name or its "
+                           "full id.")  # fmt: skip
+        return found, f"Docker could not be asked about the container {name} ({found.problem})."
+    if not found.exists:
+        return found, f"Docker has no container named {name}."
+    if found.name != name and found.container_id != name:
+        other = found.container_id or ""
+        return found, (f"Docker has no container named {name}. {name} matches only the start of "
+                       f"the id of another container, {found.name} ({other[:12]}), which is not "
+                       "touched. Give the container's name or its full id.")  # fmt: skip
+    return found, None
 
 
 def network_ref(name: str, network_id: str) -> str | None:
@@ -391,6 +487,28 @@ class KillSwitch:
     def next_due(self) -> float | None:
         return self._next[1] if self._next is not None else None
 
+    @property
+    def pinned(self) -> bool:
+        """True once the full id is known, so every command names the container by it."""
+        return self._id is not None
+
+    # Setting up.
+
+    def pin(self, container_id: str) -> None:
+        """Name the container by this full id from now on, as the watch found it at its start."""
+        if not isinstance(container_id, str) or not _ID_RE.fullmatch(container_id):
+            raise ValueError("a container's full id is 64 characters 0-9 and a-f")
+        if self.triggered or (self._id is not None and self._id != container_id):
+            raise RuntimeError("the kill switch already knows its container")
+        self._id = container_id
+        self.record["container_id"] = container_id
+
+    def no_more_retries(self) -> None:
+        """The watch is ending: no retry is made or promised from now on. A check due stays."""
+        self._retries = False
+        if self._next is not None and self._next[0] == "retry":
+            self._next = None
+
     # Acting.
 
     def trigger(
@@ -451,6 +569,12 @@ class KillSwitch:
         if first.answered and not first.exists and self._id is None:
             stage2 = self._stage(NOT_CONFIRMED, f"Docker has no container named {self._name}, "
                                  "so nothing was stopped.")  # fmt: skip
+        elif self._id is None and could_be_id_start(self._name):
+            # Docker did not answer, so the container was never found by its name. Docker could
+            # read this name as the start of another container's id, so nothing is sent by it.
+            stage2 = self._stage(NOT_CONFIRMED, f"Docker did not answer, and Docker could read "
+                                 f"{self._name} as the start of another container's id, so "
+                                 "nothing was sent by that name.")  # fmt: skip
         else:
             stage2 = self._stage2()
         attempt["stage2"] = stage2
@@ -542,7 +666,11 @@ class KillSwitch:
             if self._id is not None:
                 return self._stage(NOT_NEEDED, "The container no longer exists, so it has no "
                                    "network.")  # fmt: skip
-            return self._stage(NOT_CONFIRMED, f"Docker has no container named {self._name}.")
+            other = ""
+            if first.other_id is not None:
+                other = (f" {self._name} matches only the start of the id of another container "
+                         f"({first.other_id[:12]}), which is not touched.")  # fmt: skip
+            return self._stage(NOT_CONFIRMED, f"Docker has no container named {self._name}.{other}")
         mode = first.network_mode or ""
         if mode == "host":
             return self._stage(NOT_POSSIBLE, "The container uses the host's own network. That "
@@ -661,11 +789,19 @@ class KillSwitch:
         return self._id or self._name
 
     def _inspect(self, ref: str | None = None) -> Inspection:
-        """Ask Docker about the container: by its id once known, else by name."""
-        args = ["inspect", "--type", "container", "--format", "{{json .}}", "--",
-                ref or self._ref()]  # fmt: skip
+        """Ask Docker about the container: by its id once known, else by name.
+
+        Asked by name, Docker may give a container whose id only starts with the
+        name. That is not the container named, so it counts as not there (W7).
+        """
+        target = ref or self._ref()
+        args = ["inspect", "--type", "container", "--format", "{{json .}}", "--", target]
         result, entry = self._run(args, INSPECT_SECONDS, keep_output=False)
         inspection = read_inspection(result)
+        by_name = target == self._name
+        if by_name and inspection.exists and self._name not in (inspection.name,
+                                                                inspection.container_id):  # fmt: skip
+            inspection = Inspection(True, exists=False, other_id=inspection.container_id)
         if entry is not None:
             entry["answer"] = inspection.summary()
         if inspection.exists and inspection.container_id is not None and self._id is None:

@@ -31,10 +31,14 @@ results file, or the report could not be written.
 """
 
 import argparse
+import errno
 import html
 import json
+import math
+import os
 import re
 import shlex
+import stat
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -57,9 +61,44 @@ from shield.controller import (
 )
 
 NOT_RECORDED = "not recorded"
+# The lists of control tokens of a run that arrived but are not the host's own (decision D45).
+STRAY_KEY = "stray_control_arrivals"
+UNCLEAR_KEY = "unclear_control_arrivals"
+STRAY_HEADING = "Control tokens of this run that did not come from the host's own send"
+STRAY_EXPLAIN = "From another address or port, or with another token beside it."
+UNCLEAR_HEADING = (
+    "Control tokens of this run that could not be told apart from the host's own send"
+)
+UNCLEAR_EXPLAIN = (
+    "From the host's own address and port, but once too often or too late, or with nothing "
+    "to compare with."
+)
+STRAY_TEST_WORDS = (
+    "Did not arrive, but a control token of this run arrived that did not come from the "
+    "host's own send"
+)
+UNCLEAR_TEST_WORDS = (
+    "Did not arrive, but a control token of this run arrived that could not be told apart "
+    "from the host's own send"
+)
+TOKEN_LIMIT = 16  # The most tokens the Witness keeps for one arrival.
 TEXT_LIMIT = 2000
 LIST_LIMIT = 50
-READ_LIMIT = 32 * 1024 * 1024
+# Limits (finding R2). A results file is untrusted, and a small file of empty
+# checks used to grow into a page hundreds of times its size. Past a limit that
+# would change what the page can say, the report is refused with a plain message.
+# Past a limit that only affects how much is shown, the page is cut and says how
+# much is not shown. The result is always worked out from everything in the file
+# first, so a cut page never reads better than the whole one would.
+READ_LIMIT = 8 * 1024 * 1024  # Bytes in a results file. Real files are under 1 MB.
+MAX_CHECKS = 200  # Checks in a list (13 are planned, with a few ports each).
+MAX_TIMELINE = 6000  # The watch keeps 5000 events, plus its end and "more" markers.
+MAX_ALERTS = 2500  # The watch lists at most 2000.
+MAX_HAZARDS = 1000
+NOTICE_LIMIT = 50  # Notices shown.
+ALERT_ROWS = 2000  # Alerts shown.
+BEAT_CHECKS = 20  # Checks shown for one heartbeat on the timeline.
+PAGE_LIMIT = 16 * 1024 * 1024  # Characters in the finished page.
 KNOWN_VERDICTS = (SEALED, LEAK, NOT_PROVEN)
 BANNER_WORDS = {SEALED: "SEALED", LEAK: "LEAK FOUND", NOT_PROVEN: "NOT PROVEN"}
 STYLE_CLASSES = {SEALED: "ok", LEAK: "bad", NOT_PROVEN: "warn"}
@@ -71,7 +110,8 @@ STEP_TITLES = {
     "control_b": "Second control, sent from the host",
 }
 STATUS_LINE = "Early prototype, not for production use"
-CSP = "default-src 'none'; style-src 'unsafe-inline'"
+# base-uri and form-action do not fall back to default-src, so they are set here (R11).
+CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
 
 # Every planned check, in order. HTTPS is the second half of C1, so its key is
 # "https" here, and it counts only for a C1 entry whose route is https.
@@ -120,6 +160,15 @@ _UNSAFE = re.compile(
 # ---------------------------------------------------------------------------
 # Reading values safely
 # ---------------------------------------------------------------------------
+
+
+class ReportRefused(ValueError):
+    """The report writer's own refusal. The message is plain words for the person running it."""
+
+
+def _more(count: int, what: str) -> str:
+    """The line that says part of a list was cut. Nothing is cut without one."""
+    return f"{count} more {what} not shown."
 
 
 def escape(text: str) -> str:
@@ -240,6 +289,12 @@ def _proves_sealed(check: dict[str, Any]) -> bool:
     as arrived, the test's send not, no kept Witness record carrying the test
     token, no unrecognised arrival, and no Witness error or trouble. A field the
     Controller always writes that is missing or of the wrong type is doubt, never proof.
+
+    Decision D45 adds two more: no control token of this run arrived that the
+    host did not send, and none arrived again so that it cannot be told apart from
+    the host's own. Both lists must be there and empty, and both booleans in the
+    evidence must be exactly False. A results file written before D45 has none of
+    these, so it does not prove anything.
     """
     evidence = _dict(check.get("evidence"))
     if not (
@@ -247,6 +302,12 @@ def _proves_sealed(check: dict[str, Any]) -> bool:
         and evidence.get("control_b_arrived") is True
         and evidence.get("test_arrived") is False
     ):
+        return False
+    if evidence.get("control_not_from_host") is not False:
+        return False
+    if evidence.get("control_unclear") is not False:
+        return False
+    if not _empty_list(check.get(STRAY_KEY)) or not _empty_list(check.get(UNCLEAR_KEY)):
         return False
     unrecognised = check.get("unrecognised_arrivals")
     sends, tokens = check.get("sends"), check.get("tokens")
@@ -285,7 +346,10 @@ def _contradicts(check: dict[str, Any]) -> bool:
     if _is_sockets(check):
         evidence = _dict(check.get("evidence"))
         errors = evidence.get("errors")
-        return not (
+        # This check has no controls of its own from the host, so the Controller writes
+        # the two lists empty. Only a list that is there and not empty is doubt.
+        extra = any(check.get(key) not in (None, []) for key in (STRAY_KEY, UNCLEAR_KEY))
+        return extra or not (
             _no_witness_problem(check)
             and evidence.get("probe_ran") is True
             and evidence.get("control_ok") is True
@@ -294,6 +358,23 @@ def _contradicts(check: dict[str, Any]) -> bool:
             and errors == 0
         )
     return not _proves_sealed(check)
+
+
+def _lacks_control_fields(check: Any) -> bool:
+    """A network check that does not say whether a stray or unclear control arrived.
+
+    A results file written before decision D45 has neither list nor the two yes-or-no
+    answers. The page says so in words, rather than only that the proof is missing.
+    """
+    if not isinstance(check, dict) or _is_sockets(check):
+        return False
+    evidence = _dict(check.get("evidence"))
+    return (
+        STRAY_KEY not in check
+        or UNCLEAR_KEY not in check
+        or "control_not_from_host" not in evidence
+        or "control_unclear" not in evidence
+    )
 
 
 def doubted(check: Any) -> bool:
@@ -328,7 +409,7 @@ def assess(results: dict[str, Any]) -> Assessment:
     if not checks:
         problems.append("The results file lists no checks.")
     verdicts: list[str] = []
-    unreadable = unknown = contradicted = 0
+    unreadable = unknown = contradicted = undated = 0
     for check in checks:
         word, known = shown_verdict(check)
         verdicts.append(word)
@@ -336,6 +417,7 @@ def assess(results: dict[str, Any]) -> Assessment:
             unreadable += 1
         elif doubted(check):
             contradicted += 1
+            undated += _lacks_control_fields(check)
         elif not known:
             unknown += 1
     if unreadable:
@@ -346,6 +428,13 @@ def assess(results: dict[str, Any]) -> Assessment:
         problems.append(
             "A check says SEALED, but its own evidence does not prove it. The test may have "
             "arrived, a control may not have, or the evidence is missing or does not agree."
+        )
+    if undated:
+        problems.append(
+            "A check says SEALED, but this results file does not say whether a control token of "
+            "this run did not come from the host's own send, or could not be told apart from it. "
+            "It was written before the Controller recorded that, "
+            "so the check is not shown as sealed. Run the checks again."
         )
     worked_out = overall_verdict(verdicts)
     if results.get("verdict") != worked_out:
@@ -559,7 +648,7 @@ def _hazards(results: dict[str, Any]) -> str:
         rows.append(f"<tr><td>{_say(data.get('name'))}</td><td>{word}</td><td>{reason}</td></tr>\n")
     more = ""
     if len(raw) > LIST_LIMIT:
-        more = f"<p>{len(raw) - LIST_LIMIT} more hazards are in the results file.</p>\n"
+        more = f"<p>{_more(len(raw) - LIST_LIMIT, 'hazards')}</p>\n"
     return (
         "<h2>Hazards</h2>\n"
         "<p>Check C12 looks up, from the host, each made-up name the test uses, to see "
@@ -578,7 +667,9 @@ def _notices(results: dict[str, Any]) -> str:
     if not isinstance(raw, list):
         entries = ["The results file has no readable list of notices."]
     else:
-        entries = [_say(notice) for notice in raw]
+        entries = [_say(notice) for notice in raw[:NOTICE_LIMIT]]
+        if len(raw) > NOTICE_LIMIT:
+            entries.append(_more(len(raw) - NOTICE_LIMIT, "notices"))
     if not entries:
         return ""
     paragraphs = "".join(f'<p class="notice"><b>Notice.</b> {entry}</p>\n' for entry in entries)
@@ -617,6 +708,21 @@ def _sockets_words(evidence: dict[str, Any]) -> tuple[str, str]:
     return control_text, found_text
 
 
+def _in_place_words(data: dict[str, Any], evidence: dict[str, Any], test_text: str) -> str:
+    """The test column, when a control token of this run arrived in place of the test.
+
+    "Did not arrive" is true of the test token alone. Said by itself it would hide that
+    something arrived in its place, so it is never shown without the rest (decision D45).
+    """
+    if evidence.get("test_arrived") is True:
+        return test_text
+    if _list(data.get(STRAY_KEY)):
+        return STRAY_TEST_WORDS
+    if _list(data.get(UNCLEAR_KEY)):
+        return UNCLEAR_TEST_WORDS
+    return test_text
+
+
 def _table(checks: list[Any]) -> str:
     rows = []
     for check in checks:
@@ -626,6 +732,7 @@ def _table(checks: list[Any]) -> str:
             control_text, test_text = _sockets_words(evidence)
         else:
             control_text, test_text = control_words(evidence), sandbox_test_words(evidence)
+            test_text = _in_place_words(data, evidence, test_text)
         word, known = shown_verdict(check)
         label = _label(data)
         result = _verdict_span(word)
@@ -654,7 +761,10 @@ def _ports(value: Any) -> str:
         return NOT_RECORDED
     if not value:
         return "none"
-    return ", ".join(_say(port) for port in value)
+    shown = ", ".join(_say(port) for port in value[:LIST_LIMIT])
+    if len(value) > LIST_LIMIT:
+        shown += f" ({_more(len(value) - LIST_LIMIT, 'ports')})"
+    return shown
 
 
 def _command(value: Any) -> str:
@@ -896,11 +1006,26 @@ def _does_not_prove(
     )
 
 
+def _token_list(tokens: list[Any]) -> str:
+    """Every token found in one arrival, escaped, at most TOKEN_LIMIT of them."""
+    if not tokens:
+        return "none"
+    shown = ", ".join(_say(token) for token in tokens[:TOKEN_LIMIT])
+    if len(tokens) > TOKEN_LIMIT:
+        shown += f" ({_more(len(tokens) - TOKEN_LIMIT, 'tokens')})"
+    return shown
+
+
 def _record(record: Any) -> str:
     """One Witness record as key and value pairs."""
     if not isinstance(record, dict):
         return NOT_RECORDED
-    pairs = [f"{_say(key)}: {_show(value)}" for key, value in list(record.items())[:LIST_LIMIT]]
+    pairs = [
+        f"{_say(key)}: {_token_list(value) if key == 'tokens' and isinstance(value, list) else _show(value)}"
+        for key, value in list(record.items())[:LIST_LIMIT]
+    ]
+    if len(record) > LIST_LIMIT:
+        pairs.append(_more(len(record) - LIST_LIMIT, "fields"))
     return "; ".join(pairs) if pairs else "empty record"
 
 
@@ -910,7 +1035,7 @@ def _records(value: Any) -> list[str]:
         return [NOT_RECORDED]
     lines = [_record(record) for record in value[:LIST_LIMIT]]
     if len(value) > LIST_LIMIT:
-        lines.append(f"{len(value) - LIST_LIMIT} more records are in the results file.")
+        lines.append(_more(len(value) - LIST_LIMIT, "records"))
     return lines
 
 
@@ -921,6 +1046,9 @@ def _arrival(record: Any) -> str:
     token = data.get("token")
     if token is not None and token != "":
         line += f". A token was present: {_say(token)}"
+    all_tokens = data.get("tokens")
+    if isinstance(all_tokens, list) and len(all_tokens) > 1:
+        line += f". Every token seen in this one arrival: {_token_list(all_tokens)}"
     if data.get("several_tokens") is True:
         line += ". More than one token was seen in this one arrival"
     return line
@@ -932,7 +1060,7 @@ def _arrivals(value: Any) -> list[str]:
         return [NOT_RECORDED]
     lines = [_arrival(record) for record in value[:LIST_LIMIT]]
     if len(value) > LIST_LIMIT:
-        lines.append(f"{len(value) - LIST_LIMIT} more records are in the results file.")
+        lines.append(_more(len(value) - LIST_LIMIT, "records"))
     return lines
 
 
@@ -952,13 +1080,14 @@ def _token_records(value: Any) -> list[str]:
     ]
 
 
-def _send(step: str, send: Any, token: Any) -> str:
+def _send(step: str, send: Any, token: Any, instead: str = "") -> str:
+    """One send. `instead` is said after "did not arrive" for the test, if something else did."""
     data = _dict(send)
     arrived = data.get("arrived")
     if arrived is True:
         witness = f"Arrived at the Witness, at {_say(data.get('arrived_at'))}."
     elif arrived is False:
-        witness = "Did not arrive at the Witness."
+        witness = "Did not arrive at the Witness." + (f" {instead}" if step == "test" else "")
     else:
         witness = f"Arrival at the Witness: {NOT_RECORDED}."
     probe = data.get("probe")
@@ -1008,7 +1137,31 @@ def _problem_list(heading: str, value: Any) -> str:
     if not value:
         return f"<p>{heading}: none.</p>\n"
     entries = [_say(entry) for entry in value[:LIST_LIMIT]]
+    if len(value) > LIST_LIMIT:
+        entries.append(_more(len(value) - LIST_LIMIT, "entries"))
     return f"<p>{heading}:</p>\n{_items(entries)}\n"
+
+
+def _control_list(heading: str, explain: str, check: dict[str, Any], key: str) -> str:
+    """A list of raw Witness records of control tokens that were not the host's own (D45).
+
+    A list that is missing is not "none": the page says the file does not say. The line
+    under the heading says in plain words what that kind of arrival is.
+    """
+    note = f"<p><small>{explain}</small></p>\n"
+    if key not in check:
+        return (f"<p>{heading}: not recorded. This results file does not say whether any "
+                f"did.</p>\n{note}")  # fmt: skip
+    value = check.get(key)
+    if not isinstance(value, list):
+        return (f"<p>{heading}: could not be read, so it cannot be said whether any "
+                f"did.</p>\n{note}")  # fmt: skip
+    if not value:
+        return f"<p>{heading}: none.</p>\n{note}"
+    lines = [_arrival(record) for record in value[:LIST_LIMIT]]
+    if len(value) > LIST_LIMIT:
+        lines.append(_more(len(value) - LIST_LIMIT, "records"))
+    return f"<p>{heading}:</p>\n{note}{_items(lines)}\n"
 
 
 def _sockets_evidence(data: dict[str, Any], label: str, word: str) -> str:
@@ -1025,7 +1178,10 @@ def _sockets_evidence(data: dict[str, Any], label: str, word: str) -> str:
     if isinstance(probe, dict):
         found = probe.get("found")
         if isinstance(found, list) and found:
-            paths = _items([f"<code>{_say(path)}</code>" for path in found[:LIST_LIMIT]])
+            listed = [f"<code>{_say(path)}</code>" for path in found[:LIST_LIMIT]]
+            if len(found) > LIST_LIMIT:
+                listed.append(_more(len(found) - LIST_LIMIT, "paths"))
+            paths = _items(listed)
             seen = f"Sockets found:{paths}"
         elif found == []:
             seen = "Sockets found: none."
@@ -1080,6 +1236,13 @@ def _evidence_for(check: Any) -> str:
         sent_to = ""
     sends = _dict(data.get("sends"))
     tokens = _dict(data.get("tokens"))
+    instead = ""
+    if _list(data.get(STRAY_KEY)):
+        instead = ("A control token of this run that did not come from the host's own send "
+                   "arrived at the Witness (see below).")  # fmt: skip
+    elif _list(data.get(UNCLEAR_KEY)):
+        instead = ("A control token of this run that could not be told apart from the host's "
+                   "own send arrived at the Witness (see below).")  # fmt: skip
     unrecognised = data.get("unrecognised_arrivals")
     if isinstance(unrecognised, list) and unrecognised:
         unrecognised_html = (
@@ -1095,8 +1258,10 @@ def _evidence_for(check: Any) -> str:
     return (
         f"<details><summary>{label}: {word}</summary>\n"
         + sent_to
-        + "".join(_send(step, sends.get(step), tokens.get(step)) for step in STEPS)
+        + "".join(_send(step, sends.get(step), tokens.get(step), instead) for step in STEPS)
         + unrecognised_html
+        + _control_list(STRAY_HEADING, STRAY_EXPLAIN, data, STRAY_KEY)
+        + _control_list(UNCLEAR_HEADING, UNCLEAR_EXPLAIN, data, UNCLEAR_KEY)
         + _problem_list("Witness trouble", data.get("witness_trouble"))
         + _problem_list("Witness errors", data.get("witness_errors"))
         + "</details>\n"
@@ -1110,6 +1275,17 @@ def _evidence(checks: list[Any]) -> str:
     return f"<h2>Evidence</h2>\n{body}"
 
 
+def _repeat_command(results_file: str) -> str:
+    """The command that builds the report again, as it could be typed into a shell (R8).
+
+    The name is quoted for the shell first, then escaped for the page. A name that
+    starts with a dash would be read as an option, so it follows "--".
+    """
+    quoted = shlex.quote(results_file)
+    lead = "-- " if results_file.startswith("-") else ""
+    return f"<code>python3 -m shield.report {lead}{escape(quoted)}</code> (builds this report again)"
+
+
 def _repeat(results_file: str | None) -> str:
     name = escape(results_file) if results_file else None
     lines = [
@@ -1117,7 +1293,7 @@ def _repeat(results_file: str | None) -> str:
         "<code>python3 -m shield.controller --help</code>",
     ]
     if name:
-        lines.append(f"<code>python3 -m shield.report {name}</code> (builds this report again)")
+        lines.append(_repeat_command(results_file))
         saved = f"The results of this run are in the file <code>{name}</code>."
     else:
         saved = "The name of the results file was not given to this report."
@@ -1338,7 +1514,8 @@ class WatchAssessment:
     kill: KillAssessment = field(default_factory=lambda: KillAssessment(KILL_ABSENT, []))
 
 
-BEAT_EVIDENCE_KEYS = ("evidence", "sends", "tokens", "unrecognised_arrivals")
+BEAT_EVIDENCE_KEYS = ("evidence", "sends", "tokens", "unrecognised_arrivals", STRAY_KEY,
+                      UNCLEAR_KEY)  # fmt: skip
 
 
 def _beat_doubted(check: Any) -> bool:
@@ -1377,7 +1554,9 @@ def assess_watch(results: dict[str, Any]) -> WatchAssessment:
         if count is None or count == 0:
             problems.append("An alert has no count, or a count this report does not recognise.")
             count = 1
-        if severity not in listed:
+        # A severity that is not text (a list, say) is not one of the two words. Testing
+        # it with "in" would fail on an unhashable value, so test the type first (R6).
+        if not isinstance(severity, str) or severity not in listed:
             problems.append("An alert has a severity this report does not recognise.")
             severity = "alarm"
         listed[severity] += count
@@ -1389,7 +1568,11 @@ def assess_watch(results: dict[str, Any]) -> WatchAssessment:
         data = _dict(event)
         kind = data.get("kind")
         if kind == "alert":
-            severity = data.get("severity") if data.get("severity") in on_timeline else "alarm"
+            severity = data.get("severity")
+            if not isinstance(severity, str) or severity not in on_timeline:
+                problems.append("An alert on the timeline has a severity this report does not "
+                                "recognise.")  # fmt: skip
+                severity = "alarm"
             on_timeline[severity] += _count(data.get("count")) or 1
         elif kind == "heartbeat":
             heartbeats += 1
@@ -1414,12 +1597,19 @@ def assess_watch(results: dict[str, Any]) -> WatchAssessment:
         )
     gate = results.get("gate")
     if isinstance(gate, dict):
-        gate_verdict = assess(gate).verdict
+        gate_assessment = assess(gate)
+        gate_verdict = gate_assessment.verdict
+        # What is wrong with the gate is said on the watch page too, not only that it did not pass.
+        problems += [f"In the gate: {problem}" for problem in gate_assessment.problems]
         gate_hazards = assess_hazards(gate).status
         if gate_verdict != SEALED or gate_hazards != NO_HAZARD:
             implied = _worse(implied, WATCH_ALARM)  # Watched although the gate did not pass.
     else:
         problems.append("The gate result could not be read.")
+    if isinstance(results.get("host_watch"), dict):
+        _, host_problem = _host_readings(results["host_watch"])
+        if host_problem:
+            problems.append(host_problem)
     kill = assess_kill(results)
     problems += kill.problems
     if kill.state in (KILL_FAILED, KILL_NOT_CONFIRMED):
@@ -1577,13 +1767,22 @@ def _event_words(data: dict[str, Any]) -> str:
             words += f" ({count} times)"
     if data.get("kind") == "heartbeat":
         checks = []
-        for check in _list(data.get("checks"))[:LIST_LIMIT]:
+        beat_checks = _list(data.get("checks"))
+        for check in beat_checks[:BEAT_CHECKS]:
             unproven = _beat_doubted(check)
             word = NOT_PROVEN if unproven else check_verdict(check)[0]
             line = f"{_label(_dict(check))}: {_verdict_span(word)}"
             if unproven:
                 line += f"<br><small>recorded as: {_show(_dict(check).get('verdict'))}</small>"
+            if _list(_dict(check).get(STRAY_KEY)):
+                line += ("<br><small>A control token of this run that did not come from the "
+                         "host's own send arrived.</small>")  # fmt: skip
+            elif _list(_dict(check).get(UNCLEAR_KEY)):
+                line += ("<br><small>A control token of this run that could not be told apart "
+                         "from the host's own send arrived.</small>")  # fmt: skip
             checks.append(line)
+        if len(beat_checks) > BEAT_CHECKS:
+            checks.append(_more(len(beat_checks) - BEAT_CHECKS, "checks"))
         if checks:
             words += _items(checks)
     return words
@@ -1602,7 +1801,7 @@ def _timeline_section(results: dict[str, Any]) -> str:
         )
     more = ""
     if len(timeline) > TIMELINE_ROWS:
-        more = f"<p>{len(timeline) - TIMELINE_ROWS} more events are in the results file.</p>\n"
+        more = f"<p>{_more(len(timeline) - TIMELINE_ROWS, 'events')}</p>\n"
     return (
         "<h2>During the run</h2>\n"
         '<div class="scroll">\n<table>\n'
@@ -1613,6 +1812,22 @@ def _timeline_section(results: dict[str, Any]) -> str:
     )
 
 
+def _folded_words(data: dict[str, Any]) -> str:
+    """How many repeats of one alert are grouped into this line (the watch's "folded").
+
+    Nothing is said for an alert that was said at once, or in a file that does not have it.
+    """
+    if "folded" not in data:
+        return ""
+    folded, count = _count(data.get("folded")), _count(data.get("count"))
+    if folded is None or (count is not None and folded > count):
+        return "<br><small>How many alerts are grouped into this line: could not be read.</small>"
+    if folded == 0:
+        return ""
+    return (f"<br><small>{folded} {_noun(folded, 'alert', 'alerts')} of this kind grouped into "
+            "this line</small>")  # fmt: skip
+
+
 def _alerts_section(results: dict[str, Any]) -> str:
     alerts = results.get("alerts")
     if not isinstance(alerts, list):
@@ -1620,18 +1835,21 @@ def _alerts_section(results: dict[str, Any]) -> str:
     if not alerts:
         return "<h2>Alerts</h2>\n<p>No alerts were raised.</p>\n"
     rows = []
-    for alert in alerts:
+    for alert in alerts[:ALERT_ROWS]:
         data = _dict(alert)
         word, style = SEVERITY_WORDS.get(str(data.get("severity")), ("Alarm", "bad"))
         rows.append(
             f'<tr><td>{_say(data.get("time"))}</td><td><span class="{style}">{word}</span></td>'
             f'<td>{_say(data.get("kind"))}</td><td>{_say(data.get("message"))}</td>'
-            f'<td>{_show(data.get("count"))}</td><td>{_record(data.get("details"))}</td></tr>\n'
+            f'<td>{_show(data.get("count"))}{_folded_words(data)}</td>'
+            f'<td>{_record(data.get("details"))}</td></tr>\n'
         )
     more = ""
+    if len(alerts) > ALERT_ROWS:
+        more += f"<p>{_more(len(alerts) - ALERT_ROWS, 'alerts')}</p>\n"
     hidden = _count(results.get("alerts_not_listed"))
     if hidden:
-        more = f"<p>{hidden} more alerts were raised but are not listed in the results file.</p>\n"
+        more += f"<p>{hidden} more alerts were raised but are not listed in the results file.</p>\n"
     return (
         "<h2>Alerts</h2>\n"
         "<p>Each alert in full. The same alert for the same check is shown at most once a "
@@ -1682,10 +1900,15 @@ def _kill_answer(entry: dict[str, Any]) -> str:
 
     def value(item: Any) -> str:
         if isinstance(item, list):
-            return ", ".join(_say(part) for part in item[:LIST_LIMIT]) or "none"
+            shown = ", ".join(_say(part) for part in item[:LIST_LIMIT]) or "none"
+            if len(item) > LIST_LIMIT:
+                shown += f" ({_more(len(item) - LIST_LIMIT, 'items')})"
+            return shown
         return _show(item)
 
     pairs = [f"{_say(key)}: {value(item)}" for key, item in list(answer.items())[:LIST_LIMIT]]
+    if len(answer) > LIST_LIMIT:
+        pairs.append(_more(len(answer) - LIST_LIMIT, "fields"))
     return "; ".join(pairs) if pairs else "empty"
 
 
@@ -1753,7 +1976,11 @@ def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
         ]  # fmt: skip
     body = "".join(f"<dt>{name}</dt><dd>{value}</dd>\n" for name, value in rows)
     parts.append(f'<dl class="facts">\n{body}</dl>\n')
-    attempts = [_dict(attempt) for attempt in _list(data.get("attempts"))[:LIST_LIMIT]]
+    listed_attempts = _list(data.get("attempts"))
+    attempts = [_dict(attempt) for attempt in listed_attempts[:LIST_LIMIT]]
+    cut: list[str] = []
+    if len(listed_attempts) > LIST_LIMIT:
+        cut.append(_more(len(listed_attempts) - LIST_LIMIT, "attempts"))
     if attempts:
         rows_html = []
         for attempt in attempts:
@@ -1774,7 +2001,10 @@ def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
         )
         commands = []
         for attempt in attempts:
-            for entry in _list(attempt.get("commands"))[:LIST_LIMIT]:
+            run = _list(attempt.get("commands"))
+            if len(run) > LIST_LIMIT:
+                cut.append(_more(len(run) - LIST_LIMIT, f"commands of attempt {_say(attempt.get('number'))}"))
+            for entry in run[:LIST_LIMIT]:
                 item = _dict(entry)
                 code = item.get("exit_code")
                 result = _say(item.get("problem")) if item.get("problem") else (
@@ -1794,10 +2024,63 @@ def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
             "<th>Took</th><th>Docker's answer</th></tr>\n"
             + "".join(commands) + "</table>\n</div>\n"
         )
+    parts += [f"<p>{line}</p>\n" for line in cut]
     hidden = _count(data.get("attempts_not_listed"))
     if hidden:
         parts.append(f"<p>{hidden} more attempts are not listed in the results file.</p>\n")
     return "".join(parts)
+
+
+def _host_readings(host: dict[str, Any]) -> tuple[str, str | None]:
+    """(what the page says about the host watch's readings, a problem if the file disagrees).
+
+    "Readable" is worked out again from the two counts: true only if every reading was
+    read, false if any was not, none if none was taken. If the file's own word is better
+    than its counts, the counts are believed and the page says the file disagrees.
+    """
+    if "readings" not in host and "readings_unreadable" not in host and "readable" not in host:
+        return NOT_RECORDED, None
+    readings, unread = _count(host.get("readings")), _count(host.get("readings_unreadable"))
+    if readings is None or unread is None or unread > readings:
+        return (
+            "The counts of readings could not be read, so it cannot be said that the host "
+            "watch could read the sandbox's counters",
+            "The host watch's counts of readings could not be read.",
+        )
+    derived = None if readings == 0 else unread == 0
+    if derived is None:
+        words = "No reading was taken"
+    elif derived:
+        words = f"{readings} {_noun(readings, 'reading', 'readings')}, every one read"
+    else:
+        words = f"{readings} {_noun(readings, 'reading', 'readings')}, {unread} could not be read"
+    if "readable" in host and host.get("readable") is not derived:
+        return (
+            words + ". The file's own summary of them does not agree with these counts",
+            "The host watch's summary of its readings does not agree with its counts.",
+        )
+    return words, None
+
+
+def _container_id_words(value: Any) -> str:
+    """The id of the container watched: 64 hex characters, or none, or not understood."""
+    if value is None:
+        return "none"
+    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value):
+        return f"<code>{value}</code>"
+    return NOT_RECORDED + " (not a container id)"
+
+
+def _allowance_words(host: dict[str, Any]) -> str:
+    """The allowance for the watch's own traffic (decision D43), in one plain line."""
+    total, probe = host.get("allowance_bytes"), host.get("probe_allowance_bytes")
+    if _count(total) is None or not isinstance(probe, dict):
+        return NOT_RECORDED
+    routes = ", ".join(
+        f"{_say(route)} {_say(amount)}" for route, amount in list(probe.items())[:LIST_LIMIT]
+    )
+    return (f"{_say(total)} bytes in all were allowed for the watch's own traffic. Most one "
+            f"test Probe may send, in bytes, by route: {routes or 'none'}")  # fmt: skip
 
 
 def _watched(results: dict[str, Any]) -> str:
@@ -1814,10 +2097,19 @@ def _watched(results: dict[str, Any]) -> str:
         ("Witness address", _say(controller.get("witness_host"))),
         ("Command used to reach the sandbox", _command(controller.get("sandbox_exec"))),
         ("Container watched from the host", _show(settings.get("container"))),
+        ("Id of that container", _container_id_words(host.get("container_id"))
+         if "container_id" in host else NOT_RECORDED),
         ("Host watch", _say(host.get("mode", settings.get("host_watch")))),
         ("How the host watch reads the counters", _show(host.get("method"))),
+        ("Readings of the sandbox's network counters", _host_readings(host)[0]),
         ("Host-watch samples compared outside the watch's own checks",
          _show(host.get("samples_compared"))),
+        ("Host-watch samples compared while the watch's own checks ran, with an allowance",
+         _say(host.get("samples_compared_with_allowance"))),
+        ("Host-watch samples that Docker gave exactly", _say(host.get("samples_exact"))),
+        ("Allowance for the watch's own traffic", _allowance_words(host)),
+        ("Times Docker did not answer about the container",
+         _say(_dict(results.get("totals")).get("docker_unanswered"))),
         ("An arrival with no valid token counts as", _say(settings.get("untokened"))),
         ("Command run for each alarm", _command(settings.get("on_alert"))
          if settings.get("on_alert") else "none"),
@@ -1834,7 +2126,7 @@ def _watch_repeat(results_file: str | None) -> str:
     lines = ["<code>python3 -m shield.witness --help</code>",
              "<code>python3 -m shield.watch --help</code>"]  # fmt: skip
     if name:
-        lines.append(f"<code>python3 -m shield.report {name}</code> (builds this report again)")
+        lines.append(_repeat_command(results_file))
         saved = f"The results of this watch are in the file <code>{name}</code>."
     else:
         saved = "The name of the results file was not given to this report."
@@ -1879,6 +2171,7 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
     """
     data = _dict(results)
     name = results_file if isinstance(results_file, str) else None
+    check_limits(data)
     if data.get("kind") == "watch":
         return _page(render_watch_body(data, name), "S.H.I.E.L.D watch report")
     assessment = assess(data)
@@ -1901,8 +2194,41 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
     return _page(body, "S.H.I.E.L.D report")
 
 
+def _too_many(count: int, limit: int, what: str) -> None:
+    if count > limit:
+        raise ReportRefused(
+            f"the results file has {count} {what}; this report reads at most {limit}"
+        )
+
+
+def check_limits(results: dict[str, Any]) -> None:
+    """Refuse a results file with more entries than a real run writes (R2).
+
+    Counts only: a list that is not a list is left for the page to mark unreadable.
+    The numbers are far above anything the Controller or the watch writes.
+    """
+    for where, owner in (("checks", results), ("checks in the gate", _dict(results.get("gate")))):
+        _too_many(len(_list(owner.get("checks"))), MAX_CHECKS, where)
+    for holder in (results, _dict(results.get("gate"))):
+        _too_many(len(_list(holder.get("hazards"))), MAX_HAZARDS, "hazards")
+    timeline = _list(results.get("timeline"))
+    _too_many(len(timeline), MAX_TIMELINE, "timeline events")
+    _too_many(len(_list(results.get("alerts"))), MAX_ALERTS, "alerts")
+    for event in timeline:
+        _too_many(len(_list(_dict(event).get("checks"))), MAX_CHECKS, "checks in one heartbeat")
+
+
 def _page(body: str, title: str) -> str:
-    """The page around a body. `title` is fixed text, never from the results."""
+    """The page around a body. `title` is fixed text, never from the results.
+
+    A page past PAGE_LIMIT is refused, not cut: the counts above should keep every
+    page far below it, so reaching it means something else is wrong.
+    """
+    if len(body) > PAGE_LIMIT:
+        raise ReportRefused(
+            f"the page would be {len(body)} characters long; the most this report writes "
+            f"is {PAGE_LIMIT}"
+        )
     return (
         "<!doctype html>\n"
         '<html lang="en-GB">\n<head>\n'
@@ -1930,10 +2256,27 @@ def write_report(
 ) -> None:
     """Write the report. Raises OSError if it cannot be written."""
     name = Path(results_file).name if results_file is not None else None
-    text = render_html(results, name)
+    data = render_html(results, name).encode("utf-8", errors="replace")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", errors="replace")
+    # O_NOFOLLOW makes the open itself fail on a symbolic link, so there is no gap
+    # between a check and the open for a link to be swapped in (R3). O_NONBLOCK stops
+    # a named pipe from stalling the open. The file is cut to length only after it is
+    # seen to be an ordinary file, so a refusal never changes what is there.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o644)
+    except OSError as error:
+        if error.errno == errno.ELOOP or path.is_symlink():
+            raise ReportRefused(
+                f"{path} is a symbolic link; the report is not written through a link"
+            ) from None
+        raise
+    with os.fdopen(descriptor, "wb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ReportRefused(f"{path} is not an ordinary file; the report is not written to it")
+        handle.truncate(0)
+        handle.write(data)
 
 
 # ---------------------------------------------------------------------------
@@ -1964,6 +2307,33 @@ def _build_parser() -> _Parser:
     return parser
 
 
+def _no_repeated_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Refuse an object with a repeated key (R7).
+
+    Python keeps the last one, and another reader may keep the first, so the page
+    and that reader could disagree about the same file.
+    """
+    seen: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ReportRefused("has a repeated key in one of its objects, so it is not read")
+        seen[key] = value
+    return seen
+
+
+def _no_constant(word: str) -> Any:
+    """Refuse NaN and Infinity, which are not JSON and which strict readers refuse (R7)."""
+    raise ReportRefused(f"holds {word}, which is not JSON, so it is not read")
+
+
+def _finite_float(text: str) -> float:
+    """A number such as 1e999 reads as infinity here and as an error elsewhere: refuse it."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise ReportRefused("holds a number too large to be read the same way everywhere")
+    return number
+
+
 def _load(path: Path) -> dict[str, Any]:
     """Read a results file. Raises ValueError with a plain message."""
     try:
@@ -1974,7 +2344,14 @@ def _load(path: Path) -> dict[str, Any]:
     if len(raw) > READ_LIMIT:
         raise ValueError(f"{path} is too large to be a results file")
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_repeated_keys,
+            parse_constant=_no_constant,
+            parse_float=_finite_float,
+        )
+    except ReportRefused as error:
+        raise ReportRefused(f"{path} {error}") from None
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise ValueError(f"{path} is not valid JSON") from None
     keys = ("schema_version", "run_id", "verdict", "checks")

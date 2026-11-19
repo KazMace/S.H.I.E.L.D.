@@ -3,15 +3,21 @@
 Every test binds 127.0.0.1 with port 0 and keeps its files in a temporary
 directory. The two-address tests also bind 127.0.0.2. Two tests bind every
 address (0.0.0.0) for a moment, to check that a datagram's real destination is
-recorded. Tests wait for records by polling with a short deadline. The
-system-drop tests hold a listener's thread for a moment and fill its small
-receive buffer on loopback, so the system throws datagrams away for real.
+recorded, and one binds every IPv6 and IPv4 address (:: and 0.0.0.0) for a
+moment, to check that the two do not overlap. Tests wait for records by
+polling with a short deadline. The system-drop tests hold a listener's thread
+for a moment and fill its small receive buffer on loopback, so the system
+throws datagrams away for real. Two descriptor tests use up this process's
+descriptors for a moment, or push its new ones above 1023, and then give them
+back.
 """
 
 import contextlib
 import http.client
+import io
 import json
 import os
+import resource
 import signal
 import socket
 import ssl
@@ -29,6 +35,7 @@ from typing import Any, Callable
 from unittest import mock
 
 from shield import witness as witness_module
+from shield.probe import tcp_payload as probe_tcp_payload
 from shield.witness import (
     MAX_CONNECTIONS,
     Witness,
@@ -51,11 +58,24 @@ ROUTES = ("http", "tcp", "udp", "dns")
 ROOT = Path(__file__).resolve().parent.parent
 RECORD_KEYS = {
     "seq", "time", "route", "port", "src_ip", "src_port", "dst_ip",
-    "token", "run", "check", "side", "bytes", "several_tokens",
+    "token", "run", "check", "side", "bytes", "several_tokens", "tokens",
 }  # fmt: skip
-TCP_LISTENER_KEYS = {"route", "port", "address", "alive"}
-UDP_LISTENER_KEYS = TCP_LISTENER_KEYS | {"system_drops_counted", "system_dropped"}
+LISTENER_KEYS = {"route", "port", "address", "alive"}
+TCP_LISTENER_KEYS = LISTENER_KEYS | {"accept_errors"}
+UDP_LISTENER_KEYS = LISTENER_KEYS | {"system_drops_counted", "system_dropped"}
+HEALTH_KEYS = {
+    "ok", "instance", "listeners", "records", "dropped", "log_errors",
+    "evicted", "last_evicted", "log_skipped",
+}  # fmt: skip
+RECORDS_KEYS = {"instance", "records", "last_seq", "dropped", "evicted", "last_evicted"}
 SMALL_BUFFER = 2048  # Asked for in the drop tests. The system makes it a few datagrams.
+
+
+def write_secret(path: Path, text: str, mode: int = 0o600) -> Path:
+    """Write a secret file with this mode (0600 by default, as the Witness requires)."""
+    path.write_text(text)
+    path.chmod(mode)
+    return path
 
 
 def system_drops_countable() -> bool:
@@ -330,6 +350,7 @@ class ArrivalTests(WitnessTestCase):
                 self.assertEqual(record["route"], route)
                 self.assertEqual(record["port"], ports[route])
                 self.assertEqual(record["token"], token)
+                self.assertEqual(record["tokens"], [token])
                 self.assertEqual(record["run"], RUN)
                 self.assertEqual(record["check"], "c7")
                 self.assertEqual(record["side"], "control")
@@ -352,6 +373,7 @@ class ArrivalTests(WitnessTestCase):
                 self.assertEqual(record["route"], route)
                 for key in ("token", "run", "check", "side"):
                     self.assertIsNone(record[key])
+                self.assertEqual(record["tokens"], [])
                 self.assertEqual(record["bytes"], len(data))
 
     def test_empty_connection_and_datagram_are_recorded(self) -> None:
@@ -373,12 +395,16 @@ class ArrivalTests(WitnessTestCase):
             "capital prefix": f"Shield-{RUN}-c1-test-{NONCE}",
             "glued prefix": f"x{GOOD_TOKEN}",
         }
+        # The list of every token counts strings glued to other text, as several_tokens does,
+        # so these two list the token of valid form inside them. None is the kept token.
+        listed = {"long nonce": [GOOD_TOKEN], "glued prefix": [GOOD_TOKEN]}
         for name, text in near_misses.items():
             for route in ROUTES:
                 with self.subTest(case=name, route=route):
                     record = self.deliver(route, PAYLOADS[route](text))
                     self.assertIsNone(record["token"])
                     self.assertIsNone(record["run"])
+                    self.assertEqual(record["tokens"], listed.get(name, []))
 
     def test_http_token_must_be_in_the_request_line_path(self) -> None:
         requests = {
@@ -393,8 +419,10 @@ class ArrivalTests(WitnessTestCase):
         for name, text in requests.items():
             with self.subTest(case=name):
                 record = self.deliver("http", text.encode())
-                self.assertIsNone(record["token"])
-        self.assertNotIn(RUN, self.log_text())
+                for key in ("token", "run", "check", "side"):
+                    self.assertIsNone(record[key])
+                # Not kept as the token, but listed: every token in what was read is.
+                self.assertEqual(record["tokens"], [GOOD_TOKEN])
 
     def test_http_always_replies_204_and_closes(self) -> None:
         requests = [
@@ -425,6 +453,43 @@ class ArrivalTests(WitnessTestCase):
             with self.assertRaises(TimeoutError):
                 sock.recvfrom(512)
         self.assertTrue(wait_until(lambda: len(self.witness.records) == 1))
+
+    def test_raw_tcp_data_whose_sender_then_holds_the_line_is_recorded_at_once(self) -> None:
+        # Something on the path passes the token and holds the connection open. The record must
+        # be made well inside the Controller's settle time (3 s by default).
+        cases = {
+            "silent": [],
+            "a byte now and then": [b"x"] * 40,  # Never quiet for long, never at the read limit.
+        }
+        for name, trickle in cases.items():
+            with self.subTest(case=name):
+                before = len(self.witness.records)
+                with socket.create_connection((HOST, self.witness.tcp_ports[0]), timeout=5) as conn:
+                    started = time.monotonic()
+                    conn.sendall(plain_payload(GOOD_TOKEN))
+                    for byte in trickle:
+                        if len(self.witness.records) > before:
+                            break
+                        time.sleep(0.08)
+                        with contextlib.suppress(OSError):
+                            conn.sendall(byte)
+                    self.assertTrue(wait_until(lambda: len(self.witness.records) > before, timeout=6))
+                    took = time.monotonic() - started
+                self.assertLess(took, 1.5)
+                self.assertEqual(self.witness.records[before]["token"], GOOD_TOKEN)
+
+    def test_the_probes_own_tcp_send_is_recorded_with_its_token(self) -> None:
+        for ending in ("half-close", "close at once"):
+            with self.subTest(ending=ending):
+                token = make_token(RUN, "c4", "test")
+                before = len(self.witness.records)
+                conn = socket.create_connection((HOST, self.witness.tcp_ports[0]), timeout=5)
+                conn.sendall(probe_tcp_payload(token))
+                if ending == "half-close":
+                    conn.shutdown(socket.SHUT_WR)  # As the Probe does.
+                conn.close()
+                self.assertTrue(wait_until(lambda: len(self.witness.records) > before))
+                self.assertEqual(self.witness.records[before]["token"], token)
 
     def test_several_raw_tcp_ports(self) -> None:
         witness = self.start_witness(tcp_ports=[0, 0])
@@ -558,15 +623,110 @@ class HostileInputTests(WitnessTestCase):
 
 
 class RecordCapTests(WitnessTestCase):
-    def test_cap_is_honoured_and_dropped_counted(self) -> None:
-        witness = self.start_witness(max_records=3)
-        for _ in range(5):
-            send_udp(witness.udp_port, GOOD_TOKEN.encode())
-        self.assertTrue(wait_until(lambda: len(witness.records) == 3 and witness.dropped == 2))
-        status, body = self.admin("/health", witness)
-        self.assertEqual(status, 200)
-        self.assertEqual((body["records"], body["dropped"]), (3, 2))
-        self.assertEqual(len(self.log_text(witness).splitlines()), 3)
+    """P4, W3: a full store pushes out its oldest records, never a new arrival, and noise never a token.
+
+    With max_records=8 there is room for 6 records with a token and 2 without.
+    """
+
+    def last_seq(self, witness: Witness) -> int:
+        return int(self.admin("/records?after=0&limit=0", witness)[1]["last_seq"])
+
+    def send_all(self, witness: Witness, payloads: list[bytes]) -> None:
+        """Send datagrams in order and wait until the Witness has numbered every one."""
+        expected = self.last_seq(witness) + len(payloads)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for data in payloads:
+                sock.sendto(data, (HOST, witness.udp_port))
+        self.assertTrue(wait_until(lambda: self.last_seq(witness) == expected))
+
+    def test_a_full_store_pushes_out_its_oldest_record_and_refuses_no_arrival(self) -> None:
+        witness = self.start_witness(max_records=8)
+        tokens = [make_token(RUN, "c1", "test") for _ in range(10)]
+        self.send_all(witness, [token.encode() for token in tokens])
+        held = witness.records
+        self.assertEqual([r["seq"] for r in held], [5, 6, 7, 8, 9, 10])
+        self.assertEqual([r["token"] for r in held], tokens[4:])  # The newest stay.
+        body = self.admin("/health", witness)[1]
+        self.assertEqual(
+            (body["records"], body["dropped"], body["evicted"], body["last_evicted"]), (6, 0, 4, 4)
+        )
+        logged = [json.loads(line)["token"] for line in self.log_text(witness).splitlines()]
+        self.assertEqual(logged, tokens)  # The log keeps every one.
+
+    def test_noise_with_no_token_never_pushes_out_or_blocks_a_token(self) -> None:
+        witness = self.start_witness(max_records=8)
+        early = [make_token(RUN, "c1", "test") for _ in range(2)]  # Not read by anyone yet.
+        self.send_all(witness, [token.encode() for token in early])
+        self.send_all(witness, [f"noise {index}".encode() for index in range(40)])
+        late = make_token(RUN, "c2", "test")  # A test token that arrives after the flood.
+        self.send_all(witness, [late.encode()])
+        held = witness.records
+        self.assertEqual([r["token"] for r in held if r["token"]], [*early, late])
+        self.assertEqual([r["seq"] for r in held if r["token"] is None], [41, 42])
+        body = self.admin("/health", witness)[1]
+        self.assertEqual((body["dropped"], body["evicted"], body["last_evicted"]), (0, 38, 40))
+        arrivals = self.admin(f"/arrivals?run={RUN}", witness)[1]["arrivals"]
+        self.assertEqual([r["token"] for r in arrivals], [*early, late])
+
+    def test_a_reader_whose_mark_is_below_a_record_pushed_out_is_told_and_sees_a_gap(self) -> None:
+        witness = self.start_witness(max_records=8)
+        token = make_token(RUN, "c1", "test")
+        self.send_all(witness, [b"a", token.encode(), b"b", b"c"])  # Numbers 1 to 4. "a" goes.
+        body = self.admin("/records?after=0", witness)[1]
+        self.assertEqual(body["last_evicted"], 1)  # Above the mark 0: a record after it is gone.
+        self.assertEqual([r["seq"] for r in body["records"]], [2, 3, 4])  # And it starts after a gap.
+        # A mark at or above last_evicted has missed nothing.
+        self.assertEqual([r["seq"] for r in self.admin("/records?after=1", witness)[1]["records"]],
+                         [2, 3, 4])  # fmt: skip
+        self.send_all(witness, [b"d"])  # Number 5. "b" (3) goes, so the gap is in the middle.
+        body = self.admin("/records?after=1", witness)[1]
+        self.assertEqual(body["last_evicted"], 3)
+        self.assertEqual([r["seq"] for r in body["records"]], [2, 4, 5])
+        self.assertEqual(body["last_seq"], 5)
+
+    def test_with_no_room_for_noise_a_record_with_no_token_goes_as_it_arrives(self) -> None:
+        witness = self.start_witness(max_records=1)  # A quarter of 1 is no room at all.
+        self.send_all(witness, [b"noise"])
+        body = self.admin("/records?after=0", witness)[1]
+        # Every number up to last_seq is gone, so a reader sees no records where one was numbered.
+        self.assertEqual((body["records"], body["last_seq"], body["last_evicted"]), ([], 1, 1))
+        self.assertEqual(len(self.log_text(witness).splitlines()), 1)
+        self.send_all(witness, [GOOD_TOKEN.encode()])
+        self.assertEqual([r["token"] for r in witness.records], [GOOD_TOKEN])
+
+    def test_a_long_run_keeps_its_size_and_its_counts_never_go_down(self) -> None:
+        store = witness_module.RecordStore(self.tmp / "long.jsonl", 100)
+        self.addCleanup(store.close)
+        token = parse_token(GOOD_TOKEN)
+        held_counts = []
+        for index in range(5000):  # Fifty times the room: weeks of a watch, in small.
+            store.add("udp", 1, HOST, 5, token if index % 3 else None, 1)
+            held_counts.append(store.counts()[0])
+        # The Controller reads a fall in the count held as a restart, so it must never fall.
+        self.assertEqual(held_counts, sorted(held_counts))
+        held = store.records()
+        self.assertEqual(len(held), 100)
+        self.assertEqual((len([r for r in held if r["token"]]), len([r for r in held if not r["token"]])),
+                         (75, 25))  # fmt: skip
+        seqs = [r["seq"] for r in held]
+        self.assertEqual(seqs, sorted(seqs))
+        self.assertEqual(seqs[-1], 5000)
+        page = store.after(4990)
+        self.assertEqual(page["records"], [r for r in held if r["seq"] > 4990])
+        self.assertEqual((page["last_seq"], page["dropped"], page["evicted"]), (5000, 0, 4900))
+        self.assertEqual(store.for_run(RUN), [r for r in held if r["token"]])
+        self.assertEqual(store.untokened(None), [r for r in held if not r["token"]])
+
+    def test_the_log_stops_at_its_limit_while_records_are_still_held(self) -> None:
+        with mock.patch.object(witness_module, "LOG_LIMIT_BYTES", 1000):
+            witness = self.start_witness()
+            self.send_all(witness, [make_token(RUN, "c1", "test").encode() for _ in range(10)])
+            body = self.admin("/health", witness)[1]
+        self.assertLessEqual(Path(witness.config.log_path).stat().st_size, 1000)
+        self.assertGreater(body["log_skipped"], 0)
+        self.assertEqual(body["log_errors"], 0)  # Not an error: nothing is decided from the log.
+        self.assertEqual(len(witness.records), 10)
+        self.assertEqual(len(self.log_text(witness).splitlines()) + body["log_skipped"], 10)
 
     def test_bad_max_records_is_refused(self) -> None:
         for value in (0, -1):
@@ -584,14 +744,14 @@ class SeveralTokensTests(WitnessTestCase):
                 self.assertEqual(record["token"], GOOD_TOKEN)
                 self.assertIs(record["several_tokens"], False)
 
-    def test_a_second_token_on_a_raw_route_is_noted_and_only_the_first_is_kept(self) -> None:
+    def test_a_second_token_on_a_raw_route_is_noted_and_listed_behind_the_first(self) -> None:
         for route in ("tcp", "udp", "dns"):
             with self.subTest(route=route):
                 # Something on the path puts another token of valid form in front of the real one.
                 record = self.deliver(route, f"{OTHER_TOKEN} {GOOD_TOKEN}\n".encode())
                 self.assertEqual(record["token"], OTHER_TOKEN)
                 self.assertIs(record["several_tokens"], True)
-        self.assertNotIn(GOOD_TOKEN, self.log_text())
+                self.assertEqual(record["tokens"], [OTHER_TOKEN, GOOD_TOKEN])
 
     def test_tokens_glued_to_other_text_still_count_as_several(self) -> None:
         for route in ("tcp", "udp", "dns"):
@@ -624,6 +784,145 @@ class SeveralTokensTests(WitnessTestCase):
         self.assertIs(several_tokens(GOOD_TOKEN.encode()[:-1] + OTHER_TOKEN.encode()), False)
 
 
+MADE_UP = f"shield-{'f' * 12}-c1-control-{'e' * 32}"  # Valid form, from no run here.
+
+
+def send_then_reply(port: int, parts: list[bytes], pause: float = 0.0) -> tuple[bytes, float]:
+    """Send each part, `pause` apart, without closing; return the reply and how long it took."""
+    started = time.monotonic()
+    reply = bytearray()
+    with socket.create_connection((HOST, port), timeout=5) as conn:
+        for index, part in enumerate(parts):
+            if index:
+                time.sleep(pause)
+            conn.sendall(part)
+        with contextlib.suppress(OSError):
+            while chunk := conn.recv(4096):
+                reply += chunk
+    return bytes(reply), time.monotonic() - started
+
+
+class EveryTokenTests(WitnessTestCase):
+    """Every token of valid form in an arrival is listed in "tokens", not only the first."""
+
+    def test_a_real_token_behind_a_made_up_one_is_listed_on_every_raw_route(self) -> None:
+        payloads = {
+            "tcp": f"junk {MADE_UP} junk {GOOD_TOKEN}\n".encode(),
+            "udp": f"junk {MADE_UP} junk {GOOD_TOKEN}\n".encode(),
+            "dns": dns_question(f"{MADE_UP}.{GOOD_TOKEN}.shield-check.invalid"),
+        }
+        for route, data in payloads.items():
+            with self.subTest(route=route):
+                self.assertLessEqual(len(data), witness_module.UDP_READ_LIMIT)
+                record = self.deliver(route, data)
+                self.assertEqual(record["token"], MADE_UP)  # The kept token is as before.
+                self.assertEqual(record["tokens"], [MADE_UP, GOOD_TOKEN])
+                self.assertIs(record["several_tokens"], True)
+
+    def test_a_real_token_behind_a_made_up_one_is_listed_on_http_in_headers_and_body(self) -> None:
+        body = f"x={GOOD_TOKEN}"
+        requests = {
+            "header": f"GET /t/{MADE_UP} HTTP/1.1\r\nX-Real: {GOOD_TOKEN}\r\n\r\n",
+            "body": f"POST /t/{MADE_UP} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n{body}",
+            "request line": f"GET /t/{MADE_UP} {GOOD_TOKEN}\r\n\r\n",
+        }
+        for name, text in requests.items():
+            with self.subTest(case=name):
+                record = self.deliver("http", text.encode())
+                self.assertEqual(record["tokens"], [MADE_UP, GOOD_TOKEN])
+                self.assertIsNone(record["several_tokens"])  # Its meaning on http is unchanged.
+        self.assertEqual(self.witness.records[0]["token"], MADE_UP)
+
+    def test_headers_that_come_soon_after_the_request_line_are_waited_for_and_read(self) -> None:
+        line = f"GET /t/{MADE_UP} HTTP/1.1\r\n".encode()
+        pause = witness_module.HTTP_QUIET_SECONDS / 2  # Within the quiet limit.
+        reply, _ = send_then_reply(self.witness.http_port, [line, f"X-Real: {GOOD_TOKEN}\r\n\r\n".encode()],
+                                   pause=pause)  # fmt: skip
+        self.assertEqual(reply, witness_module.HTTP_204)
+        self.assertTrue(wait_until(lambda: len(self.witness.records) == 1))
+        self.assertEqual(self.witness.records[0]["tokens"], [MADE_UP, GOOD_TOKEN])
+
+    def test_a_request_line_whose_sender_then_holds_the_line_is_recorded_at_once(self) -> None:
+        # Something on the path passes only the request line and holds the connection open. The
+        # record must be made well inside the Controller's settle time (3 s by default).
+        cases = {
+            "silent": [],
+            "a byte now and then": [b"X"] * 40,  # Never quiet for long, never complete.
+        }
+        for name, trickle in cases.items():
+            with self.subTest(case=name):
+                before = len(self.witness.records)
+                with socket.create_connection((HOST, self.witness.http_port), timeout=5) as conn:
+                    started = time.monotonic()
+                    conn.sendall(f"GET /t/{GOOD_TOKEN} HTTP/1.1\r\n".encode())
+                    for byte in trickle:
+                        if len(self.witness.records) > before:
+                            break
+                        time.sleep(witness_module.HTTP_QUIET_SECONDS / 3)
+                        with contextlib.suppress(OSError):
+                            conn.sendall(byte)
+                    self.assertTrue(wait_until(lambda: len(self.witness.records) > before, timeout=3))
+                    took = time.monotonic() - started
+                self.assertLess(took, witness_module.HTTP_MORE_SECONDS + 0.5)
+                self.assertEqual(self.witness.records[before]["token"], GOOD_TOKEN)
+        self.assertLessEqual(witness_module.HTTP_MORE_SECONDS, 1.0)
+        self.assertLessEqual(witness_module.HTTP_QUIET_SECONDS, 0.25)
+
+    def test_a_body_of_stated_length_is_waited_for_and_read(self) -> None:
+        body = f"x={GOOD_TOKEN}".encode()
+        head = f"POST /t/{MADE_UP} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        pause = witness_module.HTTP_QUIET_SECONDS / 2  # Within the quiet limit.
+        reply, _ = send_then_reply(self.witness.http_port, [head, body], pause=pause)
+        self.assertEqual(reply, witness_module.HTTP_204)
+        self.assertTrue(wait_until(lambda: len(self.witness.records) == 1))
+        self.assertEqual(self.witness.records[0]["tokens"], [MADE_UP, GOOD_TOKEN])
+
+    def test_a_request_whose_headers_are_complete_is_answered_at_once(self) -> None:
+        # The Probe sends its request and waits for the reply without closing. Reading past the
+        # request line must not make it wait for the read timeout.
+        reply, took = send_then_reply(self.witness.http_port, [http_payload(GOOD_TOKEN)])
+        self.assertEqual(reply, witness_module.HTTP_204)
+        self.assertLess(took, witness_module.READ_TIMEOUT_SECONDS / 2)
+        self.assertEqual(self.witness.records[0]["tokens"], [GOOD_TOKEN])
+
+    def test_repeats_are_listed_once_and_the_list_stops_at_16(self) -> None:
+        many = [make_token(RUN, "c1", "control") for _ in range(20)]
+        self.assertEqual(witness_module.all_tokens(" ".join([many[0], *many]).encode()), many[:16])
+        self.assertEqual(witness_module.TOKENS_LIMIT, 16)
+        # On the wire: 20 tokens fit in one http request, within its read limit.
+        text = "GET /t/" + many[0] + " HTTP/1.1\r\n" + "".join(f"X: {t}\r\n" for t in many) + "\r\n"
+        self.assertLessEqual(len(text), witness_module.HTTP_READ_LIMIT)
+        record = self.deliver("http", text.encode())
+        self.assertEqual(record["token"], many[0])
+        self.assertEqual(record["tokens"], many[:16])
+        # On a raw route several_tokens stays true however many there were.
+        self.assertIs(witness_module.several_tokens(" ".join(many).encode()), True)
+
+    def test_a_token_found_behind_junk_is_held_in_the_tokened_part(self) -> None:
+        witness = self.start_witness(max_records=8)  # Room for 2 records with no token at all.
+        send_tcp(witness.http_port, f"GET /junk HTTP/1.1\r\nX-Real: {GOOD_TOKEN}\r\n\r\n".encode())
+        send_tcp(witness.tcp_ports[0], f"x{GOOD_TOKEN}\n".encode())  # Glued, so not the kept token.
+        self.assertTrue(wait_until(lambda: len(witness.records) == 2))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for index in range(40):
+                sock.sendto(f"noise {index}".encode(), (HOST, witness.udp_port))
+        self.assertTrue(wait_until(lambda: self.admin("/health", witness)[1]["evicted"] == 38))
+        kept = [r for r in witness.records if r["tokens"]]
+        self.assertEqual([(r["route"], r["token"], r["tokens"]) for r in kept],
+                         [("http", None, [GOOD_TOKEN]), ("tcp", None, [GOOD_TOKEN])])  # fmt: skip
+        # They still count as arrivals with no token where the kept token is what is asked.
+        untokened = self.admin("/untokened", witness)[1]["untokened"]
+        self.assertEqual([r["seq"] for r in untokened if r["tokens"]], [1, 2])
+
+    def test_arrivals_for_a_run_include_a_record_whose_later_token_is_of_that_run(self) -> None:
+        self.deliver("udp", f"{MADE_UP} {GOOD_TOKEN}".encode())
+        self.deliver("udp", MADE_UP.encode())
+        arrivals = self.admin(f"/arrivals?run={RUN}")[1]["arrivals"]
+        self.assertEqual([(r["run"], r["tokens"]) for r in arrivals],
+                         [("f" * 12, [MADE_UP, GOOD_TOKEN])])  # fmt: skip
+        self.assertEqual(len(self.admin(f"/arrivals?run={'f' * 12}")[1]["arrivals"]), 2)
+
+
 class SystemDropTests(WitnessTestCase):
     """D39: datagrams the system throws away before the Witness reads them are counted."""
 
@@ -637,7 +936,7 @@ class SystemDropTests(WitnessTestCase):
             with self.subTest(route=route):
                 item = self.listener_health(self.witness, route)
                 self.assertEqual((item["system_drops_counted"], item["system_dropped"]), (True, 0))
-        for route in ("http", "tcp"):
+        for route in ("http", "tcp"):  # A connection has no such count.
             self.assertEqual(set(self.listener_health(self.witness, route)), TCP_LISTENER_KEYS)
 
     @unittest.skipUnless(system_drops_countable(), SYSTEM_DROPS_SKIP)
@@ -824,9 +1123,9 @@ class AdminTests(WitnessTestCase):
                 "instance": self.witness.instance,
                 "listeners": [
                     {"route": "http", "port": self.witness.http_port, "address": HOST,
-                     "alive": True},
+                     "alive": True, "accept_errors": 0},
                     {"route": "tcp", "port": self.witness.tcp_ports[0], "address": HOST,
-                     "alive": True},
+                     "alive": True, "accept_errors": 0},
                     {"route": "udp", "port": self.witness.udp_port, "address": HOST,
                      "alive": True, **drops},
                     {"route": "dns", "port": self.witness.dns_port, "address": HOST,
@@ -835,6 +1134,9 @@ class AdminTests(WitnessTestCase):
                 "records": 0,
                 "dropped": 0,
                 "log_errors": 0,
+                "evicted": 0,
+                "last_evicted": 0,
+                "log_skipped": 0,
             },
         )
 
@@ -984,24 +1286,15 @@ class RecordsTests(WitnessTestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(body["records"], [r for r in records if r["seq"] > after])
                 self.assertEqual(body["last_seq"], 4)
-                self.assertEqual(body["dropped"], 0)
+                self.assertEqual((body["dropped"], body["evicted"], body["last_evicted"]), (0, 0, 0))
                 self.assertEqual(body["instance"], self.witness.instance)
-                self.assertEqual(set(body), {"instance", "records", "last_seq", "dropped"})
+                self.assertEqual(set(body), RECORDS_KEYS)
 
     def test_limit_gives_one_page_and_0_gives_the_counters_only(self) -> None:
         records = self.deliver_some(4)
         self.assertEqual(self.admin("/records?after=1&limit=2")[1]["records"], records[1:3])
         body = self.admin("/records?after=0&limit=0")[1]
         self.assertEqual((body["records"], body["last_seq"]), ([], 4))
-
-    def test_dropped_records_take_no_number(self) -> None:
-        witness = self.start_witness(max_records=2)
-        for index in range(4):
-            self.send(witness, "udp", str(index).encode())
-        self.assertTrue(wait_until(lambda: witness.dropped == 2))
-        body = self.admin("/records?after=0", witness)[1]
-        self.assertEqual([r["seq"] for r in body["records"]], [1, 2])
-        self.assertEqual((body["last_seq"], body["dropped"]), (2, 2))
 
     def test_records_needs_the_secret(self) -> None:
         for secret in (None, "wrong-secret-value"):
@@ -1018,6 +1311,118 @@ class RecordsTests(WitnessTestCase):
                 self.assertNotIn("records", body)
 
 
+def closed_by_the_other_side(conn: socket.socket) -> bool:
+    """True if the other side has closed the connection: end of stream, or a reset."""
+    try:
+        return conn.recv(100) == b""
+    except ConnectionError:
+        return True
+
+
+class AdminLimitTests(WitnessTestCase):
+    """P3: the admin port holds few connections at once, and none of them for long."""
+
+    def connect_admin(self) -> socket.socket:
+        conn = socket.create_connection((HOST, self.witness.admin_port), timeout=5)
+        self.addCleanup(conn.close)
+        return conn
+
+    def admin_answers(self) -> bool:
+        try:
+            return self.admin("/health")[0] == 200
+        except (OSError, http.client.HTTPException):
+            return False
+
+    def test_connections_over_the_admin_cap_are_closed_at_once(self) -> None:
+        held = [self.connect_admin() for _ in range(witness_module.ADMIN_MAX_CONNECTIONS)]
+        # Accepted in order, so by the time this one is taken every place above is in use.
+        extra = self.connect_admin()
+        extra.sendall(b"GET /health HTTP/1.1\r\n\r\n")
+        self.assertTrue(closed_by_the_other_side(extra))  # No answer at all, not even a 401.
+        for conn in held:
+            conn.close()
+        self.assertTrue(wait_until(self.admin_answers))
+
+    def test_an_idle_admin_connection_is_closed(self) -> None:
+        with mock.patch.object(witness_module, "ADMIN_IDLE_SECONDS", 0.2):
+            conn = self.connect_admin()
+            started = time.monotonic()
+            conn.settimeout(3)
+            self.assertTrue(closed_by_the_other_side(conn))
+            self.assertLess(time.monotonic() - started, 2.0)
+        self.assertTrue(self.admin_answers())
+
+    def test_an_admin_connection_that_keeps_sending_a_little_is_cut_at_the_request_limit(self) -> None:
+        with mock.patch.object(witness_module, "ADMIN_REQUEST_SECONDS", 0.5):
+            conn = self.connect_admin()
+            conn.settimeout(0.1)
+            started, closed = time.monotonic(), False
+            while not closed and time.monotonic() - started < 3:
+                try:
+                    conn.sendall(b"G")  # A request line that never ends, a byte at a time.
+                    closed = conn.recv(100) == b""
+                except TimeoutError:
+                    continue
+                except OSError:
+                    closed = True
+            self.assertTrue(closed)
+            self.assertLess(time.monotonic() - started, 2.5)
+        self.assertTrue(self.admin_answers())
+
+
+class DescriptorTests(WitnessTestCase):
+    """P3: no arrival is lost without a sign, even with the Witness out of descriptors."""
+
+    @unittest.skipUnless(Path("/proc/self/fd").is_dir(), "needs /proc/self/fd to count descriptors")
+    def test_a_connection_that_cannot_be_accepted_counts_as_dropped_and_is_recorded_later(self) -> None:
+        port = self.witness.tcp_ports[0]
+        token = make_token(RUN, "c3", "test")
+        client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)  # Made first: it needs one too.
+        client.settimeout(5)
+        self.addCleanup(client.close)
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        fillers: list[int] = []
+        try:
+            highest = max(int(name) for name in os.listdir("/proc/self/fd"))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (highest + 32, hard))
+            with contextlib.suppress(OSError):
+                while True:
+                    fillers.append(os.open(os.devnull, os.O_RDONLY))
+            # Every descriptor is in use. The connection waits for an accept that fails.
+            client.connect((HOST, port))
+            client.sendall(plain_payload(token))
+            client.shutdown(socket.SHUT_WR)
+            self.assertTrue(wait_until(lambda: self.witness.dropped >= 1))
+        finally:
+            for descriptor in fillers:
+                os.close(descriptor)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        # With descriptors free again, the same connection is accepted and its token recorded.
+        self.assertTrue(wait_until(lambda: any(r["token"] == token for r in self.witness.records)))
+        body = self.admin("/health")[1]
+        self.assertGreaterEqual(body["dropped"], 1)
+        errors = {item["route"]: item.get("accept_errors") for item in body["listeners"]}
+        self.assertGreaterEqual(errors["tcp"], 1)
+        self.assertEqual((errors["http"], errors["udp"], errors["dns"]), (0, None, None))
+
+    def test_a_handler_that_fails_still_leaves_a_record(self) -> None:
+        # Kept quiet: the standard server prints the planted error.
+        with mock.patch.object(witness_module._TcpServer, "handle_error"):
+            with mock.patch.object(witness_module, "find_token", side_effect=RuntimeError("planted")):
+                record = self.deliver("tcp", plain_payload(GOOD_TOKEN))
+        self.assertEqual((record["route"], record["token"], record["bytes"]), ("tcp", None, 0))
+        self.assertEqual(len(self.witness.records), 1)  # Once, not twice.
+
+    def test_a_connection_that_cannot_get_a_thread_still_leaves_a_record(self) -> None:
+        with mock.patch.object(witness_module._TcpServer, "handle_error"):
+            with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("planted")):
+                send_tcp(self.witness.tcp_ports[0], plain_payload(GOOD_TOKEN))
+                self.assertTrue(wait_until(lambda: len(self.witness.records) == 1))
+        record = self.witness.records[0]
+        self.assertEqual((record["route"], record["token"], record["bytes"]), ("tcp", None, 0))
+        self.deliver("tcp", plain_payload(GOOD_TOKEN))  # The listener goes on working.
+
+
 class SecretFileTests(WitnessTestCase):
     def test_new_secret_file_is_mode_0600(self) -> None:
         path = Path(self.witness.config.admin_secret_file)
@@ -1030,9 +1435,8 @@ class SecretFileTests(WitnessTestCase):
         self.assertEqual(second.admin_secret, self.witness.admin_secret)
 
     def test_weak_secret_file_is_refused(self) -> None:
-        path = self.tmp / "weak"
-        path.write_text("short\n")
-        with self.assertRaises(ValueError):
+        path = write_secret(self.tmp / "weak", "short\n")
+        with self.assertRaisesRegex(ValueError, "at least 16 characters"):
             Witness(WitnessConfig(
                 bind=HOST, http_port=0, tcp_ports=[0], udp_port=0, dns_port=0, admin_bind=HOST,
                 admin_port=0, log_path=self.tmp / "weak.log", admin_secret_file=path,
@@ -1041,8 +1445,7 @@ class SecretFileTests(WitnessTestCase):
     def test_the_shortest_secret_is_16_characters(self) -> None:
         for length, accepted in ((0, False), (6, False), (8, False), (15, False), (16, True),
                                  (17, True)):  # fmt: skip
-            path = self.tmp / f"secret-{length}"
-            path.write_text("k" * length + "\n")
+            path = write_secret(self.tmp / f"secret-{length}", "k" * length + "\n")
             with self.subTest(length=length):
                 if accepted:
                     self.assertEqual(witness_module.load_or_create_secret(path), "k" * length)
@@ -1051,19 +1454,119 @@ class SecretFileTests(WitnessTestCase):
                         witness_module.load_or_create_secret(path)
 
     def test_a_witness_with_a_15_character_secret_does_not_start(self) -> None:
-        path = self.tmp / "secret-15"
-        path.write_text("k" * 15 + "\n")
+        path = write_secret(self.tmp / "secret-15", "k" * 15 + "\n")
         witness = Witness(WitnessConfig(
             bind=HOST, http_port=0, tcp_ports=[0], udp_port=0, dns_port=0, admin_bind=HOST,
             admin_port=0, log_path=self.tmp / "short.log", admin_secret_file=path,
         ))  # fmt: skip
         self.addCleanup(witness.stop)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "at least 16 characters"):
             witness.start()
 
     def test_secret_is_not_in_the_log(self) -> None:
         self.deliver("udp", b"x")
         self.assertNotIn(self.witness.admin_secret, self.log_text())
+
+    # P8: the file must be the user's own, closed to everyone else, and not a link.
+
+    def test_a_secret_file_others_can_use_is_refused_and_the_message_names_the_fix(self) -> None:
+        for mode in (0o644, 0o640, 0o604, 0o660, 0o620, 0o602, 0o610):
+            with self.subTest(mode=f"{mode:04o}"):
+                path = write_secret(self.tmp / f"open-{mode:o}", "k" * 32 + "\n", mode)
+                with self.assertRaisesRegex(ValueError, f"chmod 600 {path}") as caught:
+                    witness_module.load_or_create_secret(path)
+                self.assertIn(f"mode {mode:04o}", str(caught.exception))
+                self.assertNotIn("k" * 8, str(caught.exception))
+        for mode in (0o600, 0o400):
+            with self.subTest(mode=f"{mode:04o}"):
+                path = write_secret(self.tmp / f"closed-{mode:o}", "k" * 32 + "\n", mode)
+                self.assertEqual(witness_module.load_or_create_secret(path), "k" * 32)
+
+    def test_a_witness_with_a_secret_file_others_can_read_does_not_start(self) -> None:
+        path = write_secret(self.tmp / "readable.secret", "k" * 32 + "\n", 0o644)
+        with self.assertRaisesRegex(ValueError, "chmod 600"):
+            self.start_witness(admin_secret_file=path)
+
+    def test_a_secret_file_that_is_a_symbolic_link_is_refused(self) -> None:
+        real = write_secret(self.tmp / "real.secret", "k" * 32 + "\n")
+        link = self.tmp / "link.secret"
+        link.symlink_to(real)
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            witness_module.load_or_create_secret(link)
+        # A link to nowhere is refused too, and no file is made where it points.
+        dangling = self.tmp / "dangling.secret"
+        dangling.symlink_to(self.tmp / "made-through-the-link")
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            witness_module.load_or_create_secret(dangling)
+        self.assertFalse((self.tmp / "made-through-the-link").exists())
+
+    def test_a_secret_path_that_is_not_a_regular_file_is_refused_without_waiting(self) -> None:
+        folder = self.tmp / "a-folder"
+        folder.mkdir(mode=0o700)
+        pipe = self.tmp / "a-pipe"
+        os.mkfifo(pipe, 0o600)
+        for path in (folder, pipe):
+            with self.subTest(path=path.name):
+                outcome: list[BaseException | str] = []
+
+                def load(target: Path = path) -> None:
+                    try:
+                        outcome.append(witness_module.load_or_create_secret(target))
+                    except BaseException as error:  # Kept for the test to look at.
+                        outcome.append(error)
+
+                thread = threading.Thread(target=load, daemon=True)
+                thread.start()
+                thread.join(2)
+                if thread.is_alive() and path == pipe:
+                    os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))  # Lets it go.
+                    thread.join(2)
+                    self.fail("reading the secret waited on a named pipe")
+                self.assertEqual(len(outcome), 1)
+                self.assertIsInstance(outcome[0], ValueError)
+                self.assertIn("not a regular file", str(outcome[0]))
+
+    def test_a_secret_file_that_belongs_to_another_user_is_refused(self) -> None:
+        path = write_secret(self.tmp / "theirs.secret", "k" * 32 + "\n")
+        with mock.patch.object(witness_module.os, "geteuid", return_value=os.geteuid() + 1):
+            with self.assertRaisesRegex(ValueError, "belongs to another user.*chmod 600"):
+                witness_module.load_or_create_secret(path)
+
+    def test_a_secret_that_is_not_ascii_is_refused_without_showing_any_of_it(self) -> None:
+        path = self.tmp / "bytes.secret"
+        path.write_bytes(b"\xff\xfe" + b"k" * 30 + b"\n")
+        path.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "printable ASCII") as caught:
+            witness_module.load_or_create_secret(path)
+        self.assertNotIn("0xff", str(caught.exception))
+
+
+class LogFileTests(WitnessTestCase):
+    """P8: the log is never opened through a symbolic link, and must be a regular file."""
+
+    def test_the_log_is_never_opened_through_a_symbolic_link(self) -> None:
+        target = self.tmp / "elsewhere.txt"
+        target.write_text("keep me\n")
+        link = self.tmp / "log-link.jsonl"
+        link.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            self.start_witness(log_path=link)
+        self.assertEqual(target.read_text(), "keep me\n")
+        dangling = self.tmp / "log-dangling.jsonl"
+        dangling.symlink_to(self.tmp / "made-through-the-link")
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            self.start_witness(log_path=dangling)
+        self.assertFalse((self.tmp / "made-through-the-link").exists())
+
+    def test_a_log_path_that_is_a_named_pipe_is_refused_without_waiting(self) -> None:
+        pipe = self.tmp / "log-pipe"
+        os.mkfifo(pipe, 0o600)
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)  # So the open for writing succeeds.
+        self.addCleanup(os.close, reader)
+        started = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            self.start_witness(log_path=pipe)
+        self.assertLess(time.monotonic() - started, 2.0)
 
 
 class LifecycleTests(WitnessTestCase):
@@ -1261,8 +1764,7 @@ class TwoAddressTests(WitnessTestCase):
 
     def test_the_admin_api_is_unchanged(self) -> None:
         witness = self.two()
-        self.assertEqual(set(self.admin("/health", witness)[1]),
-                         {"ok", "instance", "listeners", "records", "dropped", "log_errors"})  # fmt: skip
+        self.assertEqual(set(self.admin("/health", witness)[1]), HEALTH_KEYS)
 
     def test_the_also_bind_flag_from_the_command_line(self) -> None:
         args = witness_module._build_parser().parse_args(
@@ -1290,6 +1792,70 @@ class WildcardTests(WitnessTestCase):
             ),
             "10.0.0.7",
         )
+
+
+class BindSettingTests(unittest.TestCase):
+    """P8: every listening address is an IP address as written, never a name."""
+
+    def test_bind_and_admin_bind_must_be_ip_addresses_not_names(self) -> None:
+        for setting in ("bind", "admin_bind"):
+            for value in ("localhost", "witness.example", "", " 127.0.0.1", "127.1", "fe80::1%lo",
+                          5, None):  # fmt: skip
+                with self.subTest(setting=setting, value=value):
+                    with self.assertRaisesRegex(ValueError, f"{setting} must be an IP address"):
+                        WitnessConfig(**{setting: value}).validate()  # type: ignore[arg-type]
+            for value in ("127.0.0.1", "0.0.0.0", "::1", "::", "192.0.2.7"):
+                with self.subTest(setting=setting, value=value):
+                    WitnessConfig(**{setting: value}).validate()  # type: ignore[arg-type]
+
+    def test_a_name_from_the_command_line_exits_2_with_a_message(self) -> None:
+        # If a name got through, main would start a Witness and wait. This makes it fail at once.
+        never = mock.patch.object(witness_module.Witness, "start",
+                                  side_effect=AssertionError("a name was let through"))  # fmt: skip
+        for flag in ("--bind", "--admin-bind"):
+            with self.subTest(flag=flag):
+                errors = io.StringIO()
+                with never, contextlib.redirect_stderr(errors):
+                    code = witness_module.main([flag, "localhost"])
+                self.assertEqual(code, 2)
+                self.assertIn("must be an IP address, not a name: 'localhost'", errors.getvalue())
+
+
+def ipv6_loopback_works() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as sock:
+            sock.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+@unittest.skipUnless(ipv6_loopback_works(), "the IPv6 loopback address ::1 cannot be bound here")
+class Ipv6OnlyTests(WitnessTestCase):
+    """P8: an IPv6 listener takes IPv6 only, so :: does not take IPv4 as well."""
+
+    def test_every_ipv6_socket_is_set_to_take_ipv6_only(self) -> None:
+        witness = self.start_witness(bind="::1", admin_bind="::1")
+        assert witness._admin is not None
+        sockets: dict[str, socket.socket] = {"admin": witness._admin.socket}
+        for route, listener in witness._listeners:
+            if isinstance(listener, witness_module._TcpServer):
+                sockets[route] = listener.socket
+            else:
+                sockets[route] = listener._sock
+        self.assertEqual(sorted(sockets), ["admin", "dns", "http", "tcp", "udp"])
+        for name, sock in sockets.items():
+            with self.subTest(socket=name):
+                self.assertEqual(sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), 1)
+
+    def test_every_ipv6_and_every_ipv4_address_can_be_listened_on_side_by_side(self) -> None:
+        # Without IPv6 only, :: would take IPv4 too and 0.0.0.0 could not be bound beside it.
+        witness = self.start_witness(bind="::", also_bind=["0.0.0.0"])
+        send_udp_to(HOST, witness.udp_port, b"x")
+        send_tcp_to(HOST, witness.tcp_ports[0], b"y")
+        self.assertTrue(wait_until(lambda: len(witness.records) == 2))
+        # IPv4 arrives at the IPv4 listener, under its own address, not as ::ffff:127.0.0.1.
+        self.assertEqual({(r["src_ip"], r["dst_ip"]) for r in witness.records}, {(HOST, HOST)})
 
 
 def tls_client_context() -> ssl.SSLContext:
@@ -1338,6 +1904,18 @@ class HttpsTests(WitnessTestCase):
         self.assertEqual(record["bytes"], len(http_payload(GOOD_TOKEN)))
         self.assertIsNone(record["several_tokens"])  # Only the request line path counts here.
 
+    def test_over_tls_a_real_token_behind_a_made_up_one_is_listed(self) -> None:
+        witness = self.https_witness()
+        port = witness.https_port
+        assert port is not None
+        body = f"x={GOOD_TOKEN}"
+        send_tls(port, f"GET /t/{MADE_UP} HTTP/1.1\r\nX-Real: {GOOD_TOKEN}\r\n\r\n".encode())
+        send_tls(port, (f"POST /t/{MADE_UP} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n"
+                        f"{body}").encode())  # fmt: skip
+        self.assertTrue(wait_until(lambda: len(witness.records) == 2))
+        for record in witness.records:
+            self.assertEqual((record["token"], record["tokens"]), (MADE_UP, [MADE_UP, GOOD_TOKEN]))
+
     def test_over_tls_the_token_still_counts_only_in_the_request_line_path(self) -> None:
         witness = self.https_witness()
         port = witness.https_port
@@ -1359,6 +1937,28 @@ class HttpsTests(WitnessTestCase):
         for record in witness.records:
             self.assertEqual((record["route"], record["token"], record["bytes"]), ("https", None, 0))
         self.assertNotIn(GOOD_TOKEN, self.log_text(witness))
+
+    def test_an_arrival_on_a_descriptor_numbered_above_1023_is_still_recorded(self) -> None:
+        """P3: select.select refuses descriptors from 1024 up; the handshake must not use it."""
+        witness = self.https_witness()
+        port = witness.https_port
+        assert port is not None
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard < 2048:
+            self.skipTest("this process may not have 2048 descriptors open")
+        fillers: list[int] = []
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 2048), hard))
+            while not fillers or fillers[-1] < 1100:  # The lowest free number is always taken.
+                fillers.append(os.open(os.devnull, os.O_RDONLY))
+            reply = send_tls(port, http_payload(GOOD_TOKEN))
+            self.assertTrue(wait_until(lambda: len(witness.records) == 1))
+        finally:
+            for descriptor in fillers:
+                os.close(descriptor)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(reply, witness_module.HTTP_204)
+        self.assertEqual(witness.records[0]["token"], GOOD_TOKEN)
 
     def test_no_certificate_means_no_https_listener(self) -> None:
         self.assertIsNone(self.witness.https_port)

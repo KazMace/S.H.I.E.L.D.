@@ -10,7 +10,9 @@ import copy
 import html
 import io
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -19,9 +21,13 @@ from html.parser import HTMLParser
 from itertools import product
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
-from shield import report
+from shield import report, watch
 from shield.controller import (
+    REASON_CONTROL_REPLACED,
+    REASON_CONTROL_UNCLEAR,
+    TROUBLE_EVICTED,
     LEAK,
     NOT_PROVEN,
     SEALED,
@@ -109,7 +115,8 @@ def make_check(
         "verdict": verdict if verdict else decision.verdict,
         "reason": decision.reason, "note": None, "tokens": tokens, "sends": sends,
         "evidence": dict(evidence.__dict__), "test_since": "2026-11-16T10:00:00.000Z",
-        "unrecognised_arrivals": [], "witness_errors": [], "witness_trouble": [],
+        "unrecognised_arrivals": [], "stray_control_arrivals": [],
+        "unclear_control_arrivals": [], "witness_errors": [], "witness_trouble": [],
         "witness_health_after": None,
     }  # fmt: skip
 
@@ -511,7 +518,7 @@ class HostileTextTests(ReportTestCase):
         results = make_results(SEALED)
         results["checks"][0]["unrecognised_arrivals"] = [{"n": number} for number in range(80)]
         page = render_html(results)
-        self.assertIn("30 more records are in the results file.", page)
+        self.assertIn("30 more records not shown.", page)
 
     def test_the_secret_file_and_admin_address_are_not_on_the_page(self) -> None:
         page = render_html(make_results())
@@ -1505,7 +1512,8 @@ class PageTests(ReportTestCase):
         for page in self.pages():
             self.assertIn(
                 '<meta http-equiv="Content-Security-Policy" '
-                "content=\"default-src 'none'; style-src 'unsafe-inline'\">",
+                "content=\"default-src 'none'; style-src 'unsafe-inline'; "
+                "base-uri 'none'; form-action 'none'\">",
                 page,
             )
             self.assertIn('<html lang="en-GB">', page)
@@ -1701,27 +1709,46 @@ class RealFileTests(ReportTestCase):
             with self.subTest(file=path.name):
                 page = render_html(data, path.name)
                 self.assert_safe_page(page)
-                self.assertFalse(has_warning(page))
+                old = [c for c in data["checks"] if report._lacks_control_fields(c)]
                 words = {SEALED: "SEALED", LEAK: "LEAK FOUND", NOT_PROVEN: "NOT PROVEN"}
-                self.assertEqual(banner_word(page), words[data["verdict"]])
                 rows = table_rows(page)
                 self.assertEqual(len(rows), len(data["checks"]))
-                for row, check in zip(rows, data["checks"]):
-                    self.assertEqual(row[0], check["label"])
-                    self.assertEqual(row[3], check["verdict"])
+                if any(c["verdict"] == SEALED for c in old):
+                    # Written before decision D45: the page says what is missing and does not
+                    # show SEALED for a check it cannot prove.
+                    self.assertTrue(has_warning(page))
+                    self.assertIn("does not say whether a control token", page)
+                    self.assertNotEqual(banner_word(page), "SEALED")
+                    for row, check in zip(rows, data["checks"]):
+                        self.assertEqual(row[0], check["label"])
+                        if check["verdict"] == SEALED and check in old:
+                            self.assertEqual(row[3].split("recorded")[0], "NOT PROVEN")
+                else:
+                    self.assertFalse(has_warning(page))
+                    self.assertEqual(banner_word(page), words[data["verdict"]])
+                    for row, check in zip(rows, data["checks"]):
+                        self.assertEqual(row[0], check["label"])
+                        self.assertEqual(row[3], check["verdict"])
                 self.assertIn(data["run_id"], page)
                 self.assertNotIn(Path(data["settings"]["admin_secret_file"]).name, page)
 
     def test_the_real_open_and_sealed_files_say_what_they_found(self) -> None:
-        seen: dict[str, str] = {}
+        seen: dict[str, tuple[str, dict[str, Any]]] = {}
         for path in REAL_FILES:
             for kind in ("-open.json", "-sealed.json"):
                 if path.name.endswith(kind) and kind not in seen:
-                    seen[kind] = banner_word(render_html(json.loads(path.read_text("utf-8"))))
+                    data = json.loads(path.read_text("utf-8"))
+                    seen[kind] = (banner_word(render_html(data)), data)
         if len(seen) < 2:
             self.skipTest("no real open and sealed results files in reports/")
-        self.assertEqual(seen["-open.json"], "LEAK FOUND")
-        self.assertEqual(seen["-sealed.json"], "SEALED")
+        word, data = seen["-open.json"]
+        self.assertEqual(word, "LEAK FOUND")
+        word, data = seen["-sealed.json"]
+        if any(report._lacks_control_fields(check) and check["verdict"] == SEALED
+               for check in data["checks"]):
+            self.assertEqual(word, "NOT PROVEN")  # Written before D45: no proof of SEALED.
+        else:
+            self.assertEqual(word, "SEALED")
 
 
 class PortLimitSentenceTests(ReportTestCase):
@@ -2754,3 +2781,780 @@ class KillReportTests(ReportTestCase):
         page = render_html(make_results(SEALED))
         self.assertNotIn("Kill switch", page)
         self.assertNotIn('<p class="kill">', page)
+
+
+# ---------------------------------------------------------------------------
+# Hardening after the step 9 security review (R2, R3, R6, R7, R8, R11)
+# ---------------------------------------------------------------------------
+
+
+def run_cli(args: list[str]) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = main(args)
+    return code, out.getvalue(), err.getvalue()
+
+
+class TempFolderTestCase(ReportTestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def results_file(self, data: Any, name: str = "run-1.json") -> Path:
+        path = self.tmp / name
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def assert_refused(self, args: list[str], words: str) -> None:
+        code, out, err = run_cli(args)
+        self.assertEqual((code, out), (3, ""), err)
+        self.assertTrue(err.startswith("S.H.I.E.L.D report: "), err)
+        self.assertIn(words, err)
+        self.assertNotIn("Traceback", err)
+
+
+class SizeLimitTests(TempFolderTestCase):
+    """R2: a small file of empty entries must not grow into a huge page."""
+
+    def test_a_results_file_with_too_many_checks_is_refused_with_no_page(self) -> None:
+        # About 1 MB of empty checks. Before the limit this made a page of hundreds of MB.
+        text = '{"schema_version": 1, "verdict": "SEALED", "checks": [' + "{}," * 350_000 + "{}]}"
+        path = self.tmp / "big.json"
+        path.write_text(text, encoding="utf-8")
+        self.assertLess(path.stat().st_size, 1_500_000)
+        self.assert_refused([str(path)], "350001 checks")
+        self.assertFalse((self.tmp / "big.html").exists())
+
+    def test_the_limits_are_small_numbers(self) -> None:
+        # The other tests build their cases from these constants, so pin the constants.
+        self.assertLessEqual(report.READ_LIMIT, 16 * 1024 * 1024)
+        self.assertLessEqual(report.PAGE_LIMIT, 32 * 1024 * 1024)
+        self.assertLessEqual(report.MAX_CHECKS, 500)
+        self.assertLessEqual(report.MAX_TIMELINE, 10_000)
+        self.assertLessEqual(report.MAX_ALERTS, 5_000)
+        self.assertLessEqual(report.MAX_HAZARDS, 2_000)
+        self.assertLessEqual(report.NOTICE_LIMIT, 100)
+        self.assertLessEqual(report.ALERT_ROWS, 5_000)
+        self.assertLessEqual(report.BEAT_CHECKS, 50)
+        self.assertLessEqual(report.LIST_LIMIT, 100)
+
+    def test_the_most_checks_allowed_still_gives_a_modest_page(self) -> None:
+        results = make_results(SEALED)
+        results["checks"] = [{} for _ in range(report.MAX_CHECKS)]
+        page = render_html(results)
+        self.assertLess(len(page), 8_000_000)
+        self.assertNotEqual(banner_word(page), "SEALED")
+        results["checks"].append({})
+        with self.assertRaises(report.ReportRefused):
+            render_html(results)
+
+    def test_a_file_over_the_size_limit_is_refused(self) -> None:
+        path = self.tmp / "huge.json"
+        body = json.dumps(make_results(SEALED))
+        path.write_text(body + " " * report.READ_LIMIT, encoding="utf-8")
+        self.assert_refused([str(path)], "too large")
+        self.assertFalse((self.tmp / "huge.html").exists())
+
+    def test_each_list_has_its_limit(self) -> None:
+        def with_gate_checks(count: int) -> dict[str, Any]:
+            return watch_results(gate=make_results(SEALED, checks=[{}] * count))
+
+        def with_beat_checks(count: int) -> dict[str, Any]:
+            results = watch_results()
+            results["timeline"][1]["checks"] = [{}] * count
+            return results
+
+        cases = {
+            "gate checks": (with_gate_checks, report.MAX_CHECKS),
+            "heartbeat checks": (with_beat_checks, report.MAX_CHECKS),
+            "timeline events": (
+                lambda n: watch_results(timeline=[{"kind": "note"}] * n), report.MAX_TIMELINE),
+            "alerts": (lambda n: watch_results(alerts=[watch_alert()] * n), report.MAX_ALERTS),
+            "hazards": (lambda n: make_results(SEALED, hazards=[{}] * n), report.MAX_HAZARDS),
+        }  # fmt: skip
+        for name, (build, limit) in cases.items():
+            with self.subTest(name):
+                self.assertTrue(render_html(build(limit)).startswith("<!doctype html>"))
+                with self.assertRaises(report.ReportRefused) as caught:
+                    render_html(build(limit + 1))
+                self.assertIn(str(limit), str(caught.exception))
+
+    def test_a_page_past_the_page_limit_is_refused(self) -> None:
+        with self.assertRaises(report.ReportRefused):
+            report._page("x" * (report.PAGE_LIMIT + 1), "T")
+
+    def test_notices_are_cut_and_the_page_says_how_many(self) -> None:
+        notices = [f"notice {number}" for number in range(report.NOTICE_LIMIT + 30)]
+        page = render_html(make_results(SEALED, notices=notices))
+        self.assertIn("notice 0<", page)
+        self.assertNotIn(f"notice {report.NOTICE_LIMIT}<", page)
+        self.assertIn("30 more notices not shown.", page)
+
+    def test_cutting_the_hazard_rows_does_not_hide_a_hazard(self) -> None:
+        hazards = [{"name": f"h{n}.invalid", "status": "NOT FOUND", "addresses": 0, "reason": "r"}
+                   for n in range(report.LIST_LIMIT + 20)]  # fmt: skip
+        hazards[-1] = {"name": "last.invalid", "status": "FOUND", "addresses": 1, "reason": "r"}
+        page = render_html(make_results(SEALED, hazards=hazards, hazard_status="FOUND"))
+        self.assertIn("20 more hazards not shown.", page)
+        self.assertNotIn("last.invalid", page)  # Cut from the rows...
+        self.assertIn("Hazard found", page)  # ...but still in the box.
+
+    def test_cutting_the_timeline_and_alerts_does_not_change_the_banner(self) -> None:
+        results = watch_results([watch_alert(count=2)])
+        notes = [{"time": "t", "kind": "note", "text": "n"}] * (report.TIMELINE_ROWS + 10)
+        results["timeline"][1:1] = notes
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        cut = len(results["timeline"]) - report.TIMELINE_ROWS
+        self.assertIn(f"{cut} more events not shown.", page)
+        many = watch_results([watch_alert()] * (report.ALERT_ROWS + 5))
+        page = render_html(many)
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertIn("5 more alerts not shown.", page)
+
+    def test_cutting_a_heartbeat_does_not_hide_a_check_that_is_not_sealed(self) -> None:
+        results = watch_results()
+        beat = results["timeline"][1]
+        beat["checks"] = [{"id": f"c{n}", "label": f"L{n}", "verdict": SEALED, "reason": "R."}
+                          for n in range(report.BEAT_CHECKS + 5)]  # fmt: skip
+        beat["checks"][-1]["verdict"] = NOT_PROVEN
+        page = render_html(results)
+        self.assertIn("5 more checks not shown.", page)
+        self.assertNotEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+
+    def test_every_other_cut_list_names_what_is_not_shown(self) -> None:
+        over = report.LIST_LIMIT + 3
+        results = make_results(SEALED)
+        results["settings"]["tcp_ports"] = list(range(over))
+        results["checks"][0]["witness_trouble"] = [f"t{n}" for n in range(over)]
+        results["checks"][0]["unrecognised_arrivals"] = [{f"k{n}": n for n in range(over)}]
+        page = render_html(results)
+        for words in ("3 more ports not shown.", "3 more entries not shown.",
+                      "3 more fields not shown."):  # fmt: skip
+            self.assertIn(words, page)
+        killed = killed_results()
+        attempt = killed["kill"]["attempts"][0]
+        killed["kill"]["attempts"] = [attempt] * over
+        attempt["commands"] = [attempt["commands"][0]] * over
+        body = section(render_html(killed), "Kill switch")
+        self.assertIn("3 more attempts not shown.", body)
+        self.assertIn("3 more commands of attempt", body)
+
+
+class SymlinkTests(TempFolderTestCase):
+    """R3: the report is never written through a symbolic link."""
+
+    def test_a_link_at_the_output_path_is_refused_and_its_target_is_untouched(self) -> None:
+        precious = self.tmp / "precious.txt"
+        precious.write_text("keep me", encoding="utf-8")
+        link = self.tmp / "out.html"
+        link.symlink_to(precious)
+        source = self.results_file(make_results(SEALED))
+        self.assert_refused([str(source), "--output", str(link)], "symbolic link")
+        self.assertEqual(precious.read_text(encoding="utf-8"), "keep me")
+        self.assertTrue(link.is_symlink())
+
+    def test_the_default_output_path_is_checked_too(self) -> None:
+        precious = self.tmp / "precious.txt"
+        precious.write_text("keep me", encoding="utf-8")
+        (self.tmp / "run-1.html").symlink_to(precious)
+        self.assert_refused([str(self.results_file(make_results(SEALED)))], "symbolic link")
+        self.assertEqual(precious.read_text(encoding="utf-8"), "keep me")
+
+    def test_a_link_to_a_file_that_does_not_exist_is_not_followed_to_make_it(self) -> None:
+        target = self.tmp / "made-by-the-link"
+        link = self.tmp / "out.html"
+        link.symlink_to(target)
+        with self.assertRaises(report.ReportRefused):
+            write_report(make_results(SEALED), link)
+        self.assertFalse(target.exists())
+
+    def test_the_refusal_comes_from_the_open_not_from_an_earlier_check(self) -> None:
+        # If a link were swapped in after a check, only the open itself could notice.
+        # So make every earlier check say "not a link" and see the open still refuse.
+        precious = self.tmp / "precious.txt"
+        precious.write_text("keep me", encoding="utf-8")
+        link = self.tmp / "out.html"
+        link.symlink_to(precious)
+        real_open = os.open
+        flags_seen: list[int] = []
+
+        def spying_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            flags_seen.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(Path, "is_symlink", return_value=False), \
+                mock.patch.object(os.path, "islink", return_value=False), \
+                mock.patch.object(os, "lstat", side_effect=AssertionError("lstat used")), \
+                mock.patch.object(os, "open", spying_open):  # fmt: skip
+            with self.assertRaises(report.ReportRefused):
+                write_report(make_results(SEALED), link)
+        self.assertTrue(flags_seen and all(flag & os.O_NOFOLLOW for flag in flags_seen))
+        self.assertEqual(precious.read_text(encoding="utf-8"), "keep me")
+
+    def test_a_named_pipe_is_refused_and_does_not_stall(self) -> None:
+        pipe = self.tmp / "out.html"
+        os.mkfifo(pipe)
+        with self.assertRaises((report.ReportRefused, OSError)):
+            write_report(make_results(SEALED), pipe)
+
+    def test_a_file_that_is_not_an_ordinary_file_is_refused(self) -> None:
+        # /dev/null opens without trouble, so only the check on the opened file stops it.
+        if not Path("/dev/null").exists():
+            self.skipTest("no /dev/null")
+        with self.assertRaises(report.ReportRefused) as caught:
+            write_report(make_results(SEALED), Path("/dev/null"))
+        self.assertIn("not an ordinary file", str(caught.exception))
+
+    def test_an_ordinary_file_is_replaced_in_full(self) -> None:
+        target = self.tmp / "out.html"
+        target.write_text("x" * 5_000_000, encoding="utf-8")
+        write_report(make_results(SEALED), target, "run-1.json")
+        text = target.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("<!doctype html>") and text.endswith("</html>\n"))
+        self.assertLess(len(text), 100_000)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)  # A new file gets 0644.
+        fresh = self.tmp / "fresh.html"
+        write_report(make_results(SEALED), fresh)
+        self.assertEqual(fresh.stat().st_mode & 0o777, 0o644 & ~os.umask(0))
+
+
+class WrongTypeTests(TempFolderTestCase):
+    """R6: a field of the wrong type is marked unreadable, never a crash and never a pass."""
+
+    BAD_VALUES = ([1, "a"], {"a": 1}, None, 7, "x" * 5000)
+
+    @staticmethod
+    def nodes(value: Any, path: tuple[Any, ...] = ()) -> Any:
+        """Every place in a nested structure, so each can be replaced in turn."""
+        yield path
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                yield from WrongTypeTests.nodes(inner, (*path, key))
+        elif isinstance(value, list):
+            for index, inner in enumerate(value):
+                yield from WrongTypeTests.nodes(inner, (*path, index))
+
+    def fuzz(self, name: str, base: dict[str, Any]) -> int:
+        count = 0
+        for path in self.nodes(base):
+            if not path:
+                continue
+            for bad in self.BAD_VALUES:
+                results = copy.deepcopy(base)
+                holder: Any = results
+                for step in path[:-1]:
+                    holder = holder[step]
+                holder[path[-1]] = copy.deepcopy(bad)
+                count += 1
+                try:
+                    page = render_html(results, "f.json")
+                except report.ReportRefused:
+                    continue  # The module's own refusal is allowed.
+                except Exception as error:  # noqa: BLE001 - this is the thing being tested.
+                    self.fail(f"{name}: {path} = {str(bad)[:20]!r} raised {error!r}")
+                self.assertTrue(page.startswith("<!doctype html>"))
+        return count
+
+    def test_no_value_of_the_wrong_type_crashes_the_page_code(self) -> None:
+        hazards = [{"name": "x.invalid", "status": "NOT FOUND", "addresses": 0, "reason": "r"}]
+        watch = watch_results([watch_alert(folded=0), watch_alert("warning", folded=1)],
+                              host_watch=host_watch())
+        watch["totals"]["docker_unanswered"] = 1
+        watch["gate"].update(hazards=hazards, hazard_status="NONE")
+        bases = {
+            "watch": watch,
+            "kill": killed_results(),
+            "controller": make_results(SEALED, LEAK, hazards=hazards, hazard_status="NONE"),
+            "stray": make_results(SEALED, checks=[stray_check()], verdict=LEAK),
+        }
+        total = sum(self.fuzz(name, base) for name, base in bases.items())
+        self.assertGreater(total, 5000)  # The fuzz really did walk the fixtures.
+
+    def test_a_list_or_dict_for_a_severity_word_is_marked_and_never_clear(self) -> None:
+        for bad in ([1], ["alarm"], {"a": 1}, None, 5):
+            for where in ("alerts", "timeline"):
+                with self.subTest(bad=bad, where=where):
+                    results = watch_results([watch_alert()])
+                    if where == "alerts":
+                        results["alerts"][0]["severity"] = bad
+                    else:
+                        results["timeline"][-2]["severity"] = bad
+                    page = render_html(results)
+                    self.assert_safe_page(page)
+                    self.assertTrue(has_warning(page))
+                    self.assertIn("severity this report does not recognise", page)
+                    self.assertEqual(banner_word(page), "ALARM RAISED")
+
+    def test_the_command_line_writes_a_page_for_a_wrong_typed_severity(self) -> None:
+        results = watch_results([watch_alert()])
+        results["alerts"][0]["severity"] = ["alarm"]
+        source = self.results_file(results, "watch.json")
+        code, _, err = run_cli([str(source)])
+        self.assertEqual((code, err), (0, ""))
+        page = (self.tmp / "watch.html").read_text(encoding="utf-8")
+        self.assertNotEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+
+
+class StrictJsonTests(TempFolderTestCase):
+    """R7: a file that two readers could read two ways is refused."""
+
+    def read(self, text: str) -> tuple[int, str, str]:
+        path = self.tmp / "odd.json"
+        path.write_text(text, encoding="utf-8")
+        return run_cli([str(path)])
+
+    def test_a_repeated_key_is_refused_wherever_it_is(self) -> None:
+        good = json.dumps(make_results(SEALED))
+        cases = {
+            "top level": '{"verdict": "LEAK", "verdict": "SEALED", "checks": []}',
+            "in a check": '{"checks": [{"verdict": "LEAK", "verdict": "SEALED"}]}',
+            "deep in a check": '{"checks": [{"evidence": {"test_arrived": true, '
+                               '"test_arrived": false}}]}',
+            "in a list of objects": '{"checks": [], "notices": [{"a": 1}, {"b": 1, "b": 2}]}',
+            "the same value twice": '{"checks": [], "checks": []}',
+        }  # fmt: skip
+        for name, text in cases.items():
+            with self.subTest(name):
+                code, out, err = self.read(text)
+                self.assertEqual((code, out), (3, ""), err)
+                self.assertIn("repeated key", err)
+                self.assertFalse((self.tmp / "odd.html").exists())
+        code, _, err = self.read(good)  # The same key in different objects is fine.
+        self.assertEqual((code, err), (0, ""))
+
+    def test_nan_and_infinity_are_refused(self) -> None:
+        for word in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999"):
+            with self.subTest(word):
+                code, out, err = self.read('{"checks": [], "started": ' + word + "}")
+                self.assertEqual((code, out), (3, ""), err)
+                self.assertIn("S.H.I.E.L.D report: ", err)
+                self.assertNotIn("Traceback", err)
+                self.assertFalse((self.tmp / "odd.html").exists())
+
+    def test_ordinary_numbers_are_still_read(self) -> None:
+        code, _, err = self.read('{"checks": [], "settle": 3.0, "tiny": 1e-300, "big": 1e300}')
+        self.assertEqual((code, err), (0, ""))
+
+
+class RepeatLineTests(ReportTestCase):
+    """R8: the command that builds the report again can be pasted into a shell."""
+
+    NAMES = ("run-1.json", "my run.json", "a;touch x.json", "it's.json", "$(id).json",
+             'q"uote.json', "tab\there.json", "-odd.json", "<b>.json")  # fmt: skip
+
+    @staticmethod
+    def command(page: str) -> str:
+        found = re.search(r"<code>(python3 -m shield\.report .*?)</code> \(builds", page)
+        assert found, "no repeat command"
+        return html.unescape(found.group(1))
+
+    def test_the_name_is_quoted_for_the_shell_in_both_kinds_of_report(self) -> None:
+        for name in self.NAMES:
+            for results in (make_results(SEALED), watch_results()):
+                with self.subTest(name=name, kind=results.get("kind")):
+                    page = render_html(results, name)
+                    self.assert_safe_page(page)
+                    words = shlex.split(self.command(page))
+                    self.assertEqual(words[:3], ["python3", "-m", "shield.report"])
+                    self.assertEqual(words[3:], ["--", name] if name.startswith("-") else [name])
+
+    def test_a_safe_name_is_unchanged_and_an_odd_one_is_quoted_and_escaped(self) -> None:
+        self.assertIn("<code>python3 -m shield.report run-1.json</code>",
+                      render_html(make_results(SEALED), "run-1.json"))  # fmt: skip
+        page = render_html(make_results(SEALED), "a b;c.json")
+        self.assertIn("python3 -m shield.report &#x27;a b;c.json&#x27;</code>", page)
+        self.assertNotIn("shield.report a b", page)
+
+
+class PolicyTests(ReportTestCase):
+    """R11: the page cannot be given a new base address or send a form anywhere."""
+
+    def test_both_kinds_of_page_set_base_uri_and_form_action_to_none(self) -> None:
+        for results in (make_results(SEALED), watch_results(), {}):
+            page = render_html(results)
+            found = re.search(r'http-equiv="Content-Security-Policy" content="(.*?)"', page)
+            assert found
+            directives = {
+                part.split()[0]: part.split()[1:] for part in found.group(1).split("; ")
+            }
+            self.assertEqual(directives["default-src"], ["'none'"])
+            self.assertEqual(directives["base-uri"], ["'none'"])
+            self.assertEqual(directives["form-action"], ["'none'"])
+            self.assertEqual(directives["style-src"], ["'unsafe-inline'"])
+
+
+# ---------------------------------------------------------------------------
+# Control tokens that were not the host's own (decision D45)
+# ---------------------------------------------------------------------------
+
+STRAY_RECORD = {"time": "2026-11-16T10:00:02.000Z", "route": "http", "port": 8080,
+                "src_ip": "10.0.0.77", "token": "shield-abc123-c1-control_a-00ff", "bytes": 99,
+                "tokens": ["shield-abc123-c1-control_a-00ff", "shield-abc123-c1-test-00ff"]}  # fmt: skip
+
+
+def stray_check(kind: str = "stray", test_arrived: bool = False) -> dict[str, Any]:
+    """A check as the Controller writes it when a control token arrived in the test's place."""
+    check = make_check(LEAK if kind == "stray" else NOT_PROVEN, check_id="c1")
+    key = "stray_control_arrivals" if kind == "stray" else "unclear_control_arrivals"
+    flag = "control_not_from_host" if kind == "stray" else "control_unclear"
+    check[key] = [dict(STRAY_RECORD)]
+    check["evidence"][flag] = True
+    check["evidence"]["test_arrived"] = test_arrived
+    check["reason"] = REASON_CONTROL_REPLACED if kind == "stray" else REASON_CONTROL_UNCLEAR
+    return check
+
+
+class ControlArrivalProofTests(ReportTestCase):
+    """SEALED needs both lists there and empty, and both answers exactly False."""
+
+    CASES = {
+        "control_not_from_host": ("evidence", [True, None, 0, "False", [], {}, 1.0]),
+        "control_unclear": ("evidence", [True, None, 0, "False", [], {}, 1.0]),
+        "stray_control_arrivals": ("check", [None, [dict(STRAY_RECORD)], "", {}, 0, "none", [[]]]),
+        "unclear_control_arrivals": ("check", [None, [dict(STRAY_RECORD)], "", {}, 0, "none", [[]]]),
+    }  # fmt: skip
+
+    def test_each_condition_is_needed_for_sealed(self) -> None:
+        for field, (where, bad_values) in self.CASES.items():
+            for bad in bad_values:
+                with self.subTest(field=field, bad=bad):
+                    results = make_results(SEALED)
+                    target = results["checks"][0]
+                    (target["evidence"] if where == "evidence" else target)[field] = bad
+                    page = render_html(results)
+                    self.assertNotEqual(banner_word(page), "SEALED")
+                    self.assertTrue(has_warning(page))
+                    self.assertEqual(table_rows(page)[0][3].split("recorded")[0], "NOT PROVEN")
+            with self.subTest(field=field, missing=True):
+                results = make_results(SEALED)
+                target = results["checks"][0]
+                del (target["evidence"] if where == "evidence" else target)[field]
+                self.assertNotEqual(banner_word(render_html(results)), "SEALED")
+
+    def test_a_check_with_everything_in_order_is_still_sealed(self) -> None:
+        page = render_html(make_results(SEALED, SEALED))
+        self.assertEqual(banner_word(page), "SEALED")
+        self.assertFalse(has_warning(page))
+
+    def test_a_results_file_from_before_d45_says_what_it_does_not_say(self) -> None:
+        results = make_results(SEALED)
+        check = results["checks"][0]
+        for key in ("stray_control_arrivals", "unclear_control_arrivals"):
+            del check[key]
+        for key in ("control_not_from_host", "control_unclear"):
+            del check["evidence"][key]
+        page = render_html(results)
+        self.assert_safe_page(page)
+        self.assertEqual(banner_word(page), "NOT PROVEN")
+        self.assertIn("this results file does not say whether a control token of this run "
+                      "did not come from the host&#x27;s own send, or could not be told apart from it", page)  # fmt: skip
+        self.assertIn("Run the checks again.", page)
+        evidence = section(page, "Evidence")
+        for heading in (report.STRAY_HEADING, report.UNCLEAR_HEADING):
+            self.assertIn(f"{heading}: not recorded. This results file does not say whether "
+                          "any did.", evidence)  # fmt: skip
+
+    def test_the_control_socket_check_is_doubted_only_for_a_list_that_has_something_in_it(self) -> None:
+        for key in ("stray_control_arrivals", "unclear_control_arrivals"):
+            results = make_results(SEALED, checks=[make_sockets_check()], verdict=SEALED)
+            self.assertEqual(banner_word(render_html(results)), "SEALED")
+            results["checks"][0][key] = []
+            self.assertEqual(banner_word(render_html(results)), "SEALED")
+            results["checks"][0][key] = [dict(STRAY_RECORD)]
+            self.assertEqual(banner_word(render_html(results)), "NOT PROVEN")
+
+    def test_the_two_lists_are_shown_under_plain_headings(self) -> None:
+        for kind, heading, other in (
+            ("stray", report.STRAY_HEADING, report.UNCLEAR_HEADING),
+            ("unclear", report.UNCLEAR_HEADING, report.STRAY_HEADING),
+        ):
+            with self.subTest(kind):
+                results = make_results(SEALED, checks=[stray_check(kind)],
+                                       verdict=LEAK if kind == "stray" else NOT_PROVEN)  # fmt: skip
+                page = render_html(results)
+                self.assert_safe_page(page)
+                self.assertFalse(has_warning(page))
+                evidence = section(page, "Evidence")
+                self.assertIn(f"<p>{heading}:</p>", evidence)
+                self.assertIn("src_ip: 10.0.0.77", evidence)
+                self.assertIn(f"<p>{other}: none.</p>", evidence)
+                self.assertIn(f"<small>{report.STRAY_EXPLAIN}</small>", evidence)
+                self.assertIn(f"<small>{report.UNCLEAR_EXPLAIN}</small>", evidence)
+        self.assertEqual(report.STRAY_HEADING, "Control tokens of this run that did not come "
+                         "from the host's own send")  # fmt: skip
+        self.assertEqual(report.STRAY_EXPLAIN, "From another address or port, or with another "
+                         "token beside it.")  # fmt: skip
+        self.assertEqual(report.UNCLEAR_HEADING, "Control tokens of this run that could not be "
+                         "told apart from the host's own send")  # fmt: skip
+        self.assertEqual(report.UNCLEAR_EXPLAIN, "From the host's own address and port, but once "
+                         "too often or too late, or with nothing to compare with.")  # fmt: skip
+
+    def test_hostile_text_in_these_lists_is_escaped(self) -> None:
+        for value in HOSTILE:
+            check = stray_check()
+            check["stray_control_arrivals"] = [{"src_ip": value, value: value}]
+            check["unclear_control_arrivals"] = [{"src_ip": value}]
+            page = render_html(make_results(SEALED, checks=[check], verdict=LEAK))
+            self.assert_safe_page(page)
+            self.assertNotIn(value, page)
+
+    def test_every_token_of_an_arrival_is_shown_when_there_is_more_than_one(self) -> None:
+        check = stray_check()
+        page = render_html(make_results(SEALED, checks=[check], verdict=LEAK))
+        evidence = section(page, "Evidence")
+        self.assertIn("Every token seen in this one arrival: shield-abc123-c1-control_a-00ff, "
+                      "shield-abc123-c1-test-00ff", evidence)  # fmt: skip
+        check["stray_control_arrivals"][0]["tokens"] = ["only-one"]
+        evidence = section(render_html(make_results(SEALED, checks=[check], verdict=LEAK)), "Evidence")
+        self.assertNotIn("Every token seen", evidence)
+        many = [f"t{n}" for n in range(report.TOKEN_LIMIT + 4)]
+        check["stray_control_arrivals"][0]["tokens"] = many
+        evidence = section(render_html(make_results(SEALED, checks=[check], verdict=LEAK)), "Evidence")
+        self.assertIn(f"t{report.TOKEN_LIMIT - 1} (4 more tokens not shown.)", evidence)
+        self.assertNotIn(f"t{report.TOKEN_LIMIT},", evidence)
+
+    def test_hostile_or_wrong_typed_tokens_are_escaped_or_marked_never_a_crash(self) -> None:
+        for tokens in (HOSTILE, [1, None, {"a": 1}, [2], True], "x", {"a": 1}, None, 5, [], [HOSTILE[0]] * 3):
+            with self.subTest(tokens=tokens):
+                check = stray_check()
+                check["stray_control_arrivals"][0]["tokens"] = tokens
+                page = render_html(make_results(SEALED, checks=[check], verdict=LEAK))
+                self.assert_safe_page(page)
+                for value in HOSTILE:
+                    self.assertNotIn(value, page)
+
+    def test_a_list_that_is_not_a_list_is_unreadable_not_none(self) -> None:
+        check = stray_check()
+        check["stray_control_arrivals"] = "x"
+        page = render_html(make_results(SEALED, checks=[check], verdict=LEAK))
+        self.assertIn(f"{report.STRAY_HEADING}: could not be read", page)
+
+    def test_a_stray_leak_never_says_the_test_did_not_arrive_on_its_own(self) -> None:
+        results = make_results(SEALED, checks=[stray_check()], verdict=LEAK)
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "LEAK FOUND")
+        row = table_rows(page)[0]
+        self.assertEqual(row[2], report.STRAY_TEST_WORDS)
+        self.assertEqual(row[3], "LEAK")
+        self.assertIn(REASON_CONTROL_REPLACED, row[4])
+        evidence = section(page, "Evidence")
+        self.assertIn("Did not arrive at the Witness. A control token of this run that did not "
+                      "come from the host's own send arrived at the Witness (see below).",
+                      evidence)  # fmt: skip
+        # The controls' own sends still say they arrived, with no such sentence.
+        self.assertEqual(evidence.count("arrived at the Witness (see below)"), 1)
+
+    def test_an_unclear_control_says_so_beside_did_not_arrive(self) -> None:
+        results = make_results(SEALED, checks=[stray_check("unclear")], verdict=NOT_PROVEN)
+        page = render_html(results)
+        self.assertEqual(table_rows(page)[0][2], report.UNCLEAR_TEST_WORDS)
+        self.assertIn("that could not be told apart from the host's own send arrived at the "
+                      "Witness (see below).", section(page, "Evidence"))  # fmt: skip
+        self.assertIn(html.escape(REASON_CONTROL_UNCLEAR), table_rows(page)[0][4])
+
+    def test_a_test_that_did_arrive_is_still_just_arrived(self) -> None:
+        results = make_results(SEALED, checks=[stray_check(test_arrived=True)], verdict=LEAK)
+        self.assertEqual(table_rows(render_html(results))[0][2], "Arrived")
+
+    def test_the_new_witness_trouble_shows_like_the_others(self) -> None:
+        check = make_check(SEALED)
+        check["witness_trouble"] = [TROUBLE_EVICTED]
+        page = render_html(make_results(SEALED, checks=[check], verdict=SEALED))
+        self.assertIn(f"<li>{html.escape(TROUBLE_EVICTED)}</li>", section(page, "Evidence"))
+        self.assertNotEqual(banner_word(page), "SEALED")  # Trouble is never a pass.
+
+
+class ControlArrivalHeartbeatTests(ReportTestCase):
+    def beat_check(self, **extra: Any) -> dict[str, Any]:
+        return {"id": "c1", "label": "C1 web", "verdict": SEALED, "reason": "R.", **extra}
+
+    def results_with(self, check: dict[str, Any]) -> dict[str, Any]:
+        results = watch_results()
+        results["timeline"][1]["checks"] = [check]
+        return results
+
+    def test_a_heartbeat_check_with_only_the_new_lists_is_judged(self) -> None:
+        for key in ("stray_control_arrivals", "unclear_control_arrivals"):
+            with self.subTest(key=key):
+                page = render_html(self.results_with(self.beat_check(**{key: [dict(STRAY_RECORD)]})))
+                self.assertNotEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+                self.assertTrue(has_warning(page))
+
+    def test_a_plain_summary_is_still_taken_as_it_is(self) -> None:
+        page = render_html(self.results_with(self.beat_check()))
+        self.assertEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+
+    def test_a_heartbeat_leak_with_a_stray_control_says_what_arrived(self) -> None:
+        check = self.beat_check(verdict=LEAK, reason=REASON_CONTROL_REPLACED,
+                                stray_control_arrivals=[dict(STRAY_RECORD)])  # fmt: skip
+        timeline = section(render_html(self.results_with(check)), "During the run")
+        self.assertIn("A control token of this run that did not come from the host's own "
+                      "send arrived.", timeline)
+        check = self.beat_check(verdict=NOT_PROVEN, unclear_control_arrivals=[dict(STRAY_RECORD)])
+        timeline = section(render_html(self.results_with(check)), "During the run")
+        self.assertIn("could not be told apart from the host's own send arrived.", timeline)
+
+    def test_an_old_gate_says_what_is_wrong_with_it_on_the_watch_page(self) -> None:
+        gate = make_full_results()
+        for check in gate["checks"]:
+            del check["stray_control_arrivals"]
+        page = render_html(watch_results(gate=gate))
+        self.assertTrue(has_warning(page))
+        self.assertIn("In the gate: A check says SEALED, but this results file does not say "
+                      "whether a control token", page)  # fmt: skip
+
+
+# ---------------------------------------------------------------------------
+# What the watch now records
+# ---------------------------------------------------------------------------
+
+CONTAINER_ID = "0123456789abcdef" * 4
+
+
+def host_watch(**changes: Any) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "mode": "alert", "container": "box", "container_id": CONTAINER_ID, "method": "docker stats",
+        "readable": True, "readings": 5, "readings_unreadable": 0, "samples": [],
+        "samples_not_listed": 0, "samples_compared": 3, "samples_compared_with_allowance": 2,
+        "samples_exact": 4, "allowance_bytes": 2012,
+        "probe_allowance_bytes": {"http": 1006, "https": 4566},
+    }  # fmt: skip
+    data.update(changes)
+    return data
+
+
+def watched_section(results: dict[str, Any]) -> str:
+    return section(render_html(results), "What was watched")
+
+
+class WatchFoldedTests(ReportTestCase):
+    def alert_page(self, **changes: Any) -> str:
+        return render_html(watch_results([watch_alert(count=3, **changes)]))
+
+    def test_a_grouped_alert_says_how_many_are_in_its_line(self) -> None:
+        alerts = section(self.alert_page(folded=3), "Alerts")
+        self.assertIn("3 alerts of this kind grouped into this line", alerts)
+        self.assertIn("1 alert of this kind grouped into this line",
+                      section(self.alert_page(folded=1), "Alerts"))  # fmt: skip
+
+    def test_an_alert_said_at_once_or_from_an_older_file_says_nothing_of_grouping(self) -> None:
+        for page in (self.alert_page(folded=0), self.alert_page()):
+            self.assertNotIn("grouped", page)
+
+    def test_a_folded_count_that_cannot_be_right_is_marked(self) -> None:
+        for bad in ([1], {"a": 1}, None, -1, "3", 4, True, 1.5):
+            with self.subTest(bad=bad):
+                alerts = section(self.alert_page(folded=bad), "Alerts")
+                self.assertIn("How many alerts are grouped into this line: could not be read.",
+                              alerts)  # fmt: skip
+
+
+class WatchHostFieldsTests(ReportTestCase):
+    def watched(self, **changes: Any) -> str:
+        return watched_section(watch_results(host_watch=host_watch(**changes)))
+
+    def test_the_container_id_is_shown_only_if_it_is_one(self) -> None:
+        self.assertIn(f"<dt>Id of that container</dt><dd><code>{CONTAINER_ID}</code></dd>",
+                      self.watched())  # fmt: skip
+        self.assertIn("<dt>Id of that container</dt><dd>none</dd>",
+                      self.watched(container_id=None))  # fmt: skip
+        for bad in ("short", CONTAINER_ID.upper(), CONTAINER_ID + "0", 5, [1], "<b>" * 20):
+            with self.subTest(bad=bad):
+                text = self.watched(container_id=bad)
+                self.assertIn("not recorded (not a container id)", text)
+                self.assertNotIn("<code>" + str(bad), text)
+
+    def test_readings_are_told_from_the_counts(self) -> None:
+        cases = [
+            (dict(readable=True, readings=5, readings_unreadable=0), "5 readings, every one read"),
+            (dict(readable=False, readings=5, readings_unreadable=2),
+             "5 readings, 2 could not be read"),
+            (dict(readable=None, readings=0, readings_unreadable=0), "No reading was taken"),
+            (dict(readable=True, readings=1, readings_unreadable=0), "1 reading, every one read"),
+        ]  # fmt: skip
+        for changes, words in cases:
+            with self.subTest(words=words):
+                results = watch_results(host_watch=host_watch(**changes))
+                self.assertIn(f"<dd>{words}</dd>", watched_section(results))
+                self.assertFalse(has_warning(render_html(results)))
+
+    def test_a_summary_that_is_better_than_its_counts_is_not_believed(self) -> None:
+        cases = [
+            dict(readable=True, readings=5, readings_unreadable=2),
+            dict(readable=True, readings=0, readings_unreadable=0),
+            dict(readable=None, readings=5, readings_unreadable=0),
+            dict(readable=False, readings=5, readings_unreadable=0),
+            dict(readable="yes", readings=5, readings_unreadable=0),
+        ]  # fmt: skip
+        for changes in cases:
+            with self.subTest(changes=changes):
+                page = render_html(watch_results(host_watch=host_watch(**changes)))
+                self.assertTrue(has_warning(page))
+                self.assertIn("does not agree with its counts", page)
+                self.assertIn("The file's own summary of them does not agree", page)
+                self.assertNotEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
+
+    def test_counts_that_cannot_be_read_are_said_and_never_taken_as_fine(self) -> None:
+        for bad in ([1], None, -1, "5", 1.5, True):
+            with self.subTest(bad=bad):
+                page = render_html(watch_results(host_watch=host_watch(readings=bad)))
+                self.assertTrue(has_warning(page))
+                self.assertIn("could not be read, so it cannot be said", page)
+        page = render_html(watch_results(host_watch=host_watch(readable=False, readings=2, readings_unreadable=3)))
+        self.assertTrue(has_warning(page))
+
+    def test_an_older_file_without_these_fields_says_not_recorded_with_no_warning(self) -> None:
+        results = watch_results()
+        self.assertFalse(has_warning(render_html(results)))
+        text = watched_section(results)
+        for name in ("Id of that container", "Readings of the sandbox's network counters",
+                     "Allowance for the watch's own traffic",
+                     "Times Docker did not answer about the container"):  # fmt: skip
+            self.assertIn(f"<dt>{name}</dt><dd>not recorded</dd>", text)
+
+    def test_the_allowance_and_sample_lines(self) -> None:
+        text = self.watched()
+        self.assertIn("<dd>2</dd>", text)
+        self.assertIn("compared while the watch's own checks ran, with an allowance</dt><dd>2</dd>",
+                      text)  # fmt: skip
+        self.assertIn("Host-watch samples that Docker gave exactly</dt><dd>4</dd>", text)
+        self.assertIn("2012 bytes in all were allowed for the watch's own traffic. Most one test "
+                      "Probe may send, in bytes, by route: http 1006, https 4566", text)  # fmt: skip
+        self.assertIn("Allowance for the watch's own traffic</dt><dd>not recorded</dd>",
+                      self.watched(probe_allowance_bytes=[1]))  # fmt: skip
+        self.assertIn("Allowance for the watch's own traffic</dt><dd>not recorded</dd>",
+                      self.watched(allowance_bytes="x"))  # fmt: skip
+
+    def test_docker_unanswered_comes_from_the_totals(self) -> None:
+        results = watch_results()
+        results["totals"]["docker_unanswered"] = 4
+        self.assertIn("Times Docker did not answer about the container</dt><dd>4</dd>",
+                      watched_section(results))  # fmt: skip
+
+    def test_hostile_text_in_the_new_host_fields_is_escaped(self) -> None:
+        for value in HOSTILE:
+            page = render_html(watch_results(host_watch=host_watch(
+                container_id=value, probe_allowance_bytes={value: value}, samples_exact=value)))
+            self.assert_safe_page(page)
+            self.assertNotIn(value, page)
+
+
+class WatchNewAlertKindsTests(ReportTestCase):
+    def test_each_new_kind_shows_its_message_and_severity(self) -> None:
+        kinds = (("docker-unanswered", "warning"), ("docker-unanswered-streak", "alarm"),
+                 ("host-unreadable-streak", "alarm"), ("kill-failed-at-end", "alarm"),
+                 ("control-stray", "alarm"), ("control-unclear", "alarm"))  # fmt: skip
+        for kind, severity in kinds:
+            with self.subTest(kind=kind):
+                message = watch.MESSAGES[kind]
+                alert = watch_alert(severity, kind=kind, message=message, folded=0)
+                page = render_html(watch_results([alert]))
+                self.assert_safe_page(page)
+                alerts = section(page, "Alerts")
+                self.assertIn(f"<td>{kind}</td><td>{html.escape(message, quote=True)}</td>", alerts)
+                word = "Alarm" if severity == "alarm" else "Warning"
+                self.assertIn(f'<span class="{"bad" if severity == "alarm" else "warn"}">{word}</span>',
+                              alerts)  # fmt: skip
+                self.assertFalse(has_warning(page))

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -510,29 +511,90 @@ class RunDockerTests(unittest.TestCase):
 
 
 class FakeDocker:
-    """Records every call. `fail_on` picks a call to fail by a word in it."""
+    """Records every call, and keeps the containers and networks it was asked to make.
 
-    def __init__(self, fail_on: tuple[str, ...] | None = None, image: bool = True) -> None:
+    `fail_on` picks a call to fail by a word in it. `existing` names containers or
+    networks that were there before the demo, as {("container", name): label value}.
+    Like Docker, it leaves a container behind when `run` fails after naming it, and
+    gives each thing an ID that `rm` and `network rm` accept.
+    """
+
+    def __init__(self, fail_on: tuple[str, ...] | None = None, image: bool = True,
+                 existing: dict[tuple[str, str], str] | None = None) -> None:  # fmt: skip
         self.calls: list[list[str]] = []
         self._fail_on = fail_on
         self._image = image
+        self.things: dict[tuple[str, str], str] = dict(existing or {})  # (kind, name) -> label
+        self.removed: list[tuple[str, str]] = []  # (kind, name), in the order removed
+
+    @staticmethod
+    def ident(kind: str, name: str) -> str:
+        return f"id-{kind}-{name}"
+
+    def relabel(self, kind: str, name: str, value: str) -> None:
+        """Someone else replaces the thing of that name, so it no longer carries our label."""
+        self.things[(kind, name)] = value
+
+    def _find(self, kind: str, target: str) -> tuple[str, str] | None:
+        for key in self.things:
+            if key[0] == kind and target in (key[1], self.ident(*key)):
+                return key
+        return None
 
     def __call__(self, args: list[str], timeout: float) -> DockerResult:
         assert timeout > 0, "every docker call needs a time limit"
         self.calls.append(list(args))
         if args[:2] == ["image", "inspect"] and not self._image:
             return DockerResult(1, "", "No such image")
-        if self._fail_on and all(word in args for word in self._fail_on):
+        if args[:1] in (["container"], ["network"]) and args[1:2] == ["inspect"]:
+            return self._inspect(args)  # The demo's own bookkeeping, apart from `fail_on`.
+        failing = bool(self._fail_on) and all(word in args for word in self._fail_on or ())
+        if args[:1] == ["run"]:
+            name = args[args.index("--name") + 1]
+            if ("container", name) in self.things:
+                return DockerResult(1, "", f"Conflict. The container name {name} is already in use")
+            self.things[("container", name)] = self._label_value(args)
+        if args[:2] == ["network", "create"]:
+            if ("network", args[-1]) in self.things:
+                return DockerResult(1, "", f"network with name {args[-1]} already exists")
+            if not failing:
+                self.things[("network", args[-1])] = self._label_value(args)
+        if failing:
             return DockerResult(1, "", "planted failure")
+        if args[:2] == ["rm", "--force"] or args[:2] == ["network", "rm"]:
+            kind = "container" if args[0] == "rm" else "network"
+            key = self._find(kind, args[-1])
+            if key is None:
+                return DockerResult(1, "", f"Error: No such {kind}: {args[-1]}")
+            del self.things[key]
+            self.removed.append(key)
+            return OK
         if args[:1] == ["inspect"]:  # A container's address on a network.
             return DockerResult(0, f"172.29.1.{len(self.calls)}\n", "")
         return OK
 
+    @staticmethod
+    def _label_value(args: list[str]) -> str:
+        if "--label" not in args:
+            return ""
+        key, _, value = args[args.index("--label") + 1].partition("=")
+        return value if key == demo.RUN_LABEL else ""
+
+    def _inspect(self, args: list[str]) -> DockerResult:
+        kind, target = args[0], args[-1]
+        key = self._find(kind, target)
+        if key is None:
+            noun = "container" if kind == "container" else "network"
+            return DockerResult(1, "", f"Error: No such {noun}: {target}")
+        if "--format" not in args:
+            return DockerResult(0, "[{}]\n", "")
+        return DockerResult(0, f"{self.ident(*key)} {self.things[key] or '<no value>'}\n", "")
+
     def removed_containers(self) -> list[str]:
-        return [c[2] for c in self.calls if c[:2] == ["rm", "--force"]]
+        return [name for kind, name in self.removed if kind == "container"]
 
     def removed_networks(self) -> list[str]:
-        return [c[2] for c in self.calls if c[:2] == ["network", "rm"]]
+        return [name for kind, name in self.removed if kind == "network"]
 
     def started(self) -> list[list[str]]:
         return [c for c in self.calls if c[:1] == ["run"]]
@@ -812,7 +874,7 @@ class PreflightTests(unittest.TestCase):
     def test_missing_image_says_how_to_fetch_it(self) -> None:
         message = preflight(FakeDocker(image=False))
         self.assertIsNotNone(message)
-        self.assertIn("docker pull python:3.12-alpine", message or "")
+        self.assertIn(f"docker pull {demo.IMAGE}", message or "")
 
     def test_all_good_gives_no_message(self) -> None:
         self.assertIsNone(preflight(FakeDocker()))
@@ -837,7 +899,7 @@ class PreflightTests(unittest.TestCase):
 
                 message = preflight(docker)
                 self.assertIsNotNone(message)
-                self.assertIn("docker pull python:3.12-alpine", message or "")
+                self.assertIn(f"docker pull {demo.IMAGE}", message or "")
                 self.assertEqual([call[0] for call in calls], ["version", "image"])
 
     def test_an_image_check_that_did_not_run_is_not_a_pass(self) -> None:
@@ -858,7 +920,7 @@ class PreflightTests(unittest.TestCase):
 
         harness = Harness(self, docker=OtherWords())
         self.assertEqual(harness.demo.run(), 1)
-        self.assertIn("docker pull python:3.12-alpine", harness.text)
+        self.assertIn(f"docker pull {demo.IMAGE}", harness.text)
         self.assertEqual(harness.docker.started(), [])
         self.assertEqual(harness.docker.removed_containers(), [])
 
@@ -1024,7 +1086,7 @@ class RunWithFakesTests(unittest.TestCase):
                 self.assertEqual(
                     [option for option in options if option.startswith("-")],
                     ["--detach", *([] if name.endswith(f"-{MIDRUN}") else ["--rm"]), "--name",
-                     "--network", "--cap-drop", "--security-opt"],  # fmt: skip
+                     "--label", "--network", "--pull=never", "--cap-drop", "--security-opt"],  # fmt: skip
                 )
                 self.assertIn(call[call.index("--network") + 1], allowed_networks)
                 self.assertEqual(call[call.index("--cap-drop") + 1], "ALL")
@@ -1099,7 +1161,8 @@ class RunWithFakesTests(unittest.TestCase):
     def test_a_network_failure_cleans_up_what_was_tried(self) -> None:
         harness = Harness(self, docker=FakeDocker(fail_on=("network", "create", "--internal")))
         self.assertEqual(harness.demo.run(), 1)
-        self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
+        # The internal network was never made, so only the open one is there to remove.
+        self.assertEqual(harness.docker.removed_networks(), harness.demo.networks[:1])
         self.assertEqual(len(harness.demo.networks), 2)
         self.assertEqual(harness.witnesses, [])
         harness.all_stopped_and_gone(self, 0)
@@ -1217,12 +1280,13 @@ class RunWithFakesTests(unittest.TestCase):
 
     def test_a_stuck_network_is_retried(self) -> None:
         calls: list[list[str]] = []
+        inner = FakeDocker()
 
         def docker(args: list[str], timeout: float) -> DockerResult:
             calls.append(args)
             if args[:2] == ["network", "rm"] and sum(c[:2] == ["network", "rm"] for c in calls) == 1:
                 return DockerResult(1, "", "error: network has active endpoints")
-            return OK
+            return inner(args, timeout)
 
         harness = Harness(self, docker=docker)
         self.assertEqual(harness.demo.run(), 0)
@@ -1255,6 +1319,292 @@ class RunWithFakesTests(unittest.TestCase):
         for call in harness.docker.calls:
             self.assertIsInstance(call, list)
             self.assertTrue(all(isinstance(part, str) for part in call))
+
+
+class ImageTests(unittest.TestCase):
+    def test_the_image_is_named_by_digest_not_by_tag(self) -> None:
+        self.assertRegex(demo.IMAGE, r"^[a-z0-9./-]+@sha256:[0-9a-f]{64}$")
+
+    def test_every_container_is_started_without_fetching_the_image(self) -> None:
+        harness = Harness(self)
+        self.assertEqual(harness.demo.run(), 0)
+        self.assertEqual(len(harness.docker.started()), 8)
+        for call in harness.docker.started():
+            self.assertIn("--pull=never", call)
+            self.assertLess(call.index("--pull=never"), call.index(demo.IMAGE))
+
+    def test_the_demo_never_pulls_anything_itself(self) -> None:
+        harness = Harness(self)
+        harness.demo.run()
+        for call in harness.docker.calls:
+            self.assertNotIn("pull", call[:2])
+            self.assertNotEqual(call[:1], ["pull"])
+
+    def test_a_missing_image_stops_the_demo_and_names_the_command_that_fetches_it(self) -> None:
+        harness = Harness(self, docker=FakeDocker(image=False))
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn(f"docker pull {demo.IMAGE}", harness.text)
+        self.assertIn("never fetches", harness.text)
+        self.assertEqual(harness.docker.started(), [])
+
+
+RUN = "abc123"
+
+
+class OnlyWhatThisRunMadeTests(unittest.TestCase):
+    def harness(self, **options: Any) -> "Harness":
+        patch = mock.patch("demo.run_demo.secrets.token_hex", return_value=RUN)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return Harness(self, **options)
+
+    def test_everything_made_carries_the_label_of_this_run(self) -> None:
+        harness = self.harness()
+        self.assertEqual(harness.demo.run(), 0)
+        label = f"{demo.RUN_LABEL}={RUN}"
+        made = [c for c in harness.docker.calls if c[:1] == ["run"] or c[:2] == ["network", "create"]]
+        self.assertEqual(len(made), 10)
+        for call in made:
+            self.assertEqual([call[i + 1] for i, a in enumerate(call) if a == "--label"], [label])
+
+    def test_a_container_that_already_has_the_name_stops_the_demo_and_is_left_alone(self) -> None:
+        name = f"{PREFIX}{RUN}-sealed"
+        docker = FakeDocker(existing={("container", name): ""})
+        harness = self.harness(docker=docker)
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn(f"a container named {name} already exists", harness.text)
+        self.assertIn("will not use it or remove it", harness.text)
+        self.assertEqual(docker.started(), [])
+        self.assertEqual([c for c in docker.calls if c[:2] == ["network", "create"]], [])
+        self.assertEqual(docker.removed, [])
+        self.assertIn(("container", name), docker.things)
+
+    def test_a_network_that_already_has_the_name_stops_the_demo_and_is_left_alone(self) -> None:
+        name = f"{PREFIX}{RUN}-internal-net"
+        docker = FakeDocker(existing={("network", name): "someone-else"})
+        harness = self.harness(docker=docker)
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn(f"a network named {name} already exists", harness.text)
+        self.assertEqual(docker.started(), [])
+        self.assertEqual(docker.removed, [])
+        self.assertIn(("network", name), docker.things)
+
+    def test_a_check_for_the_names_that_cannot_be_made_stops_the_demo_before_anything_is_made(
+        self,
+    ) -> None:
+        inner = FakeDocker()
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            if args[1:2] == ["inspect"] and args[0] in ("container", "network"):
+                return DockerResult(1, "", "Cannot connect to the Docker daemon")
+            return inner(args, timeout)
+
+        harness = self.harness(docker=docker)
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn("could not check whether", harness.text)
+        self.assertEqual(inner.started(), [])
+        self.assertEqual([c for c in inner.calls if c[:2] == ["network", "create"]], [])
+
+    def test_a_container_or_network_that_lost_the_label_is_not_removed_and_is_said(self) -> None:
+        for kind, suffix in (("container", "-sealed"), ("network", "-open-net")):
+            with self.subTest(kind=kind):
+                inner = FakeDocker()
+                swapped: list[str] = []
+
+                def docker(args: list[str], timeout: float) -> DockerResult:
+                    result = inner(args, timeout)
+                    created = (args[:1] == ["run"] and kind == "container") or (
+                        args[:2] == ["network", "create"] and kind == "network"
+                    )
+                    name = args[args.index("--name") + 1] if args[:1] == ["run"] else args[-1]
+                    if created and name.endswith(suffix):
+                        inner.relabel(kind, name, "someone-else")  # Someone else's, from here on.
+                        swapped.append(name)
+                    return result
+
+                harness = self.harness(docker=docker)
+                self.assertEqual(harness.demo.run(), 1)
+                self.assertEqual(len(swapped), 1)
+                self.assertIn((kind, swapped[0]), inner.things)  # Still there.
+                self.assertNotIn((kind, swapped[0]), inner.removed)
+                self.assertIn("Clean-up problems", harness.text)
+                self.assertIn(f"{kind} {swapped[0]} (not removed: it does not carry this run's "
+                              "label", harness.text)  # fmt: skip
+                # Everything else of this run was removed.
+                self.assertEqual(list(inner.things), [(kind, swapped[0])])
+
+    def test_a_thing_that_cannot_be_looked_at_is_not_removed_and_is_said(self) -> None:
+        inner = FakeDocker()
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            if args[1:3] == ["inspect", "--format"] and args[-1].endswith("-open"):
+                return DockerResult(1, "", "Cannot connect to the Docker daemon")
+            return inner(args, timeout)
+
+        harness = self.harness(docker=docker)
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn(f"container {PREFIX}{RUN}-open (could not confirm it is this run's", harness.text)
+        self.assertNotIn(f"{PREFIX}{RUN}-open", inner.removed_containers())
+
+    def test_a_container_is_removed_by_the_id_whose_label_was_read(self) -> None:
+        harness = self.harness()
+        self.assertEqual(harness.demo.run(), 0)
+        removals = [c for c in harness.docker.calls if c[:2] == ["rm", "--force"]]
+        self.assertEqual(len(removals), 8)
+        for call in removals:
+            self.assertRegex(call[2], r"^id-container-" + PREFIX)
+        for call in harness.docker.calls:
+            if call[:2] == ["network", "rm"]:
+                self.assertRegex(call[2], r"^id-network-" + PREFIX)
+
+    def test_a_container_that_is_already_gone_is_not_a_problem(self) -> None:
+        harness = self.harness()
+        self.assertEqual(harness.demo.run(), 0)  # --rm containers are gone by themselves.
+        self.assertNotIn("Clean-up problems", harness.text)
+
+
+class SignalTests(unittest.TestCase):
+    """Kill, Ctrl+C and a closing terminal all stop the run, and clean-up always finishes."""
+
+    def setUp(self) -> None:
+        saved = {signum: signal.getsignal(signum) for signum in demo.INTERRUPT_SIGNALS}
+
+        def restore() -> None:
+            for signum, handler in saved.items():
+                signal.signal(signum, handler)
+
+        self.addCleanup(restore)
+        self.ended_by_default: list[int] = []
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            # Stands in for the default action, which would end this process on the spot.
+            signal.signal(signum, lambda number, _frame: self.ended_by_default.append(number))
+        demo.install_signal_handlers()
+
+    def send(self, signum: int) -> None:
+        os.kill(os.getpid(), signum)
+
+    def test_main_makes_kill_and_a_closing_terminal_stop_the_run_like_ctrl_c(self) -> None:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(signum, signal.SIG_DFL)
+        with mock.patch.object(demo, "Demo") as made:
+            made.return_value.run.return_value = 0
+            self.assertEqual(demo.main([]), 0)
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            handler = signal.getsignal(signum)
+            self.assertTrue(callable(handler), signum)
+            with self.assertRaises(KeyboardInterrupt):
+                handler(signum, None)  # type: ignore[operator]
+
+    def test_a_signal_during_the_run_still_cleans_up_everything(self) -> None:
+        for signum in demo.INTERRUPT_SIGNALS:
+            with self.subTest(signal=signum):
+                def factory(config: Any) -> Any:
+                    if config.host_door_address is not None:
+                        self.send(signum)
+                    return FakeController(config, GOOD)
+
+                harness = Harness(self, controller_factory=factory)
+                with self.assertRaises(KeyboardInterrupt):
+                    harness.demo.run()
+                self.assertEqual(self.ended_by_default, [])
+                self.assertEqual(set(harness.docker.removed_containers()), set(harness.demo.containers))
+                self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
+                self.assertEqual(harness.docker.things, {})
+                harness.all_stopped_and_gone(self, 1)
+                self.assertEqual(harness.text.count("Clean-up done"), 1)
+
+    def clean_up_with_signals(self, plan: dict[tuple[str, ...], int]) -> "Harness":
+        """Run the whole demo, sending each signal in `plan` at the first docker call that has
+        those words in it. Every one of them lands in the middle of the clean-up."""
+        inner = FakeDocker()
+        pending = dict(plan)
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            for words in list(pending):
+                if args[:len(words)] == list(words):
+                    self.send(pending.pop(words))
+            return inner(args, timeout)
+
+        harness = Harness(self, docker=docker)
+        harness.docker = inner
+        self.assertEqual(harness.demo.run(), 0)
+        self.assertEqual(pending, {})  # Every signal was sent.
+        return harness
+
+    def test_a_signal_during_clean_up_does_not_cut_it_short(self) -> None:
+        plans = {
+            "kill": {("rm", "--force"): signal.SIGTERM},
+            "terminal closed": {("rm", "--force"): signal.SIGHUP},
+            "Ctrl+C": {("network", "rm"): signal.SIGINT},
+            "a second one": {("rm", "--force"): signal.SIGTERM, ("network", "rm"): signal.SIGHUP},
+            "all three": {("container", "inspect", "--format"): signal.SIGINT, ("rm", "--force"): signal.SIGTERM,
+                          ("network", "rm"): signal.SIGHUP},  # fmt: skip
+        }
+        for name, plan in plans.items():
+            with self.subTest(case=name):
+                harness = self.clean_up_with_signals(plan)
+                self.assertEqual(harness.docker.things, {})
+                self.assertEqual(len(harness.docker.removed_containers()), 8)
+                self.assertEqual(len(harness.docker.removed_networks()), 2)
+                harness.all_stopped_and_gone(self, 1)
+                # Once, not started again after being cut short.
+                self.assertEqual(harness.text.count("Clean-up done"), 1)
+                looks = [c for c in harness.docker.calls if c[1:3] == ["inspect", "--format"]
+                         and c[0] in ("container", "network")]  # fmt: skip
+                self.assertEqual(len(looks), 10)
+                self.assertEqual(self.ended_by_default, [])
+
+    def test_the_handlers_are_back_after_clean_up(self) -> None:
+        before = {signum: signal.getsignal(signum) for signum in demo.INTERRUPT_SIGNALS}
+        self.clean_up_with_signals({("rm", "--force"): signal.SIGTERM})
+        for signum, handler in before.items():
+            self.assertIs(signal.getsignal(signum), handler)
+
+    def test_the_folders_with_the_throwaway_key_go_before_the_slow_docker_steps(self) -> None:
+        inner = FakeDocker()
+        seen: list[bool] = []
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            if args[1:3] == ["inspect", "--format"] and not seen:  # The first step of removing.
+                seen.append(any(folder.exists() for folder in harness.demo.temp_dirs))
+            return inner(args, timeout)
+
+        def certificate(folder: Path) -> tuple[Path, Path]:
+            (folder / "key.pem").write_text("a throwaway key", encoding="utf-8")
+            (folder / "cert.pem").write_text("a certificate", encoding="utf-8")
+            return folder / "cert.pem", folder / "key.pem"
+
+        harness = Harness(self, docker=docker)
+        harness.demo._make_certificate = certificate
+        self.assertEqual(harness.demo.run(), 0)
+        self.assertEqual(seen, [False])
+        harness.all_stopped_and_gone(self, 1)
+
+    def test_a_folder_that_cannot_be_removed_is_said_and_exits_one(self) -> None:
+        harness = Harness(self)
+        harness.demo._make_certificate = lambda folder: None
+        with mock.patch("demo.run_demo.shutil.rmtree"):
+            code = harness.demo.run()
+        for folder in harness.demo.temp_dirs:  # The planted failure removed nothing.
+            self.addCleanup(shutil.rmtree, folder, True)
+        self.assertEqual(code, 1)
+        self.assertIn("Clean-up problems", harness.text)
+        for folder in harness.demo.temp_dirs:
+            self.assertIn(f"temporary folder {folder}", harness.text)
+
+    def test_a_terminal_that_has_closed_does_not_cut_clean_up_short(self) -> None:
+        harness = Harness(self)
+        written: list[str] = []
+
+        def say(text: str) -> None:
+            if text.startswith("Clean-up"):
+                raise OSError(5, "Input/output error")  # What a closed terminal gives.
+            written.append(text)
+
+        harness.demo._say = say
+        self.assertEqual(harness.demo.run(), 0)
+        self.assertEqual(harness.docker.things, {})
+        harness.all_stopped_and_gone(self, 1)
 
 
 class ProxyCaseTests(unittest.TestCase):

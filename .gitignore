@@ -37,6 +37,23 @@ coverage.xml
 .env
 .env.*
 
+# Keys and secrets
+# Private keys, certificate and key stores, and anything named for a secret. The tests make
+# their own throwaway key (cert.pem and key.pem) in a temporary folder, never in this tree.
+*.key
+*.pem
+*.p12
+*.pfx
+*.p8
+*.ppk
+*.jks
+*.keystore
+*secret*
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+
 # OS junk files
 .DS_Store
 Thumbs.db

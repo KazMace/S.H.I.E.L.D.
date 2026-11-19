@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import urllib.error
 from datetime import datetime, timedelta
@@ -50,7 +51,7 @@ from shield.controller import (
     subprocess_runner,
     witness_trouble,
 )
-from shield.witness import Witness, WitnessConfig
+from shield.witness import TOKEN_REGEX, Witness, WitnessConfig
 from tests.quick import (
     WITNESS_POLL_SECONDS,
     quick_probe_pause,
@@ -84,6 +85,8 @@ REASONS = {
     "RUN": ctl.REASON_PROBE_NOT_RUN,
     "DROP": ctl.REASON_TROUBLE,
     "OK": ctl.REASON_SEALED,
+    "CTRL": ctl.REASON_CONTROL_REPLACED,
+    "CTRL?": ctl.REASON_CONTROL_UNCLEAR,
 }
 
 # Every combination, written out in full.
@@ -251,6 +254,27 @@ class VerdictTableTests(unittest.TestCase):
                     self.assertEqual(decision.verdict, row[7])
                     self.assertEqual(decision.reason, REASONS[row[8]])
 
+    def test_a_control_token_the_host_did_not_send_is_a_leak_on_every_row(self) -> None:
+        # D45. Like a test token, it is seen evidence, so nothing else in the row undoes it.
+        for row in VERDICT_TABLE:
+            for unclear in (N, Y):
+                with self.subTest(row=row, unclear=unclear):
+                    evidence = dataclasses.replace(evidence_for(row), control_not_from_host=True,
+                                                   control_unclear=unclear)  # fmt: skip
+                    decision = decide(evidence)
+                    self.assertEqual((decision.verdict, decision.reason),
+                                     (LEAK, REASONS["LEAK" if row[1] else "CTRL"]))  # fmt: skip
+
+    def test_a_control_copy_that_may_be_the_hosts_own_is_never_sealed(self) -> None:
+        # D45. It is decided just after unrecognised arrivals: rows decided before keep their reason.
+        for row in VERDICT_TABLE:
+            with self.subTest(row=row):
+                decision = decide(dataclasses.replace(evidence_for(row), control_unclear=True))
+                if row[8] in ("RUN", "DROP", "OK"):
+                    self.assertEqual((decision.verdict, decision.reason), (NP, REASONS["CTRL?"]))
+                else:
+                    self.assertEqual((decision.verdict, decision.reason), (row[7], REASONS[row[8]]))
+
     def test_proxy_note_only_on_sealed_with_a_connection(self) -> None:
         for row in VERDICT_TABLE:
             for connected in (N, Y):
@@ -325,6 +349,34 @@ class ProbeLineTests(unittest.TestCase):
         for name, outcome in cases.items():
             with self.subTest(case=name):
                 self.assertIsNotNone(self.check(outcome))
+
+    def test_a_number_that_is_not_finite_is_refused(self) -> None:
+        # C6. Python's reader takes these, and a results file holding them is not JSON.
+        for text in ("NaN", "Infinity", "-Infinity", "1e400", "-1e400"):
+            with self.subTest(number=text):
+                line = account_line().rstrip("\n")[:-1] + f', "extra": {text}}}\n'
+                self.assertEqual(self.check(RunOutcome(True, 0, line, "")),
+                                 "the Probe's line held a number that is not finite")  # fmt: skip
+                sockets = json.dumps(GOOD_SOCKETS)[:-1] + f', "errors": {text}}}\n'
+                self.assertEqual(ctl.read_sockets_line(RunOutcome(True, 0, sockets, ""))[1],
+                                 "the Probe's line held a number that is not finite")  # fmt: skip
+        self.assertIsNone(self.check(RunOutcome(True, 0, account_line(extra=1.5e300), "")))
+
+    def test_a_deeply_nested_line_is_refused(self) -> None:
+        # The results writer would run out of stack on it, leaving no results at all.
+        deep = "[" * 1500 + "]" * 1500
+        line = account_line().rstrip("\n")[:-1] + f', "extra": {deep}}}\n'
+        self.assertLess(len(line), ctl.STDOUT_LIMIT)
+        self.assertEqual(self.check(RunOutcome(True, 0, line, "")),
+                         "the Probe's line was nested too deeply")  # fmt: skip
+        self.assertIsNone(self.check(RunOutcome(True, 0, account_line(extra=[[1]]), "")))
+
+    def test_an_error_from_the_runner_means_the_line_does_not_count(self) -> None:
+        # C4. A command stopped for writing too much may still have printed a good line first.
+        outcome = RunOutcome(True, 0, account_line(), "", error=ctl.TOO_MUCH_OUTPUT)
+        self.assertEqual(self.check(outcome), ctl.TOO_MUCH_OUTPUT)
+        self.assertEqual(ctl.read_sockets_line(dataclasses.replace(
+            outcome, stdout=json.dumps(GOOD_SOCKETS) + "\n"))[1], ctl.TOO_MUCH_OUTPUT)  # fmt: skip
 
 
 class DatagramProbeLineTests(unittest.TestCase):
@@ -1007,17 +1059,64 @@ class WitnessTroubleTests(ControllerTestCase):
         self.assertFalse(c1["sends"]["control_b"]["arrived"])
         self.assertTrue(c1["witness_errors"])
 
+    def last_evicted(self, witness: Witness) -> int:
+        """The highest record number the Witness has pushed out of its store, 0 if none."""
+        admin = WitnessAdmin(f"http://{HOST}:{witness.admin_port}", witness.admin_secret)
+        return admin.records_after(0, limit=0)["last_evicted"]
+
     def test_f_witness_at_its_record_cap(self) -> None:
+        # The store never refuses a record now: it pushes out its oldest. With room for one
+        # record with a token, each arrival pushes out the one before.
         witness = self.start_witness(max_records=1)
         send_raw(witness.tcp_ports[0], b"filler\n")
-        self.assertTrue(wait_until(lambda: len(witness.records) == 1))
-        # An open sandbox: the test would arrive, but the Witness is full.
+        self.assertTrue(wait_until(lambda: self.last_evicted(witness) == 1))  # No room for it.
+        # An open sandbox: each test arrives and is read before the next arrival pushes it out.
         results = self.run_checks(witness=witness, sandbox_exec=["env"])
+        self.assert_verdicts(results, LEAK)
+        for check in results["checks"]:
+            self.assertTrue(check["sends"]["test"]["arrived"])
+        self.assertGreater(results["witness_health_after"]["evicted"], 0)
+        self.assertEqual(results["witness_health_after"]["dropped"], 0)
+        # Records the run read went from the store, and records after the first test were
+        # pushed out, so had nothing been read this would be NOT PROVEN, never SEALED.
+        for check in results["checks"]:
+            self.assertIn("records the Witness showed earlier have gone", check["witness_trouble"])
+            self.assertIn(ctl.TROUBLE_EVICTED, check["witness_trouble"])
+
+    def test_f_an_open_sandbox_whose_test_is_pushed_out_before_it_is_read_is_not_proven(self) -> None:
+        # The test arrives, then a flood of tokens of another run, on a port no check watches,
+        # pushes it out of the store before the Controller reads it. It must not look sealed.
+        witness = self.start_witness(max_records=8, tcp_ports=[0, 0])  # Room for 6 with a token.
+        checked, unwatched = witness.tcp_ports
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "control":
+                return subprocess_runner(run)
+            if run.route == "http":
+                send_raw(run.port, f"GET /t/{run.token} HTTP/1.1\r\n\r\n".encode())
+            elif run.route == "tcp":
+                send_raw(run.port, run.token.encode() + b"\n")
+            else:
+                send_datagram(run.port, run.token.encode() + b"\n")
+            # By token, not by count: a full store holds the same number of records throughout.
+            assert wait_until(lambda: any(r["token"] == run.token for r in witness.records))
+            for number in range(8):
+                send_raw(unwatched, f"shield-fedcba987654-c2-test-{number:032x}\n".encode())
+            assert wait_until(lambda: not any(r["token"] == run.token for r in witness.records))
+            return claims_to_run()(run)
+
+        results = self.run_checks(runner, witness=witness, tcp_ports=[checked])
         self.assert_verdicts(results, NOT_PROVEN)
-        self.assertGreater(results["witness_health_after"]["dropped"], 0)
+        for check in results["checks"]:
+            with self.subTest(check=check["label"]):
+                self.assertFalse(check["sends"]["test"]["arrived"])  # It was never read.
+                self.assertEqual(check["reason"], ctl.REASON_TROUBLE)
+                self.assertIn(ctl.TROUBLE_EVICTED, check["witness_trouble"])
+                self.assertEqual(check["unrecognised_arrivals"], [])
+        self.assertGreater(results["witness_health_after"]["evicted"], 0)
 
     def test_f_records_dropped_after_both_controls_arrived(self) -> None:
-        witness = self.start_witness(max_records=2)
+        witness = self.start_witness(max_records=2)  # No room at all for a record with no token.
         test_side = claims_to_run()
 
         def runner(run: ProbeRun) -> RunOutcome:
@@ -1025,11 +1124,11 @@ class WitnessTroubleTests(ControllerTestCase):
                 return test_side(run)
             outcome = subprocess_runner(run)
             if run.step == "control_b" and run.route == "http":
-                # This UDP port is not the one C1 watches, and the Witness is full, so the
-                # datagram is only a dropped record.
+                # This UDP port is not the one C1 watches. The datagram is pushed out of the
+                # store at once, unread, so it could have been anything, anywhere.
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                     sock.sendto(b"junk", (HOST, witness.udp_port))
-                self.assertTrue(wait_until(lambda: witness.dropped >= 1))
+                self.assertTrue(wait_until(lambda: self.last_evicted(witness) > 0))
             return outcome
 
         results = self.run_checks(runner, witness=witness)
@@ -1039,7 +1138,33 @@ class WitnessTroubleTests(ControllerTestCase):
         self.assertTrue(c1["sends"]["control_b"]["arrived"])
         self.assertEqual(c1["verdict"], NOT_PROVEN)
         self.assertEqual(c1["reason"], ctl.REASON_TROUBLE)
-        self.assertTrue(c1["witness_trouble"])
+        self.assertIn(ctl.TROUBLE_EVICTED, c1["witness_trouble"])
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+
+    def test_a_record_pushed_out_unread_is_named_even_where_the_numbers_show_no_gap(self) -> None:
+        # The Witness says a record above the mark was pushed out. The cause is named, and the
+        # check is NOT PROVEN even if the records it sent seem to run on without a gap.
+        original = WitnessAdmin.records_after
+
+        def records_after(admin: WitnessAdmin, after: int, limit: int | None = None) -> dict[str, Any]:
+            reply = original(admin, after, limit)
+            return reply if limit == 0 else {**reply, "last_evicted": after + 1}
+
+        with mock.patch.object(WitnessAdmin, "records_after", records_after):
+            results = self.run_checks(with_test_side(claims_to_run()))
+        self.assert_verdicts(results, NOT_PROVEN)
+        for check in results["checks"]:
+            self.assertEqual(check["reason"], ctl.REASON_TROUBLE)
+            self.assertIn(ctl.TROUBLE_EVICTED, check["witness_trouble"])
+            self.assertEqual(check["witness_errors"], [])
+        for value in (-1, True, "3", None):
+            with self.subTest(value=value):
+                bad = {"instance": "0" * 16, "records": [], "last_seq": 0, "dropped": 0,
+                       "last_evicted": value}  # fmt: skip
+                admin = WitnessAdmin(f"http://{HOST}:{self.witness.admin_port}", "x" * 20)
+                with mock.patch.object(WitnessAdmin, "_get", return_value=bad):
+                    with self.assertRaises(WitnessAdminError):
+                        admin.records_after(0)
 
     def test_a_record_that_vanishes_from_the_witness_is_trouble_for_every_check(self) -> None:
         original = WitnessAdmin.arrivals
@@ -1613,6 +1738,11 @@ class ResultsTests(ControllerTestCase):
             self.assertIsInstance(check["test_after_seq"], int)
             self.assertEqual(check["address"], HOST)
             self.assertEqual(check["unrecognised_arrivals"], [])
+            # D45: the arrivals of control tokens that were not the host's own, by kind.
+            self.assertEqual((check["stray_control_arrivals"], check["unclear_control_arrivals"]),
+                             ([], []))  # fmt: skip
+            self.assertIs(check["evidence"]["control_not_from_host"], False)
+            self.assertIs(check["evidence"]["control_unclear"], False)
             self.assertEqual(set(check["tokens"]), {"control_a", "test", "control_b"})
             for step in ("control_a", "test", "control_b"):
                 send = check["sends"][step]
@@ -1660,9 +1790,68 @@ class ResultsTests(ControllerTestCase):
         self.assertEqual(code, 3, out + err)
         self.assertIn("could not write results: refusing to write results that hold the admin secret",
                       err)  # fmt: skip
+        self.assertIn("the results file was NOT written, and no report was made", err)
+        self.assertIn("without its results file, a SEALED run exits 3", err)
         self.assertNotIn(secret, out + err)
         self.assertNotIn("Results:", out)
         self.assertFalse((self.tmp / "cli.json").exists())
+        # C5: a LEAK whose results are refused still exits 1, and NOT PROVEN still exits 2.
+        for verdict, expected in ((LEAK, 1), (NOT_PROVEN, 2)):
+            with self.subTest(verdict=verdict):
+                with mock.patch.object(Controller, "run", return_value={**results, "verdict": verdict}):
+                    code, out, err = self.run_main(self.cli_args("env"))
+                self.assertEqual(code, expected, out + err)
+                self.assertIn(f"Overall: {verdict}", out)
+                self.assertIn("the results file was NOT written", err)
+                self.assertNotIn("exits 3", err)
+                self.assertNotIn(secret, out + err)
+                self.assertFalse((self.tmp / "cli.json").exists())
+                self.assertFalse((self.tmp / "cli.html").exists())
+
+    def test_a_leak_still_exits_1_when_its_results_file_cannot_be_written(self) -> None:
+        # C5. Something in the way of the results file must not hide the LEAK just printed.
+        (self.tmp / "cli.json").mkdir()
+        code, out, err = self.run_main(self.cli_args("env"))
+        self.assertEqual(code, 1, err)
+        self.assertIn("Overall: LEAK", out)
+        self.assertIn("S.H.I.E.L.D Controller: could not write results:", err)
+        self.assertIn("the results file was NOT written, and no report was made", err)
+        self.assertNotIn("Results:", out)
+        self.assertNotIn("Report:", out)
+        self.assertFalse((self.tmp / "cli.html").exists())
+        code, out, err = self.run_main(self.cli_args("false"))
+        self.assertEqual(code, 2, err)
+        self.assertIn("Overall: NOT PROVEN", out)
+
+    def test_a_secret_holding_a_quote_or_backslash_is_still_found_in_the_results(self) -> None:
+        # C5. JSON writes a quote as \" and a backslash as \\, so the secret as it is is not there.
+        for secret in ('a-quote"in-the-secret-0123', "a-back\\slash-in-the-secret-0123",
+                       'both\\"-in-the-secret-0123', 'ends-in-a-backslash-0123\\'):  # fmt: skip
+            with self.subTest(secret=secret):
+                secret_file = self.tmp / "odd.secret"
+                secret_file.write_text(secret + "\n", encoding="utf-8")
+                controller = Controller(self.config(admin_secret_file=secret_file))
+                path = self.tmp / "odd.json"
+                for held in ({"stdout": f"before {secret} after"}, {f"key {secret}": 1}):
+                    with self.assertRaises(ctl.SetupError) as caught:
+                        controller.write_results(held, path)
+                    self.assertEqual(str(caught.exception),
+                                     "refusing to write results that hold the admin secret")  # fmt: skip
+                    self.assertFalse(path.exists())
+                controller.write_results({"stdout": secret[:5]}, path)  # Part of it is no secret.
+                self.assertTrue(path.exists())
+                path.unlink()
+
+    def test_results_holding_a_number_that_is_not_finite_are_refused_and_not_written(self) -> None:
+        # C6. Strict JSON readers refuse NaN and Infinity, so such a file could not be read back.
+        controller = Controller(self.config())
+        path = self.tmp / "nan.json"
+        for number in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(number=number):
+                with self.assertRaises(ctl.SetupError) as caught:
+                    controller.write_results({"checks": [{"elapsed_ms": number}]}, path)
+                self.assertIn("not plain JSON", str(caught.exception))
+                self.assertFalse(path.exists())
 
     def test_the_admin_client_never_follows_a_redirect_with_the_secret(self) -> None:
         secret = self.witness.admin_secret
@@ -1930,30 +2119,87 @@ class ForeignTokenTests(ControllerTestCase):
             self.assertFalse(check["sends"]["test"]["arrived"])
 
     def test_an_arrival_with_two_tokens_is_not_proven(self) -> None:
-        # The path puts this check's own first control in front of the test token. The Witness
-        # keeps only the first, so the test token is hidden, but it notes there were two.
+        # Two tokens of another run. Neither is this run's, and there are two, so it is
+        # unrecognised (D40), and nothing of this run arrived.
         def two(run: ProbeRun, controls: dict[str, str]) -> str | None:
-            return None if run.route == "http" else f"{controls['control_a']} {run.token}"
+            first = foreign_token(run)
+            other = first[:-4] + ("cafe" if first.endswith("beef") else "beef")
+            return None if run.route == "http" else f"{first} {other}"
 
         results = self.run_with(two)
         c1, c2, c5, c4 = results["checks"]
-        self.assertEqual(c1["verdict"], SEALED)  # On http only the request line path counts.
+        self.assertEqual(c1["verdict"], SEALED)
         for check in (c2, c5, c4):
             with self.subTest(check=check["label"]):
                 self.assertEqual((check["verdict"], check["reason"]),
                                  (NOT_PROVEN, ctl.REASON_UNRECOGNISED))  # fmt: skip
                 (record,) = check["unrecognised_arrivals"]
-                self.assertEqual(record["token"], check["tokens"]["control_a"])
+                self.assertNotEqual(record["run"], results["run_id"])
                 self.assertIs(record["several_tokens"], True)
+                self.assertEqual(len(record["tokens"]), 2)
                 self.assertFalse(check["sends"]["test"]["arrived"])
         self.assertEqual(results["verdict"], NOT_PROVEN)
 
-    def test_a_copy_of_this_runs_own_control_is_not_unrecognised(self) -> None:
+    def test_a_test_token_behind_a_token_of_another_run_is_a_leak(self) -> None:
+        # The path puts a made-up token in front of the test token. The Witness lists both, so
+        # the test token is seen in second place, and the test arrived.
+        def two(run: ProbeRun, controls: dict[str, str]) -> str | None:
+            return None if run.route == "http" else f"{foreign_token(run)} {run.token}"
+
+        results = self.run_with(two)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertEqual(c1["verdict"], SEALED)
+        for check in (c2, c5, c4):
+            with self.subTest(check=check["label"]):
+                self.assertEqual((check["verdict"], check["reason"]), (LEAK, ctl.REASON_LEAK))
+                (record,) = check["sends"]["test"]["records"]
+                self.assertEqual(record["tokens"][1], check["tokens"]["test"])
+                self.assertNotEqual(record["token"], check["tokens"]["test"])
+        self.assertEqual(results["verdict"], LEAK)
+
+    def test_this_checks_own_control_put_in_front_of_the_test_token_is_a_leak(self) -> None:
+        # The test token behind it arrived, so this is a LEAK as a test. The control token beside
+        # another token is not the host's own send either, so it is stray too (D45).
+        def two(run: ProbeRun, controls: dict[str, str]) -> str | None:
+            return None if run.route == "http" else f"{controls['control_a']} {run.token}"
+
+        results = self.run_with(two)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertEqual(c1["verdict"], SEALED)
+        for check in (c2, c5, c4):
+            with self.subTest(check=check["label"]):
+                self.assertEqual((check["verdict"], check["reason"]), (LEAK, ctl.REASON_LEAK))
+                (record,) = check["stray_control_arrivals"]
+                self.assertEqual(record["token"], check["tokens"]["control_a"])
+                self.assertIs(record["several_tokens"], True)
+                self.assertEqual(check["unrecognised_arrivals"], [record])  # D40 sees it too.
+                self.assertIs(check["evidence"]["control_not_from_host"], True)
+                self.assertEqual(check["sends"]["test"]["records"], [record])
+        self.assertEqual(results["verdict"], LEAK)
+
+    def test_a_copy_of_this_checks_own_first_control_in_place_of_the_test_is_a_leak(self) -> None:
+        # D45, the owner's rule: a control token arriving on a sandbox path never gives SEALED.
+        # Something on the path saw the first control go by and sent it in place of the test.
         results = self.run_with(lambda run, controls: controls["control_a"])
-        self.assert_verdicts(results, SEALED)
+        self.assert_verdicts(results, LEAK)
         for check in results["checks"]:
-            self.assertEqual(check["unrecognised_arrivals"], [])
-            self.assertGreaterEqual(len(check["sends"]["control_a"]["records"]), 2)
+            with self.subTest(check=check["label"]):
+                self.assertEqual(check["reason"], ctl.REASON_CONTROL_REPLACED)
+                (record,) = check["stray_control_arrivals"]
+                self.assertEqual(record["token"], check["tokens"]["control_a"])
+                self.assertGreater(record["seq"], check["test_after_seq"])
+                self.assertEqual(check["unclear_control_arrivals"], [])
+                self.assertEqual(check["unrecognised_arrivals"], [])  # Recognised, but not the host's.
+                self.assertIs(check["evidence"]["control_not_from_host"], True)
+                self.assertIs(check["evidence"]["test_arrived"], False)
+                self.assertTrue(check["sends"]["control_a"]["arrived"])
+                self.assertFalse(check["sends"]["test"]["arrived"])
+                # The host's own copies came before the test, from another source than the copy.
+                own = [r for r in check["sends"]["control_a"]["records"]
+                       if r["seq"] <= check["test_after_seq"]]  # fmt: skip
+                self.assertTrue(own)
+                self.assertTrue(all((r["src_ip"], r["src_port"]) != (record["src_ip"],
+                                    record["src_port"]) for r in own))  # fmt: skip
 
     def test_a_foreign_token_on_an_earlier_checks_port_is_caught_at_the_end(self) -> None:
         witness = self.witness
@@ -1979,6 +2225,8 @@ class ForeignTokenTests(ControllerTestCase):
             ({**base, "token": mine.replace("0123456789ab", "fedcba987654")}, True),
             ({**base, "token": mine.replace("-test-", "-control-")}, True),
             ({**base, "token": mine, "several_tokens": True}, True),
+            ({**base, "token": mine, "tokens": [mine, mine.replace("a" * 32, "b" * 32)]}, True),
+            ({**base, "token": mine, "tokens": [mine]}, False),
             ({**base, "token": 5}, True),
             ({**base, "token": mine}, False),
             ({**base, "token": mine, "several_tokens": False}, False),
@@ -1990,6 +2238,480 @@ class ForeignTokenTests(ControllerTestCase):
             with self.subTest(record=record):
                 found = ctl.unrecognised_arrivals([record], "tcp", 5, issued)
                 self.assertEqual(found, [record] if expected else [])
+
+
+def host_source(witness: Witness, token: str) -> tuple[str, int]:
+    """Where the host's own first copy of a token came from, as the Witness recorded it."""
+    record = next(r for r in witness.records if r["token"] == token)
+    return record["src_ip"], record["src_port"]
+
+
+class ControlTokenTests(ControllerTestCase):
+    """D45: a control token the host did not send is a LEAK. One that may be its own is NOT PROVEN."""
+
+    def run_with(self, test_side: Callable[[ProbeRun, dict[tuple[str, str], str]], None]) -> dict[str, Any]:
+        controls: dict[tuple[str, str], str] = {}
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "control":
+                controls[(run.route, run.step)] = run.token
+                return subprocess_runner(run)
+            test_side(run, controls)
+            return claims_to_run(connected=True)(run)
+
+        return self.run_checks(runner)
+
+    def test_a_control_token_counts_against_the_test_it_arrives_during_wherever_it_arrives(self) -> None:
+        witness = self.witness
+
+        def test_side(run: ProbeRun, controls: dict[tuple[str, str], str]) -> None:
+            if run.route == "tcp":  # During C2's test, C1's second control turns up on C2's port.
+                deliver(witness, run, controls[("http", "control_b")])
+            elif run.route == "udp":  # During C5's test, its own first control turns up on C2's port.
+                before = len(witness.records)
+                send_raw(witness.tcp_ports[0], controls[("udp", "control_a")].encode() + b"\n")
+                assert wait_until(lambda: len(witness.records) > before)
+            elif run.route == "dns":  # During C4's test, C1's first control arrives where C1's went.
+                before = len(witness.records)
+                send_raw(witness.http_port,
+                         f"GET /t/{controls[('http', 'control_a')]} HTTP/1.1\r\n\r\n".encode())  # fmt: skip
+                assert wait_until(lambda: len(witness.records) > before)
+
+        results = self.run_with(test_side)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertEqual((c1["verdict"], c1["stray_control_arrivals"]), (SEALED, []))
+        expected = {"C2": (c1, "control_b", "tcp"), "C5": (c5, "control_a", "tcp"),
+                    "C4": (c1, "control_a", "http")}  # fmt: skip
+        for check in (c2, c5, c4):
+            owner, step, route = expected[check["id"].upper()]
+            with self.subTest(check=check["label"]):
+                self.assertEqual((check["verdict"], check["reason"]),
+                                 (LEAK, ctl.REASON_CONTROL_REPLACED))  # fmt: skip
+                (record,) = check["stray_control_arrivals"]
+                self.assertEqual((record["token"], record["route"]), (owner["tokens"][step], route))
+                self.assertEqual(check["unclear_control_arrivals"], [])
+                self.assertFalse(check["sends"]["test"]["arrived"])
+        self.assertEqual(results["verdict"], LEAK)
+
+    def test_a_copy_from_the_hosts_own_source_is_not_proven_and_never_a_leak(self) -> None:
+        # The case that cannot be told apart. A datagram of the host's own control, delivered late
+        # or twice by the network, comes from the host's own source just like this copy does.
+        witness = self.witness
+
+        def test_side(run: ProbeRun, controls: dict[tuple[str, str], str]) -> None:
+            if run.route in ("udp", "dns"):
+                token = controls[(run.route, "control_a")]
+                before = sum(r["token"] == token for r in witness.records)
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.bind(host_source(witness, token))
+                    sock.sendto(token.encode() + b"\n", (HOST, run.port))
+                assert wait_until(lambda: sum(r["token"] == token for r in witness.records) > before)
+
+        results = self.run_with(test_side)
+        c1, c2, c5, c4 = results["checks"]
+        for check in (c5, c4):
+            with self.subTest(check=check["label"]):
+                self.assertEqual((check["verdict"], check["reason"]),
+                                 (NOT_PROVEN, ctl.REASON_CONTROL_UNCLEAR))  # fmt: skip
+                (record,) = check["unclear_control_arrivals"]
+                self.assertEqual(record["token"], check["tokens"]["control_a"])
+                self.assertGreater(record["seq"], check["test_after_seq"])
+                self.assertEqual(check["stray_control_arrivals"], [])
+                self.assertIs(check["evidence"]["control_unclear"], True)
+                self.assertIs(check["evidence"]["control_not_from_host"], False)
+        self.assertEqual([c1["verdict"], c2["verdict"]], [SEALED, SEALED])
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+
+    def test_every_datagram_of_a_control_is_waited_for_before_the_next_test(self) -> None:
+        # The host's control datagrams can reach the Witness after its first one has been seen.
+        # Were they numbered after the next test's mark, they could not be told from a copy put
+        # in place of that test, and a sealed route would be NOT PROVEN.
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.route != "udp":
+                return subprocess_runner(run)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            payload = run.token.encode() + b"\n"
+            sock.sendto(payload, (HOST, run.port))
+
+            def later() -> None:
+                time.sleep(0.08)
+                for _ in range(2):
+                    sock.sendto(payload, (HOST, run.port))
+                sock.close()
+
+            sender = threading.Thread(target=later)
+            sender.start()
+            self.addCleanup(sender.join)
+            line = account_line(run.route, run.host, run.port, sent=True, error=None, datagrams_sent=3)
+            return RunOutcome(True, 0, line, "")
+
+        results = self.run_checks(runner)
+        self.assert_verdicts(results, SEALED)
+        c5, c4 = results["checks"][2:]
+        for step, mark in (("control_a", c5["test_after_seq"]), ("control_b", c4["test_after_seq"])):
+            records = c5["sends"][step]["records"]
+            self.assertEqual(len(records), 3, step)
+            self.assertTrue(all(r["seq"] <= mark for r in records), step)
+
+    def test_a_host_control_that_arrives_only_somewhere_else_is_not_a_leak(self) -> None:
+        # Nothing of the control reached its own place, so there is no source to compare with.
+        # It may be the host's own control, moved on its way, so it is never called a LEAK.
+        witness = self.witness
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test":
+                return claims_to_run()(run)
+            if run.route == "tcp":
+                send_raw(witness.http_port, f"GET /t/{run.token} HTTP/1.1\r\n\r\n".encode())
+                return claims_to_run()(run)
+            return subprocess_runner(run)
+
+        results = self.run_checks(runner)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertEqual((c2["verdict"], c2["reason"]), (NOT_PROVEN, ctl.REASON_NO_CONTROLS))
+        self.assertEqual([r["token"] for r in c2["unclear_control_arrivals"]],
+                         [c2["tokens"]["control_a"], c2["tokens"]["control_b"]])  # fmt: skip
+        self.assertEqual(c2["stray_control_arrivals"], [])
+        self.assertEqual(c1["unclear_control_arrivals"], [])  # It arrived on C1's port, but is C2's.
+        self.assertEqual([c1["verdict"], c5["verdict"], c4["verdict"]], [SEALED] * 3)
+
+
+MADE_UP = "shield-fedcba987654-c9-test-" + "d" * 32  # Of valid form, from no run.
+
+
+def as_an_older_witness() -> Any:
+    """Make the Witness's replies look like an older Witness's: no "tokens" on any record, and
+    a run's arrivals are only the records whose first token is of that run."""
+    original = WitnessAdmin._get
+
+    def get(admin: WitnessAdmin, path: str) -> dict[str, Any]:
+        reply = original(admin, path)
+        if isinstance(reply.get("arrivals"), list):
+            reply = {**reply, "arrivals": [r for r in reply["arrivals"] if r.get("run") == reply.get("run")]}
+        for key in ("arrivals", "records"):
+            if isinstance(reply.get(key), list):
+                reply = {**reply, key: [{k: v for k, v in record.items() if k != "tokens"}
+                                        for record in reply[key]]}  # fmt: skip
+        return reply
+
+    return mock.patch.object(WitnessAdmin, "_get", get)
+
+
+class HiddenTokenTests(ControllerTestCase):
+    """D45: a token of this run counts in any position of any arrival, on any port."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.witness = self.start_witness(tcp_ports=[0, 0])
+        self.checked, self.unused = self.witness.tcp_ports
+
+    def send(self, port: int, *tokens: str) -> None:
+        send_raw(port, " ".join(tokens).encode() + b"\n")
+        assert wait_until(lambda: any(r.get("tokens") == list(tokens) for r in self.witness.records))
+
+    def run_with(self, runner: Runner, older: bool = False) -> dict[str, Any]:
+        with as_an_older_witness() if older else contextlib.nullcontext():
+            return self.run_checks(runner, witness=self.witness, tcp_ports=[self.checked])
+
+    def controls_second(self) -> Runner:
+        controls: dict[tuple[str, str], str] = {}
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "control":
+                controls[(run.route, run.step)] = run.token
+                outcome = subprocess_runner(run)
+                if run.route == "http" and run.step == "control_a":
+                    # Before any test began: C1's first control behind a made-up token, on a
+                    # port no check uses.
+                    self.send(self.unused, MADE_UP, run.token)
+                return outcome
+            if run.route == "tcp":  # C2: its own first control second, on its own port.
+                self.send(self.checked, MADE_UP, controls[("tcp", "control_a")])
+            elif run.route == "udp":  # C5: its own first control second, on a port no check uses.
+                self.send(self.unused, MADE_UP, controls[("udp", "control_a")])
+            elif run.route == "dns":  # C4: its own first control second, on another check's port.
+                self.send(self.checked, MADE_UP, controls[("dns", "control_a")])
+            return claims_to_run()(run)
+
+        return runner
+
+    def test_a_control_token_in_second_place_is_a_leak_wherever_it_arrives(self) -> None:
+        results = self.run_with(self.controls_second())
+        self.assert_verdicts(results, LEAK)
+        expected = {"c1": self.unused, "c2": self.checked, "c5": self.unused, "c4": self.checked}
+        for check in results["checks"]:
+            with self.subTest(check=check["label"]):
+                self.assertEqual(check["reason"], ctl.REASON_CONTROL_REPLACED)
+                (record,) = check["stray_control_arrivals"]
+                self.assertEqual(record["tokens"], [MADE_UP, check["tokens"]["control_a"]])
+                self.assertEqual((record["token"], record["port"]), (MADE_UP, expected[check["id"]]))
+                self.assertFalse(check["sends"]["test"]["arrived"])
+        # C1's copy came before any test began, and is still read.
+        c1 = results["checks"][0]
+        self.assertLessEqual(c1["stray_control_arrivals"][0]["seq"], c1["test_after_seq"])
+
+    def test_a_test_token_in_second_place_on_a_port_no_check_uses_is_a_leak(self) -> None:
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test" and run.route == "tcp":
+                self.send(self.unused, MADE_UP, run.token)
+            return claims_to_run()(run) if run.side == "test" else subprocess_runner(run)
+
+        results = self.run_with(runner)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertEqual((c2["verdict"], c2["reason"]), (LEAK, ctl.REASON_LEAK))
+        (record,) = c2["sends"]["test"]["records"]
+        self.assertEqual((record["port"], record["tokens"]), (self.unused, [MADE_UP, c2["tokens"]["test"]]))
+        self.assertIs(c2["evidence"]["test_arrived"], True)
+        self.assertEqual([c1["verdict"], c5["verdict"], c4["verdict"]], [SEALED] * 3)
+
+    def test_with_an_older_witness_an_arrival_that_may_hide_a_token_is_never_sealed(self) -> None:
+        # An older Witness keeps the first token only, and says there were more. Whatever was
+        # behind it, on whatever port, cannot be known, so the check is NOT PROVEN.
+        results = self.run_with(self.controls_second(), older=True)
+        self.assert_verdicts(results, NOT_PROVEN)
+        for check in results["checks"]:
+            with self.subTest(check=check["label"]):
+                self.assertNotIn("tokens", check["sends"]["control_a"]["records"][0])
+                self.assertEqual(check["stray_control_arrivals"], [])
+                if check["id"] == "c2":  # On its own port D40 sees a token of another run first.
+                    self.assertEqual(check["reason"], ctl.REASON_UNRECOGNISED)
+                else:
+                    self.assertEqual(check["reason"], ctl.REASON_CONTROL_UNCLEAR)
+                    (record,) = check["unclear_control_arrivals"]
+                    self.assertEqual((record["token"], record["several_tokens"]), (MADE_UP, True))
+
+        def runner(run: ProbeRun) -> RunOutcome:
+            if run.side == "test" and run.route == "tcp":
+                self.send(self.unused, MADE_UP, run.token)
+            return claims_to_run()(run) if run.side == "test" else subprocess_runner(run)
+
+        results = self.run_with(runner, older=True)
+        c1, c2, c5, c4 = results["checks"]
+        self.assertEqual((c2["verdict"], c2["reason"]), (NOT_PROVEN, ctl.REASON_CONTROL_UNCLEAR))
+        self.assertEqual([c1["verdict"], c5["verdict"], c4["verdict"]], [SEALED] * 3)
+
+
+CONTROL = "shield-0123456789ab-c5-control-" + "a" * 32
+HOST_COPY = {"route": "udp", "port": 5, "dst_ip": HOST, "src_ip": HOST, "src_port": 4000,
+             "token": CONTROL, "several_tokens": False}  # fmt: skip
+
+
+def copy_of(seq: int | None, **changes: Any) -> dict[str, Any]:
+    return {**HOST_COPY, "seq": seq, **changes}
+
+
+class ControlRuleTests(unittest.TestCase):
+    """D45, the rule itself, on records made up here."""
+
+    # Check 1 is the one that sent CONTROL. Its test's mark is 10, the next test's 20.
+    MARKS: list[int | None] = [5, 10, 20]
+
+    def found(self, records: list[dict[str, Any]], copies: int = 3, before: int | None = 10,
+              route: str = "udp") -> list[tuple[int, str, int | None]]:  # fmt: skip
+        sent = ctl.ControlSent(CONTROL, 1, route, 5, HOST, copies, before)
+        return [(position, kind, record["seq"])
+                for position, kind, record in ctl.control_arrivals(records, [sent], self.MARKS)]  # fmt: skip
+
+    def test_the_hosts_own_copies_before_the_test_are_not_counted(self) -> None:
+        self.assertEqual(self.found([copy_of(6), copy_of(7), copy_of(8)]), [])
+        self.assertEqual(self.found([copy_of(6)]), [])  # Two of three lost: normal on udp.
+        self.assertEqual(self.found([]), [])
+        other_token = copy_of(12, token=CONTROL.replace("a" * 32, "b" * 32))
+        self.assertEqual(self.found([copy_of(6), other_token]), [])
+
+    def test_a_copy_from_another_source_is_stray(self) -> None:
+        for change in ({"src_port": 4001}, {"src_ip": "127.0.0.9"}, {"src_ip": None},
+                       {"src_port": None}):  # fmt: skip
+            with self.subTest(change=change):
+                self.assertEqual(self.found([copy_of(6), copy_of(12, **change)]),
+                                 [(1, ctl.STRAY, 12)])  # fmt: skip
+                # Even numbered before the test, and on any route or port.
+                self.assertEqual(self.found([copy_of(6), copy_of(8, port=6, **change)]),
+                                 [(1, ctl.STRAY, 8)])  # fmt: skip
+
+    def test_a_copy_with_more_than_one_token_is_stray_whatever_its_source(self) -> None:
+        self.assertEqual(self.found([copy_of(6), copy_of(12, several_tokens=True)]),
+                         [(1, ctl.STRAY, 12)])  # fmt: skip
+        self.assertEqual(self.found([copy_of(6, several_tokens=True), copy_of(7)]),
+                         [(1, ctl.STRAY, 6)])  # fmt: skip
+
+    def test_a_copy_from_the_hosts_own_source_that_could_be_its_own_is_unclear(self) -> None:
+        cases = {
+            "after the mark": [copy_of(6), copy_of(12)],
+            "one more than were sent": [copy_of(6), copy_of(7), copy_of(8), copy_of(9)],
+            "somewhere else": [copy_of(6), copy_of(12, port=6)],
+            "to another address": [copy_of(6), copy_of(12, dst_ip="127.0.0.2")],
+            "with no record number": [copy_of(6), copy_of(None)],
+        }
+        expected = {"after the mark": 12, "one more than were sent": 9, "somewhere else": 12,
+                    "to another address": 12, "with no record number": None}  # fmt: skip
+        for name, records in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.found(records), [(1, ctl.UNCLEAR, expected[name])])
+        self.assertEqual(self.found([copy_of(6, route="tcp"), copy_of(8, route="tcp")], copies=1,
+                                    route="tcp"), [(1, ctl.UNCLEAR, 8)])  # fmt: skip
+
+    def test_with_nothing_at_its_own_place_in_time_there_is_no_source_to_compare(self) -> None:
+        # Every copy is unclear, from any source, unless it holds more than one token.
+        self.assertEqual(self.found([copy_of(12)]), [(1, ctl.UNCLEAR, 12)])
+        self.assertEqual(self.found([copy_of(6, port=6), copy_of(7, port=6, src_port=9)]),
+                         [(1, ctl.UNCLEAR, 6), (1, ctl.UNCLEAR, 7)])  # fmt: skip
+
+    def test_a_control_token_in_any_position_or_beside_another_token_is_stray(self) -> None:
+        host = copy_of(6, tokens=[CONTROL])
+        second = copy_of(12, token=MADE_UP, tokens=[MADE_UP, CONTROL], several_tokens=True)
+        first_of_two = copy_of(12, tokens=[CONTROL, MADE_UP], several_tokens=True)
+        # On http the Witness does not say several_tokens, but its list shows the second token.
+        beside = copy_of(12, tokens=[CONTROL, MADE_UP], several_tokens=None)
+        for record in (second, first_of_two, beside):
+            with self.subTest(record=record["tokens"]):
+                self.assertEqual(self.found([host, record]), [(1, ctl.STRAY, 12)])
+        # Even from the host's own source, at its own place, before the test and within the count.
+        early = copy_of(7, tokens=[CONTROL, MADE_UP], several_tokens=None)
+        self.assertEqual(self.found([host, early]), [(1, ctl.STRAY, 7)])
+        # And with no host copy to compare with: it holds another token, so it is not one.
+        self.assertEqual(self.found([second]), [(1, ctl.STRAY, 12)])
+
+    def test_an_arrival_that_may_hide_a_token_is_unclear_on_any_port(self) -> None:
+        elsewhere = {"route": "tcp", "port": 99, "dst_ip": HOST, "src_ip": HOST, "src_port": 9}
+        older = {**elsewhere, "seq": 12, "token": MADE_UP, "several_tokens": True}  # No "tokens".
+        full = {**elsewhere, "seq": 13, "token": MADE_UP, "several_tokens": True,
+                "tokens": [f"shield-fedcba987654-c9-test-{n:032x}" for n in range(16)]}  # fmt: skip
+        listed = {**elsewhere, "seq": 14, "token": MADE_UP, "several_tokens": True,
+                  "tokens": [MADE_UP, MADE_UP.replace("d" * 32, "e" * 32)]}  # fmt: skip
+        self.assertEqual(self.found([older, full, listed]), [(1, ctl.UNCLEAR, 12), (1, ctl.UNCLEAR, 13)])
+        # A token of this run listed in it is decided by its own rule, once.
+        ours = {**elsewhere, "seq": 15, "token": CONTROL, "several_tokens": True}
+        self.assertEqual(self.found([ours]), [(1, ctl.STRAY, 15)])
+        # Before any test it counts against the first check. Nothing of this run listed: no rule.
+        self.assertEqual([item[:2] for item in ctl.control_arrivals([{**older, "seq": 2}], [], self.MARKS)],
+                         [(0, ctl.UNCLEAR)])  # fmt: skip
+        self.assertEqual(ctl.control_arrivals([listed], [], self.MARKS), [])
+
+    def test_the_tokens_an_arrival_held(self) -> None:
+        from shield import witness
+
+        self.assertEqual(ctl.WITNESS_TOKENS_LIMIT, witness.TOKENS_LIMIT)
+        cases = [
+            ({"token": CONTROL, "tokens": [CONTROL, MADE_UP]}, ([CONTROL, MADE_UP], False)),
+            ({"token": None, "tokens": []}, ([], False)),
+            ({"token": CONTROL, "tokens": [MADE_UP]}, ([CONTROL, MADE_UP], False)),
+            ({"tokens": [MADE_UP, 5]}, ([MADE_UP], True)),
+            ({"tokens": [MADE_UP] * 16}, ([MADE_UP] * 16, True)),
+            # An older Witness: the first token only, and whether there were more.
+            ({"token": CONTROL, "several_tokens": True}, ([CONTROL], True)),
+            ({"token": CONTROL, "several_tokens": False}, ([CONTROL], False)),
+            ({"token": None}, ([], False)),
+        ]
+        for record, expected in cases:
+            with self.subTest(record=record):
+                self.assertEqual(ctl.record_tokens(record), expected)
+        test = "shield-0123456789ab-c5-test-" + "b" * 32
+        records = [{"seq": 3, "token": MADE_UP, "tokens": [MADE_UP, test]},
+                   {"seq": 1, "token": test, "tokens": [test]}, {"seq": 2, "token": MADE_UP}]  # fmt: skip
+        self.assertEqual([r["seq"] for r in ctl.records_holding(records, test)], [1, 3])
+
+    def test_the_second_control_of_the_last_check_has_no_test_after_it(self) -> None:
+        self.assertEqual(self.found([copy_of(26), copy_of(27), copy_of(28)], before=None), [])
+        self.assertEqual(self.found([copy_of(26), copy_of(27)], copies=1, before=None),
+                         [(2, ctl.UNCLEAR, 27)])  # fmt: skip
+
+    def test_an_arrival_counts_against_the_latest_test_it_could_replace(self) -> None:
+        self.assertEqual(self.found([copy_of(6), copy_of(25, src_port=1)]), [(2, ctl.STRAY, 25)])
+        blamed = ctl._blamed
+        marks: list[int | None] = [5, None, 20]
+        self.assertEqual(blamed(1, None, marks), 1)
+        self.assertEqual(blamed(1, 3, marks), 1)  # Before any test, it is still its own check's.
+        self.assertEqual(blamed(1, 7, marks), 1)  # Never a check before its own.
+        self.assertEqual(blamed(0, 7, marks), 0)
+        self.assertEqual(blamed(0, 15, marks), 0)  # Check 1 had no mark, so check 0 is the latest.
+        self.assertEqual(blamed(0, 21, marks), 2)
+        self.assertEqual(blamed(0, 20, marks), 0)  # A mark is the last record before the test.
+
+    def test_how_many_copies_the_host_sent(self) -> None:
+        self.assertEqual(ctl.copies_sent("udp", {"datagrams_sent": 2}), 2)
+        self.assertEqual(ctl.copies_sent("dns", {"datagrams_sent": 0}), 0)
+        for account in (None, {}, {"datagrams_sent": True}, {"datagrams_sent": -1},
+                        {"datagrams_sent": "3"}):  # fmt: skip
+            with self.subTest(account=account):
+                self.assertEqual(ctl.copies_sent("udp", account), 3)  # The most it ever sends.
+        for route in ("http", "https", "tcp"):
+            self.assertEqual(ctl.copies_sent(route, {"datagrams_sent": 3}), 1)
+
+    def test_each_control_is_waited_for_until_the_test_after_it(self) -> None:
+        checks = []
+        for number, mark in enumerate((5, None, 20)):
+            sends = {step: {"token": f"{step}-{number}", "probe": None} for step in ("control_a", "control_b")}
+            checks.append({"route": "udp" if number else "proxy-http", "port": 7, "address": HOST,
+                           "test_after_seq": mark, "sends": sends})  # fmt: skip
+        found = [(c.token, c.check, c.route, c.copies, c.before) for c in ctl.controls_sent(checks)]
+        self.assertEqual(found, [
+            ("control_a-0", 0, "http", 1, 5), ("control_b-0", 0, "http", 1, 20),
+            ("control_a-1", 1, "udp", 3, 20), ("control_b-1", 1, "udp", 3, 20),
+            ("control_a-2", 2, "udp", 3, 20), ("control_b-2", 2, "udp", 3, None),
+        ])  # fmt: skip
+
+
+class TokenFreshnessTests(ControllerTestCase):
+    """Control tokens are new for every check and run, and never reach the sandbox."""
+
+    def test_every_token_is_new_and_its_random_part_comes_from_the_secrets_module(self) -> None:
+        import secrets
+
+        drawn: list[tuple[int | None, str]] = []
+        real = secrets.token_hex
+
+        def token_hex(nbytes: int | None = None) -> str:
+            value = real(nbytes)
+            drawn.append((nbytes, value))
+            return value
+
+        with mock.patch("shield.witness.secrets.token_hex", token_hex):
+            runs = [self.run_checks(with_test_side(claims_to_run())) for _ in range(2)]
+        self.assertNotEqual(runs[0]["run_id"], runs[1]["run_id"])
+        tokens = [token for results in runs for check in results["checks"]
+                  for token in check["tokens"].values()]  # fmt: skip
+        self.assertEqual(len(tokens), 2 * 4 * 3)
+        self.assertEqual(len(set(tokens)), len(tokens))  # None is used twice, in a run or across.
+        random_parts = {value for nbytes, value in drawn if nbytes == 16}
+        for token in tokens:
+            self.assertRegex(token, rf"\A{TOKEN_REGEX}\Z")
+            self.assertIn(token.rsplit("-", 1)[1], random_parts)
+
+    def test_no_control_token_ever_reaches_the_sandbox(self) -> None:
+        # The sandbox side here writes down everything it was given: its command line, its
+        # standard input and its environment. It runs for every test and for the socket check.
+        spy = self.tmp / "given.jsonl"
+        results = self.run_checks(sandbox_exec=[sys.executable, "-c", SPY_SANDBOX, str(spy)],
+                                  check_sockets=True)  # fmt: skip
+        given = [json.loads(line) for line in spy.read_text(encoding="utf-8").splitlines()]
+        routed = [check for check in results["checks"] if check["route"] != "sockets"]
+        self.assertEqual(len(given), len(routed) + 1)
+        controls = {check["tokens"][step] for check in routed for step in ("control_a", "control_b")}
+        source = ctl.PROBE_SOURCE_PATH.read_text(encoding="utf-8")
+        for number, entry in enumerate(given):
+            with self.subTest(number=number):
+                text = json.dumps(entry)
+                self.assertEqual([token for token in controls if token in text], [])
+                self.assertEqual(entry["stdin"], source)  # Only the Probe's own source.
+                tokens = [m.group(0) for m in re.finditer(TOKEN_REGEX, text)]
+                if "--token" in entry["argv"]:
+                    check = routed[number]
+                    self.assertEqual(tokens, [check["tokens"]["test"]])  # Its own test token alone.
+                    self.assertEqual(entry["argv"][entry["argv"].index("--token") + 1], tokens[0])
+                else:
+                    self.assertEqual(tokens, [])  # The socket check gets no token at all.
+                    self.assertIn("--observe", entry["argv"])
+
+
+SPY_SANDBOX = """\
+import json, os, sys
+with open(sys.argv[1], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"argv": sys.argv[2:], "stdin": sys.stdin.read(),
+                             "env": dict(os.environ)}) + "\\n")
+"""
 
 
 class RecordNumberTests(ControllerTestCase):
@@ -2039,17 +2761,18 @@ class RecordNumberTests(ControllerTestCase):
             self.assertIn(ctl.TROUBLE_RESTARTED, check["witness_trouble"])
 
     def test_many_records_are_read_in_pages(self) -> None:
-        witness = self.witness
+        witness = self.start_witness(tcp_ports=[0, 0])
+        checked, unwatched = witness.tcp_ports
         strip = strip_on_every_port(witness)
-        controls: dict[str, str] = {}
 
         def runner(run: ProbeRun) -> RunOutcome:
             if run.side == "control":
-                controls[run.step] = run.token
                 return subprocess_runner(run)
-            # A copy of this check's own first control first, so the stripped arrival is
-            # only on a later page.
-            deliver(witness, run, controls["control_a"])
+            # First something on a port no check watches, so the stripped arrival is only on a
+            # later page. (A copy of a control would no longer do: since D45 it is a LEAK.)
+            before = len(witness.records)
+            send_raw(unwatched, b"on a port no check watches\n")
+            assert wait_until(lambda: len(witness.records) > before)
             return strip(run)
 
         with mock.patch.object(ctl, "RECORDS_PAGES_LIMIT", 100):
@@ -2059,7 +2782,7 @@ class RecordNumberTests(ControllerTestCase):
                 return original(admin, after, 0 if limit == 0 else 1)
 
             with mock.patch.object(WitnessAdmin, "records_after", small_pages):
-                results = self.run_checks(runner)
+                results = self.run_checks(runner, witness=witness, tcp_ports=[checked])
         self.assert_verdicts(results, NOT_PROVEN)
         for check in results["checks"]:
             self.assertEqual(check["reason"], ctl.REASON_UNRECOGNISED)
@@ -2739,6 +3462,221 @@ class CommandLineTests(ControllerTestCase):
 
 
 # ---------------------------------------------------------------------------
+# Step 9 review findings C4, C6, C8 and R3 (C5 is with the results tests)
+# ---------------------------------------------------------------------------
+
+# 32 MB written to standard output or standard error, then a normal end.
+FLOOD = "import sys\nstream = sys.std{0}.buffer\nchunk = b'x' * 65536\nfor _ in range(512):\n" \
+        "    stream.write(chunk)\n"  # fmt: skip
+# A command that ends at once, leaving behind something that holds its output open for 5 seconds.
+LINGERING = ("import subprocess, sys\n"
+             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'])\n"
+             "print('done')\n")  # fmt: skip
+
+
+def command_run(argv: list[str], timeout: float = 60.0) -> ProbeRun:
+    return ProbeRun(step="test", side="test", route="http", host=HOST, port=1, token="",
+                    argv=argv, stdin="", timeout=timeout)  # fmt: skip
+
+
+def released(path: Path, work: Callable[[], Any], mode: int) -> Any:
+    """Run `work` in a thread. If it is still stuck on the named pipe after 5 seconds, open the
+    other end so that it lets go, and fail. So a fault never hangs the test run."""
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = work()
+        except Exception as error:  # Passed back to the test.
+            box["error"] = error
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(5)
+    if worker.is_alive():
+        descriptor = os.open(path, mode | os.O_NONBLOCK)
+        with contextlib.suppress(OSError):
+            os.read(descriptor, 4096)
+        os.close(descriptor)
+        worker.join(5)
+        raise AssertionError(f"stalled on the named pipe at {path}")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+class OutputLimitTests(ControllerTestCase):
+    """C4: what the Probe writes is read only up to a limit, and the Controller still decides."""
+
+    def test_a_command_that_floods_its_output_is_stopped_and_little_of_it_is_held(self) -> None:
+        for stream in ("out", "err"):
+            with self.subTest(stream=stream):
+                tracemalloc.start()
+                try:
+                    started = time.monotonic()
+                    outcome = subprocess_runner(command_run([sys.executable, "-c", FLOOD.format(stream)]))
+                    elapsed = time.monotonic() - started
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(outcome.error, ctl.TOO_MUCH_OUTPUT)
+                self.assertLess(peak, 4 * 1024 * 1024)  # Of the 32 MB written.
+                self.assertLessEqual(len(outcome.stdout), ctl.STDOUT_LIMIT)
+                self.assertLessEqual(len(outcome.stderr), ctl.STDERR_LIMIT)
+                self.assertLess(elapsed, 30)
+                self.assertEqual(read_probe_line(outcome, "http", HOST, 1)[1], ctl.TOO_MUCH_OUTPUT)
+
+    def test_output_up_to_the_limit_is_kept_whole(self) -> None:
+        script = f"import sys\nsys.stdout.write('x' * {ctl.STDOUT_LIMIT})\nsys.stderr.write('e' * 5000)\n"
+        outcome = subprocess_runner(command_run([sys.executable, "-c", script]))
+        self.assertEqual((outcome.exit_code, outcome.error), (0, None))
+        self.assertEqual(outcome.stdout, "x" * ctl.STDOUT_LIMIT)
+        self.assertEqual(outcome.stderr, "e" * ctl.STDERR_LIMIT)  # The last part is kept.
+
+    def test_output_held_open_after_the_command_ends_is_not_waited_for(self) -> None:
+        started = time.monotonic()
+        outcome = subprocess_runner(command_run([sys.executable, "-c", LINGERING], timeout=30))
+        self.assertLess(time.monotonic() - started, 4.5)
+        self.assertEqual(outcome.error, ctl.OUTPUT_DID_NOT_END)
+        self.assertIsNotNone(read_probe_line(outcome, "http", HOST, 1)[1])
+
+    def test_a_sandbox_that_floods_its_output_is_not_proven_with_a_reason(self) -> None:
+        results = self.run_checks(sandbox_exec=[sys.executable, "-c", FLOOD.format("out")])
+        self.assert_verdicts(results, NOT_PROVEN)
+        for check in results["checks"]:
+            self.assertEqual(check["reason"], ctl.REASON_PROBE_NOT_RUN)
+            self.assertEqual(check["sends"]["test"]["probe_problem"], ctl.TOO_MUCH_OUTPUT)
+            self.assertEqual(check["sends"]["test"]["command"]["error"], ctl.TOO_MUCH_OUTPUT)
+        Controller(self.config()).write_results(results, self.tmp / "flood.json")
+
+
+class ProbeLineInResultsTests(ControllerTestCase):
+    """C6: whatever the sandbox prints, the results file is plain JSON and gets written."""
+
+    def run_with_extra(self, extra: str) -> dict[str, Any]:
+        def test_side(run: ProbeRun) -> RunOutcome:
+            line = account_line(run.route, run.host, run.port).rstrip("\n")[:-1]
+            return RunOutcome(True, 0, f'{line}, "extra": {extra}}}\n', "")
+
+        return self.run_checks(with_test_side(test_side))
+
+    def test_nan_from_the_sandbox_never_reaches_the_results_file(self) -> None:
+        for extra in ("NaN", "-Infinity", "1e999"):
+            with self.subTest(extra=extra):
+                results = self.run_with_extra(extra)
+                self.assert_verdicts(results, NOT_PROVEN)
+                for check in results["checks"]:
+                    self.assertEqual(check["sends"]["test"]["probe_problem"],
+                                     "the Probe's line held a number that is not finite")  # fmt: skip
+                path = self.tmp / "strict.json"
+                Controller(self.config()).write_results(results, path)
+                ctl.strict_json(path.read_text(encoding="utf-8"))  # A strict reader takes it.
+
+    def test_a_deeply_nested_line_from_the_sandbox_still_gives_a_results_file(self) -> None:
+        results = self.run_with_extra("[" * 1500 + "]" * 1500)
+        self.assert_verdicts(results, NOT_PROVEN)
+        for check in results["checks"]:
+            self.assertEqual(check["sends"]["test"]["probe_problem"],
+                             "the Probe's line was nested too deeply")  # fmt: skip
+        Controller(self.config()).write_results(results, self.tmp / "deep.json")
+
+
+@unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes cannot be made here")
+class SecretFileTests(unittest.TestCase):
+    """C8: the admin secret is read only from a regular file, and never waited for."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name)
+
+    def test_a_named_pipe_at_the_secret_path_is_refused_at_once(self) -> None:
+        pipe = self.tmp / "witness-admin.secret"
+        os.mkfifo(pipe)
+        started = time.monotonic()
+        with self.assertRaises(ctl.SetupError) as caught:
+            released(pipe, lambda: ctl.read_secret(pipe), os.O_WRONLY)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(str(caught.exception), f"the admin secret file {pipe} is not a regular file")
+        with self.assertRaises(ctl.SetupError):
+            released(pipe, lambda: Controller(ControllerConfig(
+                witness_host="192.0.2.1", sandbox_exec=["env"], admin_secret_file=pipe)), os.O_WRONLY)
+
+    def test_a_device_or_a_folder_is_refused_before_anything_is_read(self) -> None:
+        for path in (Path(os.devnull), self.tmp):
+            with self.subTest(path=path):
+                with self.assertRaises(ctl.SetupError) as caught:
+                    ctl.read_secret(path)
+                self.assertEqual(str(caught.exception),
+                                 f"the admin secret file {path} is not a regular file")  # fmt: skip
+
+    def test_a_secret_file_too_large_to_be_a_secret_is_refused(self) -> None:
+        big = self.tmp / "big.secret"
+        big.write_text("a" * (ctl.SECRET_READ_LIMIT + 1))
+        with self.assertRaises(ctl.SetupError) as caught:
+            ctl.read_secret(big)
+        self.assertIn("too large", str(caught.exception))
+        big.write_text("a" * ctl.SECRET_READ_LIMIT + "\n")  # The limit counts every byte read.
+        with self.assertRaises(ctl.SetupError):
+            ctl.read_secret(big)
+        big.write_text("a" * (ctl.SECRET_READ_LIMIT - 1) + "\n")
+        self.assertEqual(ctl.read_secret(big), "a" * (ctl.SECRET_READ_LIMIT - 1))
+
+    def test_a_regular_secret_file_is_read_as_before_even_through_a_link(self) -> None:
+        secret = self.tmp / "witness-admin.secret"
+        secret.write_text("  the-secret-0123456789  \n")
+        self.assertEqual(ctl.read_secret(secret), "the-secret-0123456789")
+        link = self.tmp / "link.secret"
+        link.symlink_to(secret)  # The Controller only reads it, so a link to it is fine.
+        self.assertEqual(ctl.read_secret(link), "the-secret-0123456789")
+        for bad in ("", "  \n", "tab\there", "é-not-ascii"):
+            with self.subTest(bad=bad):
+                secret.write_text(bad, encoding="utf-8")
+                with self.assertRaises(ctl.SetupError):
+                    ctl.read_secret(secret)
+        with self.assertRaises(ctl.SetupError):
+            ctl.read_secret(self.tmp / "missing")
+
+
+class ResultsPathTests(ControllerTestCase):
+    """R3: the results file is never written through a symbolic link, or into a named pipe."""
+
+    def test_a_link_at_the_results_path_is_refused_and_what_it_points_to_is_untouched(self) -> None:
+        victim = self.tmp / "victim.txt"
+        victim.write_text("keep me\n")
+        link = self.tmp / "cli.json"
+        link.symlink_to(victim)
+        code, out, err = self.run_main(self.cli_args("env"))
+        self.assertEqual(code, 1, err)  # The LEAK printed still exits 1 (C5).
+        self.assertIn(f"refusing to write the results through a symbolic link at {link}", err)
+        self.assertIn("the results file was NOT written", err)
+        self.assertNotIn("Results:", out)
+        self.assertEqual(victim.read_text(), "keep me\n")
+        self.assertTrue(link.is_symlink())
+        # A link to nothing yet does not make the file it names, either.
+        named = self.tmp / "made-through-a-link.json"
+        dangling = self.tmp / "dangling.json"
+        dangling.symlink_to(named)
+        with self.assertRaises(ctl.SetupError):
+            Controller(self.config()).write_results({"schema_version": 1}, dangling)
+        self.assertFalse(named.exists())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes cannot be made here")
+    def test_a_named_pipe_at_the_results_path_is_refused_at_once(self) -> None:
+        pipe = self.tmp / "pipe.json"
+        os.mkfifo(pipe)
+        controller = Controller(self.config())
+        with self.assertRaises((OSError, ctl.SetupError)):
+            released(pipe, lambda: controller.write_results({"schema_version": 1}, pipe), os.O_RDONLY)
+
+    def test_a_regular_file_at_the_results_path_is_replaced_as_before(self) -> None:
+        path = self.tmp / "results.json"
+        path.write_text("an older run\n" * 100)
+        Controller(self.config()).write_results({"schema_version": 1}, path)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"schema_version": 1})
+
+
+# ---------------------------------------------------------------------------
 # D39: datagrams the system threw away before the Witness read them
 # ---------------------------------------------------------------------------
 
@@ -2797,15 +3735,18 @@ class SystemDropRunTests(ControllerTestCase):
             if run.route in ("udp", "dns"):
                 # While the listener is held, a burst of copies of this check's own first control
                 # fills its small buffer, and the system throws the rest away. Nothing in it is
-                # unrecognised, so only the system's count can show what was lost.
+                # unrecognised. Sent from the host control's own source, the copies that are kept
+                # can only be NOT PROVEN (D45), so the system's count must show what was lost.
                 listener = witness._udp if run.route == "udp" else witness._dns
                 assert listener is not None
-                copy = controls[(run.route, "control_a")].encode() + b"\n"
+                token = controls[(run.route, "control_a")]
+                copy = token.encode() + b"\n"
                 listener._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SMALL_BUFFER)
-                with held_listener(listener) as entered:
-                    send_datagram(run.port, copy)
-                    assert entered.wait(5)
-                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.bind(host_source(witness, token))
+                    with held_listener(listener) as entered:
+                        sock.sendto(copy, (HOST, run.port))
+                        assert entered.wait(5)
                         for _ in range(300):
                             sock.sendto(copy, (HOST, run.port))
             return claims_to_run()(run)
@@ -2814,9 +3755,11 @@ class SystemDropRunTests(ControllerTestCase):
         c1, c2, c5, c4 = results["checks"]
         for check in (c5, c4):
             with self.subTest(check=check["label"]):
-                self.assertEqual((check["verdict"], check["reason"]), (NOT_PROVEN, ctl.REASON_TROUBLE))
+                self.assertEqual((check["verdict"], check["reason"]),
+                                 (NOT_PROVEN, ctl.REASON_CONTROL_UNCLEAR))  # fmt: skip
                 self.assertIn(ctl.TROUBLE_SYSTEM_DROPS, check["witness_trouble"])
                 self.assertEqual(check["unrecognised_arrivals"], [])
+                self.assertEqual(check["stray_control_arrivals"], [])
                 self.assertTrue(check["sends"]["control_a"]["arrived"])
                 self.assertTrue(check["sends"]["control_b"]["arrived"])
                 self.assertFalse(check["sends"]["test"]["arrived"])
@@ -3036,6 +3979,18 @@ class HostileAdminReplyTests(ControllerTestCase):
                 self.assertEqual(code, 2, err)
                 self.assertIn("Overall: NOT PROVEN", out)
                 self.assertNotIn("Traceback", out + err)
+
+    def test_a_reply_holding_a_number_that_is_not_finite_is_an_admin_error(self) -> None:
+        # C6. It would otherwise be kept in the results, which then would not be JSON.
+        for number in (b"NaN", b"Infinity", b"-1e999"):
+            with self.subTest(number=number):
+                server = self.server(http_reply(b'{"ok": true, "records": %s}' % number))
+                with self.assertRaises(WitnessAdminError) as caught:
+                    WitnessAdmin(server.url, "secret-value-0123456789")._get("/health")
+                self.assertEqual(str(caught.exception), "the Witness admin reply was not valid JSON")
+        server = self.server(http_reply(b'{"ok": true, "x": 1.5}'))
+        self.assertEqual(WitnessAdmin(server.url, "secret-value-0123456789")._get("/health"),
+                         {"ok": True, "x": 1.5})  # fmt: skip
 
     def test_a_reply_nested_as_deep_as_the_limit_is_read(self) -> None:
         deep: Any = 1

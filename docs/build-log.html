@@ -694,38 +694,38 @@
     <p><strong>Medium</strong></p>
     <ul>
       <li>P2. Something on the path that swaps the test token for another token of valid form, or puts one in front of it, gets the arrival recorded under the wrong token. A plain run ignores it and says SEALED. A watch raises an alarm. <em>Fixed on 19 November 2026: D40.</em></li>
-      <li>P3. An HTTPS arrival can be lost with no record when the Witness has more than about 1,000 sockets open, for example from idle connections to the admin port, which has no limit.</li>
-      <li>P4. The Witness's record store (100,000 records) never empties. A flood of a few seconds fills it. So does a normal watch, after about three to four days at the default interval. After that every check is NOT PROVEN, which fails safe. (Also raised as W3.)</li>
-      <li>W2. Any Docker error whose text holds "no such" is read as "the container stopped", and the watch ends with exit code 0. A Docker restart or a mistyped container name does this.</li>
-      <li>W3. With the record store full, a later test token is dropped, so <code>--kill-on leak</code> never acts. The watch does raise a "witness-dropped" alarm.</li>
-      <li>W4. Anyone who can reach the Witness's web port can send made-up tokens with a new run id each time. Each is a full alarm and one run of the operator's alert command, with no limit. With <code>--kill-on alarm</code> this stops the run.</li>
-      <li>W5. A kill by hand (SIGUSR1) sent while the watch is ending is dropped without a word. On one error path the watch says it keeps trying and then exits with code 3.</li>
-      <li>C4. A sandbox that writes gigabytes of Probe output can run the Controller out of memory, leaving no verdict.</li>
-      <li>C5. When the results cannot be written, or are refused because they hold the admin secret, a printed LEAK ends with exit code 3 instead of 1 and no results file or report is kept. A sandbox that knows the secret can cause this. The secret check also misses a secret that holds a quote or backslash.</li>
-      <li>R2. A 1 MB results file with many empty checks makes a 458 MB page and uses about 940 MB of memory.</li>
-      <li>R3. The report writer follows a symlink at its output path and overwrites the file it points to. The Controller and watch results writers do the same (C8).</li>
-      <li>R4. SIGTERM during the demonstration's clean-up cuts the clean-up short, and closing the terminal skips it. Two temporary folders from a run on 18 November were found left in <code>/tmp</code>.</li>
+      <li>P3. An HTTPS arrival can be lost with no record when the Witness has more than about 1,000 sockets open, for example from idle connections to the admin port, which has no limit. <em>Fixed on 19 November 2026: arrivals on descriptors numbered above 1023 are recorded (the Witness waits with poll, not select). The admin port is limited to 16 connections at once, 5 seconds idle and 10 seconds in all. A connection the Witness cannot accept is counted (<code>dropped</code>, <code>accept_errors</code>), and a handler that fails still leaves a record.</em></li>
+      <li>P4. The Witness's record store (100,000 records) never empties. A flood of a few seconds fills it. So does a normal watch, after about three to four days at the default interval. After that every check is NOT PROVEN, which fails safe. (Also raised as W3.) <em>Fixed on 19 November 2026: D46 (also W3).</em></li>
+      <li>W2. Any Docker error whose text holds "no such" is read as "the container stopped", and the watch ends with exit code 0. A Docker restart or a mistyped container name does this. <em>Fixed on 19 November 2026: D50.</em></li>
+      <li>W3. With the record store full, a later test token is dropped, so <code>--kill-on leak</code> never acts. The watch does raise a "witness-dropped" alarm. <em>Fixed on 19 November 2026: D46. A flood of 75,000 or more forged tokens between two reads can still push out an unread test token. The Controller then says NOT PROVEN and the watch raises an alarm, so <code>--kill-on alarm</code> acts and <code>--kill-on leak</code> does not.</em></li>
+      <li>W4. Anyone who can reach the Witness's web port can send made-up tokens with a new run id each time. Each is a full alarm and one run of the operator's alert command, with no limit. With <code>--kill-on alarm</code> this stops the run. <em>Fixed in part on 19 November 2026: D47. The alerts are grouped, and the alert command runs a bounded number of times. With <code>--kill-on alarm</code> one made-up token still stops the run. That was not changed, and is a decision waiting for the owner.</em></li>
+      <li>W5. A kill by hand (SIGUSR1) sent while the watch is ending is dropped without a word. On one error path the watch says it keeps trying and then exits with code 3. <em>Fixed on 19 November 2026: a kill by hand during the ending acts until the results are built, and after that is said not to have been acted on. A stop not confirmed as the watch ends raises <code>kill-failed-at-end</code> and promises no retry. After a kill was set off the watch exits 4 or 5, never 3.</em></li>
+      <li>C4. A sandbox that writes gigabytes of Probe output can run the Controller out of memory, leaving no verdict. <em>Fixed on 19 November 2026: at most 4096 bytes of output and 64 KiB of error text are read. A command that writes more is stopped, and the check is NOT PROVEN with a reason.</em></li>
+      <li>C5. When the results cannot be written, or are refused because they hold the admin secret, a printed LEAK ends with exit code 3 instead of 1 and no results file or report is kept. A sandbox that knows the secret can cause this. The secret check also misses a secret that holds a quote or backslash. <em>Fixed on 19 November 2026: with the results file unwritable, LEAK exits 1, NOT PROVEN exits 2 and a SEALED with no hazard exits 3. The secret check also sees the secret as JSON writes it.</em></li>
+      <li>R2. A 1 MB results file with many empty checks makes a 458 MB page and uses about 940 MB of memory. <em>Fixed on 19 November 2026: D49.</em></li>
+      <li>R3. The report writer follows a symlink at its output path and overwrites the file it points to. The Controller and watch results writers do the same (C8). <em>Fixed on 19 November 2026: D49, and for the watch in the third round. The report page, the Controller's results file and the watch's results file and alerts file are no longer written through a symbolic link at the last part of their path (not checked on Windows). The watch's own results file and alerts file were fixed in the third round.</em></li>
+      <li>R4. SIGTERM during the demonstration's clean-up cuts the clean-up short, and closing the terminal skips it. Two temporary folders from a run on 18 November were found left in <code>/tmp</code>. <em>Fixed on 19 November 2026: clean-up now completes on Ctrl+C, kill and a closed terminal, and removes the temporary key folders first. A very small gap remains before a folder is recorded.</em></li>
     </ul>
     <p><strong>Low</strong></p>
     <ul>
       <li>P6 and C9. The Probe's Python is started with <code>-I</code> but not <code>-S</code>, so one planted <code>.pth</code> file in the sandbox Python can fake the Probe's line. Row 15 lists a replaced Python; this is a lower bar. <em>Fixed on 19 November 2026: the Probe's Python is now started with <code>-I -S</code>.</em></li>
-      <li>P7. Test traffic always holds the text "shield-", so a filter can block the tests alone. Read only.</li>
-      <li>P8. The Witness secret and log files are not checked for owner, mode or symlinks; bind settings accept names; binding to <code>::</code> also takes IPv4. Read only.</li>
-      <li>C6. A sandbox can put NaN into the results file, which strict JSON readers then refuse.</li>
+      <li>P7. Test traffic always holds the text "shield-", so a filter can block the tests alone. Read only. <em>Not fixed: a stated limit. A fix needs a new token format across all four parts that make or read tokens, so it is left for the public Witness (threat model row 38).</em></li>
+      <li>P8. The Witness secret and log files are not checked for owner, mode or symlinks; bind settings accept names; binding to <code>::</code> also takes IPv4. Read only. <em>Fixed on 19 November 2026: the secret file must be a regular file, belong to the user running the Witness, be closed to group and others (<code>chmod 600</code>) and not be a symbolic link. The log is not opened through a symbolic link. <code>--bind</code> and <code>--admin-bind</code> must be IP addresses, and an IPv6 listener takes IPv6 only.</em></li>
+      <li>C6. A sandbox can put NaN into the results file, which strict JSON readers then refuse. <em>Fixed on 19 November 2026: NaN, Infinity, numbers too large to be finite and very deep nesting are refused, and the results are written with no NaN.</em></li>
       <li>C7. The Controller accepts a <code>--probe-timeout</code> up to 600 seconds but the Probe refuses more than 300, so an open sandbox shows as NOT PROVEN. <em>Fixed on 19 November 2026: the 300 second limit on <code>--probe-timeout</code>.</em></li>
-      <li>C8. A named pipe planted at the secret path stalls the Controller.</li>
-      <li>W6. A host watch that stops being readable warns once and never alarms, and the results still say it was readable. Threat model row 29 says repeats raise an alarm.</li>
-      <li>W7. A short container name made only of hex characters can match the start of another container's ID, so the kill switch could stop the wrong container. D35 rules this out. Docker's matching was seen with a read-only query; the rest is read only.</li>
-      <li>W8. Ctrl+C during the first check makes the watch ask the Witness about 800 times a second until the check ends.</li>
+      <li>C8. A named pipe planted at the secret path stalls the Controller. <em>Fixed on 19 November 2026: the secret file is opened without waiting, only a regular file is read, and at most 4096 bytes.</em></li>
+      <li>W6. A host watch that stops being readable warns once and never alarms, and the results still say it was readable. Threat model row 29 says repeats raise an alarm. <em>Fixed on 19 November 2026: three unreadable readings in a row raise a <code>host-unreadable-streak</code> alarm. The results count every reading and every unreadable one, and <code>readable</code> is true only if all were read.</em></li>
+      <li>W7. A short container name made only of hex characters can match the start of another container's ID, so the kill switch could stop the wrong container. D35 rules this out. Docker's matching was seen with a read-only query; the rest is read only. <em>Fixed on 19 November 2026: D48.</em></li>
+      <li>W8. Ctrl+C during the first check makes the watch ask the Witness about 800 times a second until the check ends. <em>Fixed on 19 November 2026: after a stop is asked for, the watch waits a tick between looks.</em></li>
       <li>W9. Error text from the Witness admin reply is printed with its control characters. <em>Fixed on 19 November 2026: D41.</em></li>
-      <li>W10. The time limit on the alert command stops the command but not processes it started.</li>
-      <li>R5. The demonstration's clean-up removes a container or network of the same name that it did not make.</li>
-      <li>R6. A watch results file with a list where a severity word should be crashes the report writer. No page is written.</li>
-      <li>R7. The report writer accepts repeated keys and NaN, so the page and another reader of the same file can disagree.</li>
-      <li>R8. The "how to repeat this" line shows the results file name without shell quoting.</li>
-      <li>R9. The demonstration's image is named by tag, not digest, and <code>docker run</code> could fetch it. Read only.</li>
-      <li>R10. <code>.gitignore</code> lists the private files by name and does not cover key or secret files. Read only.</li>
-      <li>R11. The report's Content-Security-Policy does not set <code>base-uri</code> or <code>form-action</code>.</li>
+      <li>W10. The time limit on the alert command stops the command but not processes it started. <em>Fixed on 19 November 2026: the alert command runs in its own session, and its whole process group is stopped at the time limit.</em></li>
+      <li>R5. The demonstration's clean-up removes a container or network of the same name that it did not make. <em>Fixed on 19 November 2026: everything the demonstration makes carries a label for the run, only labelled things are removed, and it refuses to start if one of its names exists.</em></li>
+      <li>R6. A watch results file with a list where a severity word should be crashes the report writer. No page is written. <em>Fixed on 19 November 2026: D49.</em></li>
+      <li>R7. The report writer accepts repeated keys and NaN, so the page and another reader of the same file can disagree. <em>Fixed on 19 November 2026: D49.</em></li>
+      <li>R8. The "how to repeat this" line shows the results file name without shell quoting. <em>Fixed on 19 November 2026: the name is quoted for the shell (D49).</em></li>
+      <li>R9. The demonstration's image is named by tag, not digest, and <code>docker run</code> could fetch it. Read only. <em>Fixed on 19 November 2026: the image is pinned by digest and every <code>docker run</code> has <code>--pull=never</code>. A missing image gives a message that names the <code>docker pull</code> command.</em></li>
+      <li>R10. <code>.gitignore</code> lists the private files by name and does not cover key or secret files. Read only. <em>Fixed on 19 November 2026: <code>.gitignore</code> has a section for keys and secrets.</em></li>
+      <li>R11. The report's Content-Security-Policy does not set <code>base-uri</code> or <code>form-action</code>. <em>Fixed on 19 November 2026: both are set to none (D49).</em></li>
     </ul>
     <p><strong>Found sound</strong></p>
     <ul>
@@ -740,7 +740,7 @@
   </td></tr>
   <tr><td>Open issues</td><td>
     <ul>
-      <li><em>Update, 19 November 2026:</em> the six high findings, P2, P5, P6, C7, C9 and W9 were fixed afterwards. Each is marked above, by decision number. The entry for the step 9 fixes below records how. The rest are not fixed.</li>
+      <li><em>Update, 19 November 2026:</em> the six high findings, P2, P5, P6, C7, C9 and W9 were fixed afterwards. Each is marked above, by decision number. The entry for the step 9 fixes below records how. The rest are not fixed. A second round on 19 November 2026 fixed the rest, with these exceptions: P7 is not fixed, and W4 is fixed in part (R3 was fixed in part until the third round). The entries for the second and third rounds of fixes record how.</li>
       <li>No finding is fixed. Fixes are a separate piece of work, to be planned and agreed first.</li>
       <li>The threat model overstates rows 15, 16, 19, 20 and 29, and does not mention the admin channel. It should be corrected with the fixes.</li>
       <li>Not checked: real Docker behaviour (no containers could be started in the review), platforms other than Linux, flood rates over a real network, a real clock step, and how the page looks in a real browser.</li>
@@ -800,15 +800,121 @@
           <li>A path that makes the Probe send again could raise a false host-traffic alarm.</li>
         </ul>
       </li>
-      <li>Not fixed: all the medium findings and the other low ones. They include: the Witness's record store filling (P4, W3), the flood of alarms (W4), "no such" read as a stopped container with exit code 0 (W2), a kill by hand dropped while the watch ends (W5), the Probe's output filling memory (C4), symlinks at output paths (R3, C8), the demonstration's clean-up (R4, R5), and W6, a host watch that stops being readable warns once and never alarms.</li>
-      <li>The report page does not yet show the new host-watch fields: <code>samples_compared_with_allowance</code>, <code>samples_exact</code>, <code>allowance_bytes</code>, <code>probe_allowance_bytes</code>, and the per-sample <code>exact</code>, <code>rounding_bytes</code>, <code>compared</code> and <code>allowance_bytes</code>.</li>
+      <li><em>Update, 19 November 2026: every finding listed in this item was fixed in the second round, W4 in part, and R3 for the watch's own files in the third round. See the entries below.</em> Not fixed: all the medium findings and the other low ones. They include: the Witness's record store filling (P4, W3), the flood of alarms (W4), "no such" read as a stopped container with exit code 0 (W2), a kill by hand dropped while the watch ends (W5), the Probe's output filling memory (C4), symlinks at output paths (R3, C8), the demonstration's clean-up (R4, R5), and W6, a host watch that stops being readable warns once and never alarms.</li>
+      <li>The report page does not yet show the new host-watch fields: <code>samples_compared_with_allowance</code>, <code>samples_exact</code>, <code>allowance_bytes</code>, <code>probe_allowance_bytes</code>, and the per-sample <code>exact</code>, <code>rounding_bytes</code>, <code>compared</code> and <code>allowance_bytes</code>. <em>Closed on 19 November 2026: the report page now shows the container's full id, the readings (with how many could not be read), the samples compared with an allowance, the samples Docker gave exactly, the allowance, and how many times Docker did not answer. See the entry for the second round of fixes below.</em></li>
       <li>Three points the blind check raised from reading the code. They were not run as attacks:
         <ul>
-          <li>A path that swaps the test token for the same check's own control token still gets SEALED. A test, <code>test_a_copy_of_this_runs_own_control_is_not_unrecognised</code>, holds this as intended.</li>
+          <li>A path that swaps the test token for the same check's own control token still gets SEALED. A test, <code>test_a_copy_of_this_runs_own_control_is_not_unrecognised</code>, holds this as intended. <em>Closed on 19 November 2026. The owner ruled that a control token arriving on a sandbox path must never give SEALED. D45 makes it LEAK when it comes from another source, and NOT PROVEN where it cannot be told apart from the host's own send. The test was rewritten to expect LEAK. The watch's tripwire and the report page follow the same rule.</em></li>
           <li>On a sealed sandbox the host watch's allowance for the watch's own Probes is room that hidden traffic could use: 3,270 bytes for each heartbeat at the defaults, about 4.7 MB a day at the default 60 second interval (threat model row 36).</li>
           <li>A heartbeat summary with no evidence fields is still believed as SEALED.</li>
         </ul>
       </li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
+<h2>19 November 2026: step 9, second round of fixes</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>19 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 9, second round of fixes. The control-token ruling, and the medium and low findings of the security review</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>Six decisions were recorded and built: D45 to D50 (see the <a href="decisions.html">decision record</a>). Code changed in <code>shield/controller.py</code>, <code>shield/witness.py</code>, <code>shield/watch.py</code>, <code>shield/kill.py</code>, <code>shield/report.py</code>, <code>demo/run_demo.py</code> and <code>.gitignore</code>. Tests were added to <code>tests/test_controller.py</code>, <code>tests/test_witness.py</code>, <code>tests/test_watch.py</code>, <code>tests/test_kill.py</code>, <code>tests/test_report.py</code> and <code>tests/test_demo.py</code>.</li>
+      <li>Controller. D45: a control token of this run that reaches the Witness other than as the host's own send never gives SEALED. From another source address or port, or with more than one token, it gives LEAK (reason that something on the path replaced the test token; list <code>stray_control_arrivals</code>). From the host's own source once too often or too late, or with no host copy to compare with, it gives NOT PROVEN (list <code>unclear_control_arrivals</code>). The evidence gains <code>control_not_from_host</code> and <code>control_unclear</code>. The Controller waits for every copy of a control before the next test, so a late datagram is not mistaken. Control tokens were already random for each run and check and never given to the sandbox, and tests now hold that.</li>
+      <li>Controller, smaller items. C4: the Probe's output is bounded (4096 bytes of output, 64 KiB of error text); more gives NOT PROVEN. C5: with the results file unwritable, LEAK exits 1, NOT PROVEN exits 2 and a SEALED with no hazard exits 3 (a SEALED with a hazard needing attention exits 2 as before); the secret check also sees the secret as JSON writes it. C6: NaN, Infinity, numbers too large to be finite and very deep nesting are refused, and results are written with no NaN. C8: the secret file is opened without waiting, only a regular file is read, at most 4096 bytes. R3: the results file is not written through a symbolic link at the last part of its path (not checked on Windows).</li>
+      <li>Witness. D46: the record store never refuses an arrival. It pushes out its oldest record, keeps a quarter of its room for records with no token and the rest for tokened ones, and reports <code>evicted</code>, <code>last_evicted</code> and <code>log_skipped</code>. The log is capped at 1 GiB for each start. A reader whose records were pushed out sees a gap: the Controller says NOT PROVEN and the watch raises its witness-gap alarm. P3: arrivals on descriptors above 1023 are recorded (poll, not select); the admin port is limited to 16 connections, 5 seconds idle and 10 seconds in all; a connection it cannot accept is counted (<code>dropped</code>, <code>accept_errors</code>); a handler that fails still leaves a record. P8: the secret file must be a regular file, belong to the user running the Witness, be closed to group and others (<code>chmod 600</code>) and not be a symbolic link; the log is not opened through a symbolic link; <code>--bind</code> and <code>--admin-bind</code> must be IP addresses; an IPv6 listener takes IPv6 only.</li>
+      <li>Watch and kill switch. D50 (W2): only Docker's own &quot;No such container&quot; or &quot;No such object&quot; means the container has gone. Docker not answering is a <code>docker-unanswered</code> warning, then a <code>docker-unanswered-streak</code> alarm at 3 in a row, and never a clean end. D48 (W7): the container is resolved once to its full id, and a name never seen running is refused at start (exit code 3). D47 (W4): <code>untokened</code> and <code>unknown-token</code> alerts are grouped by kind, with <code>folded</code> on every alert; in the test 592 made-up tokens gave 4 runs of the alert command. W5: a kill by hand during the ending acts until the results are built, afterwards is said not acted on; <code>kill-failed-at-end</code>; exit code 4 or 5 after a kill was set off. W6: <code>host-unreadable-streak</code> alarm at 3 unreadable readings in a row, with <code>readings</code>, <code>readings_unreadable</code> and a truthful <code>readable</code>. W8: no busy loop after a stop is asked for. W10: the alert command runs in its own session and its whole process group is stopped at the time limit. The tripwire follows D45 with <code>control-stray</code> (a leak kind, so <code>--kill-on leak</code> acts) and <code>control-unclear</code> alarms.</li>
+      <li>Report writer. D49: size limits and strict reading (R2, R3, R6, R7, R8, R11). D45 on the page: SEALED only if both lists of control arrivals are present and empty and both evidence flags are exactly false; a results file written before this change shows NOT PROVEN, with a line that says to run the checks again. New rows for the host watch (container id, readings, allowance figures) and for the number of alerts grouped into one line. This closes the open issue about the host-watch fields from the first round.</li>
+      <li>Demonstration and repository. R4: clean-up completes on Ctrl+C, kill and a closed terminal, and removes the temporary key folders first. R5: everything the demonstration makes carries a label for the run, only labelled things are removed, and it refuses to start if one of its names exists. R9: the image is pinned by digest and never fetched, and a missing image gives a message that names the pull command. R10: <code>.gitignore</code> has a section for keys and secrets.</li>
+      <li>Not fixed: P7 (test traffic always holds the text &quot;shield-&quot;). It needs a new token format across all four parts that make or read tokens, so it is recorded as a stated limit (threat model row 38) and left for the public Witness.</li>
+      <li>Documents updated: decisions D45 to D50 and dated notes under D13, D14, D32, D35, D36, D37, D38, D40, D43 and D44; the threat model (rows 5, 10, 11, 12, 16, 17, 26, 29, 33, 34 and 35 reworded, rows 37 to 40 added, and a line about files added to section 5); the README; the changelog; the proof list (<code>TESTING.html</code>: new rows SHD-171 to SHD-233, and the stale rows reset to not checked again); the sample reports; <code>docs/for-funders.html</code>. The earlier first-round open issues about the control token and the report page were marked closed.</li>
+      <li>The five sample reports sealed, leak, proxy leak, socket and kill in <code>docs/</code> were replaced by the reports of demonstration run 9440fe, made on the final tree after the third round (see the entry below). In every sample report the host's own address on this machine was replaced with the documentation address 192.0.2.1, by exact text replacement only, and the README says so beside the sample links. The watch-alarm sample was made again from a watch run by hand with no kill switch (see open issues).</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>Each builder planted faults in a copy of the project and saw its tests fail. Controller: 20 faults. Witness: 21. Watch and kill switch: every fault caught, then 4 more planted for the tripwire. Report writer: 19, then 22. Demonstration: 9. Where a fault first survived, a test was added until it failed: five times for the report writer, once for the Witness. All of this was seen on 19 November 2026, on the tree as it stood before the third round.</li>
+      <li>The full suite was run on 19 November 2026, one module at a time, on the tree as it stood before the third round: witness 127, probe 66, kill 50, report 229, watch 147, controller 235, demo 161. That is 1,015 tests, and all pass. The final figures are in the entry for the third round.</li>
+      <li>Before the third round, the demonstration was run on Docker 29.5.2 (run ab68f8) and every expectation was met. The sealed case gave SEALED on every route with the new control rule, so the host's own controls gave no false LEAK. In the case where the sandbox was opened mid-run, the alarm came 0.7 seconds after the network was attached, the network was cut 0.5 seconds after the alarm, and the container stopped 2.8 seconds after the alarm. The container was still stopped 2 seconds later. The six route-check cases took between 4.6 and 26.3 seconds each, and clean-up removed 8 containers and 2 networks, stopped 1 Witness and removed 2 temporary folders.</li>
+      <li>An independent blind check planted 56 faults of its own, one at a time, in a copy of the project. 17 were aimed at the control-token rule: 10 in the Controller, 3 in the tripwire and kill switch, and 4 in the report. 55 were caught and 1 was missed: giving every check's test-token alert one shared group in the watch, so that a second check's test token within the same minute would be folded into a later summary. A test was added (test tokens from two checks two seconds apart each alarm at once with their own label), and the fault now fails it. By calling the rule directly, the blind check also found a way a control token could still end as SEALED: sent as the second token in an arrival, behind a made-up one, to a Witness port the run does not test. The Witness kept only the first token, and nothing read that record. The same shape applied to a test token in second place. That led to the third round, recorded in the next entry.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>Every finding of the security review is now fixed or recorded as a limit. Fixed: all but P7. W4 is fixed in part, and R3 was fixed in part until the third round. P7 is not fixed and is a stated limit.</li>
+      <li>The open point from the first round is closed: a path that swaps the test token for this check's own control token gives LEAK, or NOT PROVEN where it cannot be told apart from the host's own send.</li>
+      <li>The planted faults show that the new tests do fail when a fix is taken out. They show nothing about faults nobody planted.</li>
+      <li>The threat model no longer says &quot;Handled&quot; where a limit remains, and has rows for a copied control token, test traffic that can be recognised, made-up tokens and <code>--kill-on alarm</code>, and a flood of the Witness's record store.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>Limits left by these fixes:
+        <ul>
+          <li>A copy of a control that forges the host's exact source address and port, and a repeat from the same source on TCP, cannot be told apart from the host's own send. They give NOT PROVEN, not LEAK (D45).</li>
+          <li>A flood of 75,000 or more forged tokens between two reads can still push out an unread test token. The Controller then says NOT PROVEN and the watch raises an alarm, so <code>--kill-on alarm</code> acts and <code>--kill-on leak</code> does not. Past 1 GiB the Witness's log no longer holds every record (D46).</li>
+          <li>P7 is not fixed: test traffic always holds the text &quot;shield-&quot;, so a filter could block the tests alone. It is to be fixed with the public Witness, because it needs a new token format across all four parts (threat model row 38).</li>
+          <li>With <code>--kill-on alarm</code>, anyone who can reach the Witness's ports can stop the run with one made-up token. This is a decision waiting for the owner: whether a made-up token should still be an alarm at that level (D47, threat model row 39).</li>
+          <li>The symbolic link checks on the report page, the Controller's results file and (from the third round) the watch's files cover the last part of the path only, and are not made on Windows (D49).</li>
+          <li>A SIGUSR1 in the instant after the watch's signal handlers are put back still ends the process.</li>
+          <li>A watch that ends early on a set-up error writes no results file.</li>
+          <li>A hung Docker can stall one look for up to 15 seconds.</li>
+          <li>The heartbeat's verdict and the tripwire may both name the same arrival.</li>
+          <li>A very small timing gap remains in the demonstration's clean-up before a temporary folder is recorded.</li>
+        </ul>
+      </li>
+      <li>The new rows of the proof list, and the rows reset to not checked again, have not been marked by a checker.</li>
+      <li><code>docs/sample-report-watch-alarm.html</code> was made again on 19 November 2026 from a watch run by hand with no kill switch: a container with no network was moved to an open network after the gate passed, and the watch raised its first alarm on the next look. Its results file is <code>reports/alarm-nokill.json</code>, which is not kept in the repository. The demonstration itself cannot make this case, because its mid-run case always sets <code>--kill-on leak</code>.</li>
+      <li>Not checked: the file-mode and symbolic link checks on systems other than Linux, and Docker Desktop and Podman.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
+<h2>19 November 2026: step 9, third round of fixes</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>19 November 2026</td></tr>
+  <tr><td>Step</td><td>Step 9, third round of fixes. Every token in an arrival counts, and the watch's own files</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>One decision was recorded and built: D51 (see the <a href="decisions.html">decision record</a>), with dated notes under D16, D40, D45 and D46. Code changed in <code>shield/witness.py</code>, <code>shield/controller.py</code>, <code>shield/watch.py</code> and <code>shield/report.py</code>, with tests in the matching test files. It followed the independent blind check of the second round, which found that a control token or a test token in second place in an arrival, behind a made-up token, on a Witness port the run does not test, was not read by anything.</li>
+      <li>Witness. Every record carries <code>tokens</code>: every token of valid form found in the arrival, in order, no repeats, at most 16. <code>token</code> and <code>several_tokens</code> keep their meaning. Web and HTTPS arrivals are now read through the headers and a body up to its Content-Length, inside the 2048-byte limit. A record that holds any token is kept in the tokened part of the store. Not read: anything past the read limits (2048 bytes for web, 256 for TCP, UDP and DNS), a body with no Content-Length beyond what came with the headers, the TLS handshake, and a token split across DNS labels.</li>
+      <li>Finding of this round, fixed: delayed records. Before this round, raw TCP data whose sender then held the connection open was recorded only after 5.0 seconds, later than the Controller's 3 second wait. This was measured. It is older than the step 9 review and was not among its findings. Now a web, HTTPS or raw TCP arrival is recorded within about one second of its first data (quiet limit 0.25 seconds, total 1.0 second: <code>HTTP_QUIET_SECONDS</code>, <code>HTTP_MORE_SECONDS</code>, <code>RAW_TCP_QUIET_SECONDS</code>, <code>RAW_TCP_MORE_SECONDS</code>).</li>
+      <li>Controller. A token of this run counts in any position of any arrival, on every port. A test token anywhere means the test arrived (LEAK). A mark is taken before the first check and every record from it is read at the end, on every port. STRAY (LEAK) if the arrival holds any other token as well, in any position, or comes from a different source than the host's own copy of that control. UNCLEAR (NOT PROVEN) if it holds the token alone and either comes from the host's own source but after the next test began, or once more than the host sent, or somewhere other than where the host sent it, or no host copy was seen in time at its own place, so there is no source to compare with. Also UNCLEAR: an arrival during the run, on any port, that may hold a token not listed (an older Witness, or a full list of 16), unless a token of this run is listed in it.</li>
+      <li>Watch. The tripwire reads every token. A test token of the watch in any place on any port is a test-token leak alarm. Test-token alarms from different checks are never grouped together. An arrival that may hide a token is an unknown-token alarm kept out of the flood group (<code>may_hide_tokens</code>). R3 is now fixed for the watch too: its results file and alerts file are not written through a symbolic link, and its secret check sees a secret as JSON writes it. If the alerts file cannot be opened the watch says &quot;could not open the alerts file&quot;, exits 3 and runs nothing. If the results cannot be written it says &quot;could not write the results&quot;, writes no results file or report, and exits with the code it would have had (1, 2, 4 or 5), or 3 if that would have been 0.</li>
+      <li>Report. The two headings now read &quot;Control tokens of this run that did not come from the host's own send&quot; and &quot;Control tokens of this run that could not be told apart from the host's own send&quot;, each with a line saying where the copy came from. A record with more than one token shows &quot;Every token seen in this one arrival&quot;.</li>
+      <li>Documents updated: decision D51 and four dated notes; the threat model (rows 16, 17, 33, 37, 39 and 40 reworded, row 41 added, section 5 corrected); the README; the changelog; the proof list (<code>TESTING.html</code>: new rows SHD-234 to SHD-247, and rows whose behaviour changed reset to not checked again); <code>docs/for-funders.html</code>; and all six sample reports, made again from the final tree.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>Each builder planted faults in a copy and saw its tests fail. Witness: 12, then 4, then 3. Controller: 7. Watch: each of its plants. Report: 4. All were caught at the end.</li>
+      <li>The full suite was run on the final tree on 19 November 2026, one module at a time: witness 139, probe 66, kill 50, report 231, watch 157, controller 242, demo 161. That is 1,046 tests, and all pass.</li>
+      <li>The demonstration was run again on the final tree (run 9440fe, Docker 29.5.2) and every expectation was met. In the case where the sandbox was opened mid-run, the alarm came 0.7 seconds after the network was attached, the network was cut 0.6 seconds after the alarm, the container stopped 2.9 seconds after the alarm, and 3.4 seconds passed from the arrival at the Witness to the stop.</li>
+      <li>The watch-alarm sample was made by hand on the final tree with no kill switch: 5 heartbeats, 56 alarms, exit code 1.</li>
+      <li>In every sample report the host's own address was replaced with the documentation address 192.0.2.1, by exact text replacement.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>The two ways a control token or a test token could still end as SEALED, in second place on a port the run does not test, are closed. The delay in recording raw TCP data is fixed.</li>
+      <li>The one fault the blind check's planted faults missed, one shared group for every check's test-token alert in the watch, is now caught by a new test.</li>
+      <li>R3 is fixed for the watch's own files. It is no longer fixed in part, except for the two stated limits below.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>Not read by the Witness, so a token there is not seen: anything past the read limits, a body with no Content-Length beyond what came with the headers, the TLS handshake, and a token split across DNS labels (threat model row 41).</li>
+      <li>If the host's own control is lost and something on the same machine sends it again from the host's exact address and port before the test begins, it is counted as the host's own.</li>
+      <li>A list stops at 16 tokens. An arrival past that gives NOT PROVEN unless it lists a token of this run.</li>
+      <li>The symbolic link checks cover the last part of the path only, and are not made on Windows.</li>
+      <li>The limits of the second round stand: P7 (test traffic holds the text &quot;shield-&quot;); <code>--kill-on alarm</code> and a made-up token, which is a decision waiting for the owner; a flood of 75,000 or more forged tokens between two reads; the early-exit and signal limits; a hung Docker.</li>
+      <li>The new rows of the proof list, and the rows reset to not checked again, have not been marked by a checker.</li>
     </ul>
   </td></tr>
 </table>

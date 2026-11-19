@@ -88,7 +88,7 @@
   <tr><td>No</td><td>Either</td><td><span class="warn">NOT PROVEN</span> (the check itself failed)</td></tr>
 </table>
 </div>
-<p>A failed connection alone is never called a pass.</p>
+<p>A failed connection alone is never called a pass. A control token that reaches the witness other than as the host's own send is never SEALED: it is a LEAK, or NOT PROVEN where it cannot be told apart from the host's own send.</p>
 
 <h2>4. What it checks</h2>
 <div class="scroll">
@@ -113,7 +113,7 @@
 <ul>
   <li><b>Before:</b> run every check. Any LEAK or NOT PROVEN means the run should not start.</li>
   <li><b>During, heartbeat:</b> repeat every route check on a timer, so a setting changed mid-run is caught. Only C12 (name collision) is left out.</li>
-  <li><b>During, tripwire:</b> any token reaching the witness raises an alert at once.</li>
+  <li><b>During, tripwire:</b> any token reaching the witness raises an alert at once, except the host's own copies of a control.</li>
   <li><b>During, host watch:</b> the watch reads the sandbox's transmitted byte count from the host, as Docker reports it. Docker only in the first version.</li>
   <li><b>Kill switch:</b> on LEAK or tripwire, cut the sandbox's network, then stop it, and record how long that took. The operator can also trigger it by hand.</li>
 </ul>

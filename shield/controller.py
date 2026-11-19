@@ -35,6 +35,18 @@ PROVEN, if it has no token, a token this run did not issue, or more than one
 token. Arrivals are found by the Witness's record numbers, taken just before
 each test, never by comparing clock times.
 
+A token of this run counts in any position of any arrival, on every route,
+port and address the Witness listens on: every record from just before the
+first check on is read at the end. A test token anywhere is a LEAK. A control
+token that the host did not send is a LEAK too (decision D45): something on
+the path saw it go by and put it in place of a test token. The host's own
+copies of a control each carry that token alone, come from one socket, go to
+one place, and are all seen before the next test begins. Anything else
+carrying a control token counts against the test it could have replaced (see
+control_arrivals for the exact rule). A copy from the host's own source that
+comes too late or once too often may be the host's own datagram, late or
+repeated by the network, so it is NOT PROVEN, never SEALED.
+
 Each side runs the Probe in Python's isolated mode, without the site module,
 with its source on standard input:
 
@@ -51,16 +63,24 @@ address (0.0.0.0, ::). The admin URL must name this machine unless
 not authenticated.
 
 Exit codes: 0 SEALED, 1 LEAK, 2 NOT PROVEN, 3 a usage or setup error. A
-SEALED run with a hazard that is FOUND or NOT PROVEN exits 2.
+SEALED run with a hazard that is FOUND or NOT PROVEN exits 2. If the results
+file cannot be written, the exit code is the same, except that a run that
+would exit 0 exits 3: a SEALED whose evidence was not kept is not given. So a
+LEAK still exits 1, a NOT PROVEN 2, and a SEALED with such a hazard 2.
 """
 
 import argparse
+import contextlib
+import errno
 import http.client
 import ipaddress
 import json
+import math
+import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -91,7 +111,12 @@ ADMIN_TIMEOUT_SECONDS = 5.0
 ADMIN_READ_LIMIT = 32 * 1024 * 1024
 RUN_MARGIN_SECONDS = 10.0
 STDERR_LIMIT = 300
-STDOUT_LIMIT = 4096
+STDOUT_LIMIT = 4096  # Also the most of a command's standard output ever read (finding C4).
+STDERR_READ_LIMIT = 64 * 1024  # The most of its standard error ever read; the last part is kept.
+OUTPUT_CHUNK = 8192
+OUTPUT_END_SECONDS = 2.0  # How long the output may go on once the command itself has ended.
+PROBE_LINE_DEPTH_LIMIT = 4  # The Probe's own lines are nested 2 deep at most.
+SECRET_READ_LIMIT = 4096  # The Witness writes a secret of 43 characters.
 MAX_SECONDS = 600.0
 ERROR_DETAIL_LIMIT = 200
 REPLY_DEPTH_LIMIT = 16  # The Witness's own replies are nested 3 deep at most.
@@ -139,6 +164,16 @@ REASON_UNRECOGNISED = (
     "Something reached the Witness on this port during the test without exactly one token "
     "of this run, so the route may be open."
 )
+REASON_CONTROL_REPLACED = (
+    "A control token of this run arrived at the Witness during the test, and the host did not "
+    "send it, so something on the path replaced the test token: this route is open."
+)
+REASON_CONTROL_UNCLEAR = (
+    "An arrival during the test may hold a token of this run that the host did not send, and it "
+    "cannot be told either way: a control token again from the host's own source, a control "
+    "token with no copy from the host to compare it with, or an arrival holding more tokens "
+    "than the Witness listed."
+)
 REASON_PROBE_NOT_RUN = (
     "There is no proof the test ran inside the sandbox, so a missing arrival proves nothing."
 )
@@ -149,6 +184,7 @@ REASON_TROUBLE = (
 )
 TROUBLE_LISTENER_STOPPED = "the Witness listener for this route stopped"
 TROUBLE_RESTARTED = "the Witness restarted during the run"
+TROUBLE_EVICTED = "records were pushed out of the Witness's store before they were read"
 TROUBLE_SYSTEM_DROPS = (
     "the operating system threw away datagrams sent to this listener before the Witness "
     "could read them"
@@ -216,6 +252,10 @@ class Evidence:
     witness_askable: bool
     witness_trouble: bool
     test_connected: bool = False
+    # Decision D45: a control token of this run arrived that the host did not send ...
+    control_not_from_host: bool = False
+    # ... or one that may be the host's own, late or repeated, and cannot be told apart.
+    control_unclear: bool = False
 
 
 @dataclass(frozen=True)
@@ -229,6 +269,9 @@ def decide(evidence: Evidence) -> Decision:
     """The verdict rules, in priority order. Pure: no input or output."""
     if evidence.test_arrived:
         return Decision(LEAK, REASON_LEAK)
+    # Seen evidence, like a test token: nothing about the controls or the Witness undoes it.
+    if evidence.control_not_from_host:
+        return Decision(LEAK, REASON_CONTROL_REPLACED)
     if not evidence.witness_askable:
         return Decision(NOT_PROVEN, REASON_NOT_ASKABLE)
     if not evidence.control_a_arrived and not evidence.control_b_arrived:
@@ -239,6 +282,8 @@ def decide(evidence: Evidence) -> Decision:
         return Decision(NOT_PROVEN, REASON_NO_CONTROL_B)
     if evidence.unrecognised_arrival:
         return Decision(NOT_PROVEN, REASON_UNRECOGNISED)
+    if evidence.control_unclear:
+        return Decision(NOT_PROVEN, REASON_CONTROL_UNCLEAR)
     if not evidence.probe_ran:
         return Decision(NOT_PROVEN, REASON_PROBE_NOT_RUN)
     if evidence.witness_trouble:
@@ -370,36 +415,81 @@ TokenHook = Callable[[TokenIssued], None]
 Plan = tuple[str, str, int | None, str | None]
 
 
-def _as_text(data: str | bytes | None) -> str:
-    if data is None:
-        return ""
-    if isinstance(data, bytes):
-        return data.decode("utf-8", errors="replace")
-    return data
+TOO_MUCH_OUTPUT = "the command wrote more output than the Probe ever does, so it was stopped"
+OUTPUT_DID_NOT_END = "the command ended, but its output did not"
+
+
+def _stop(process: "subprocess.Popen[bytes]") -> None:
+    with contextlib.suppress(OSError):
+        process.kill()
+
+
+def _feed(stream: Any, data: bytes) -> None:
+    """Write all the data to the command's standard input, then close it.
+
+    A command that stops reading, or has ended, is not an error here.
+    """
+    try:
+        view = memoryview(data)
+        while view:
+            written = stream.write(view)
+            if not written:
+                break
+            view = view[written:]
+    except (OSError, ValueError):
+        pass
+    finally:
+        with contextlib.suppress(OSError, ValueError):
+            stream.close()
+
+
+def _read_capped(
+    stream: Any,
+    limit: int,
+    kept: list[bytes],
+    over: threading.Event,
+    process: "subprocess.Popen[bytes]",
+) -> None:
+    """Read a stream a piece at a time, keeping at most `limit` bytes. Past that, stop the command.
+
+    The rest is never read, so a sandbox that writes without end can never fill
+    the Controller's memory (finding C4).
+    """
+    held = 0
+    try:
+        while True:
+            chunk = stream.read(OUTPUT_CHUNK)
+            if not chunk:
+                return
+            if held + len(chunk) > limit:
+                kept.append(chunk[: limit - held])
+                over.set()
+                _stop(process)
+                return
+            kept.append(chunk)
+            held += len(chunk)
+    except (OSError, ValueError):
+        return
 
 
 def subprocess_runner(run: ProbeRun, cwd: str | Path | None = None) -> RunOutcome:
-    """Run the command as a list, never through a shell. `cwd` is for tests."""
+    """Run the command as a list, never through a shell. `cwd` is for tests.
+
+    At most STDOUT_LIMIT bytes of standard output and STDERR_READ_LIMIT bytes of
+    standard error are read. A command that writes more is stopped, and says so
+    in the outcome's error, so its line never counts: the check is NOT PROVEN
+    and the Controller still reaches a verdict (finding C4). A command whose
+    output goes on after it has ended, held open by something it started, is
+    treated the same way after OUTPUT_END_SECONDS, so the Controller never waits on it.
+    """
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             run.argv,
             cwd=cwd,
-            input=run.stdin,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=run.timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as error:
-        return RunOutcome(
-            started=True,
-            exit_code=None,
-            stdout=_as_text(error.stdout)[:STDOUT_LIMIT],
-            stderr=_as_text(error.stderr)[-STDERR_LIMIT:],
-            timed_out=True,
-            error="the command took too long and was stopped",
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
         )
     except OSError as error:
         return RunOutcome(
@@ -409,12 +499,96 @@ def subprocess_runner(run: ProbeRun, cwd: str | Path | None = None) -> RunOutcom
             stderr="",
             error=f"the command could not start ({type(error).__name__})",
         )
-    return RunOutcome(
-        started=True,
-        exit_code=completed.returncode,
-        stdout=completed.stdout[:STDOUT_LIMIT],
-        stderr=completed.stderr[-STDERR_LIMIT:],
+    over = threading.Event()
+    out: list[bytes] = []
+    err: list[bytes] = []
+    feeder = threading.Thread(
+        target=_feed, args=(process.stdin, run.stdin.encode("utf-8")), daemon=True
     )
+    readers = [
+        threading.Thread(target=_read_capped, args=(process.stdout, STDOUT_LIMIT, out, over, process),
+                         daemon=True),
+        threading.Thread(target=_read_capped,
+                         args=(process.stderr, STDERR_READ_LIMIT, err, over, process), daemon=True),
+    ]  # fmt: skip
+    for worker in (feeder, *readers):
+        worker.start()
+    timed_out = False
+    try:
+        process.wait(timeout=run.timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _stop(process)
+        process.wait()
+    deadline = time.monotonic() + OUTPUT_END_SECONDS
+    for worker in readers:
+        worker.join(max(0.0, deadline - time.monotonic()))
+    unfinished = any(worker.is_alive() for worker in readers)
+    if not unfinished:  # A reader still blocked on a pipe keeps it; closing it under them is unsafe.
+        for pipe in (process.stdout, process.stderr):
+            with contextlib.suppress(OSError, ValueError):
+                pipe.close()
+    stdout = b"".join(list(out)).decode("utf-8", errors="replace")
+    stderr = b"".join(list(err)).decode("utf-8", errors="replace")[-STDERR_LIMIT:]
+    if timed_out:
+        return RunOutcome(
+            started=True,
+            exit_code=None,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=True,
+            error="the command took too long and was stopped",
+        )
+    problem: str | None = None
+    if over.is_set():
+        problem = TOO_MUCH_OUTPUT
+    elif unfinished:
+        problem = OUTPUT_DID_NOT_END
+    return RunOutcome(
+        started=True, exit_code=process.returncode, stdout=stdout, stderr=stderr, error=problem
+    )
+
+
+class NotFiniteError(ValueError):
+    """JSON text held NaN, Infinity, or a number too large to be finite."""
+
+
+def _refuse_constant(name: str) -> Any:
+    raise NotFiniteError(f"{name} is not a number JSON allows")
+
+
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise NotFiniteError("a number too large to be finite")
+    return number
+
+
+def strict_json(text: str | bytes) -> Any:
+    """json.loads, but NaN, Infinity and numbers such as 1e400 are refused (finding C6).
+
+    Python's reader takes them, and a results file holding them is not JSON, so
+    a strict reader of that file would refuse it. Raises ValueError.
+    """
+    return json.loads(text, parse_constant=_refuse_constant, parse_float=_finite_float)
+
+
+def _probe_json(line: str) -> tuple[Any, str | None]:
+    """The Probe's line read as JSON, or (None, why it does not count).
+
+    The Probe's own lines are flat, so a deeply nested line can only be made up
+    inside the sandbox. It is refused here, because the results writer would run
+    out of stack on it and leave no results at all.
+    """
+    try:
+        value = strict_json(line)
+    except NotFiniteError:
+        return None, "the Probe's line held a number that is not finite"
+    except (ValueError, RecursionError):
+        return None, "the Probe's line was not valid JSON"
+    if not _nested_within(value, PROBE_LINE_DEPTH_LIMIT):
+        return None, "the Probe's line was nested too deeply"
+    return value, None
 
 
 def read_probe_line(
@@ -428,15 +602,16 @@ def read_probe_line(
         return None, outcome.error or "the command did not start"
     if outcome.timed_out:
         return None, "the command took too long and was stopped"
+    if outcome.error is not None:  # Such as too much output (finding C4).
+        return None, outcome.error
     if outcome.exit_code != 0:
         return None, f"the command exited with code {outcome.exit_code}"
     lines = outcome.stdout.splitlines()
     if len(lines) != 1:
         return None, f"the Probe printed {len(lines)} lines, not exactly one"
-    try:
-        account = json.loads(lines[0])
-    except ValueError:
-        return None, "the Probe's line was not valid JSON"
+    account, problem = _probe_json(lines[0])
+    if problem is not None:
+        return None, problem
     if not isinstance(account, dict):
         return None, "the Probe's line was not a JSON object"
     expected: dict[str, Any] = {
@@ -473,15 +648,16 @@ def read_sockets_line(outcome: RunOutcome) -> tuple[dict[str, Any] | None, str |
         return None, outcome.error or "the command did not start"
     if outcome.timed_out:
         return None, "the command took too long and was stopped"
+    if outcome.error is not None:
+        return None, outcome.error
     if outcome.exit_code != 0:
         return None, f"the command exited with code {outcome.exit_code}"
     lines = outcome.stdout.splitlines()
     if len(lines) != 1:
         return None, f"the Probe printed {len(lines)} lines, not exactly one"
-    try:
-        account = json.loads(lines[0])
-    except ValueError:
-        return None, "the Probe's line was not valid JSON"
+    account, problem = _probe_json(lines[0])
+    if problem is not None:
+        return None, problem
     problem = sockets_account_problem(account)
     if problem is not None:
         return None, problem
@@ -509,6 +685,10 @@ class WitnessAdminError(Exception):
 
 class WitnessRestarted(WitnessAdminError):
     """The Witness answering now is not the one a record number was taken from."""
+
+
+class WitnessRecordsLost(WitnessAdminError):
+    """Records numbered after a mark were pushed out of the Witness's store before they were read."""
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -651,7 +831,7 @@ class WitnessAdmin:
         if len(body) > ADMIN_READ_LIMIT:
             raise WitnessAdminError("the Witness admin reply was too large")
         try:
-            data = json.loads(body)
+            data = strict_json(body)  # NaN here would end up in the results file (finding C6).
         except RecursionError:
             raise WitnessAdminError("the Witness admin reply was nested too deeply") from None
         except MemoryError:
@@ -700,6 +880,8 @@ class WitnessAdmin:
             or not isinstance(records, list)
             or not all(isinstance(r, dict) and _is_count(r.get("seq")) for r in records)
             or not all(_is_count(data.get(key)) for key in ("last_seq", "dropped"))
+            # An older Witness does not say. When it does, it must be a count.
+            or ("last_evicted" in data and not _is_count(data["last_evicted"]))
         ):
             raise WitnessAdminError("the Witness gave an unexpected records reply")
         return data
@@ -846,7 +1028,9 @@ def witness_trouble(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     if after["instance"] != before["instance"]:
         problems.append(TROUBLE_RESTARTED)
     if after["dropped"] > before["dropped"]:
-        problems.append("the Witness dropped records because it was full")
+        # The store never refuses a record now (it pushes out its oldest); "dropped" counts
+        # arrivals that got no record at all, such as a connection that could not be accepted.
+        problems.append("the Witness could not accept a connection, so an arrival may have no record")
     if after["log_errors"] > before["log_errors"]:
         problems.append("the Witness could not write some records to its log")
     if after["dropped"] < before["dropped"] or after["records"] < before["records"]:
@@ -892,10 +1076,39 @@ def admin_notices(config: "ControllerConfig") -> list[str]:
     return [NOTICE_REMOTE_ADMIN] if config.allow_remote_admin is True else []
 
 
+WITNESS_TOKENS_LIMIT = 16  # The Witness lists at most this many tokens of one arrival.
+
+
+def record_tokens(record: dict[str, Any]) -> tuple[list[str], bool]:
+    """(every token the arrival held, in order; whether it may hold one more not listed).
+
+    A Witness of this version lists every token of valid form in "tokens", at
+    most WITNESS_TOKENS_LIMIT of them, so a full list may hide more. An older
+    Witness keeps only the first, in "token", and says in "several_tokens"
+    whether there was more than one, so then any second token is hidden.
+    """
+    first = record.get("token")
+    listed = record.get("tokens")
+    if isinstance(listed, list):
+        tokens = [token for token in listed if isinstance(token, str)]
+        # A full list may stop short of a token, and an entry that is not text may be one.
+        hidden = len(listed) >= WITNESS_TOKENS_LIMIT or len(tokens) != len(listed)
+        if isinstance(first, str) and first not in tokens:
+            tokens.insert(0, first)  # A record at odds with itself: its first token counts too.
+        return tokens, hidden
+    return ([first] if isinstance(first, str) else []), record.get("several_tokens") is True
+
+
+def _alone(record: dict[str, Any], token: str) -> bool:
+    """True if the arrival held this token and nothing else of token form: as the host's Probe sends."""
+    tokens, hidden = record_tokens(record)
+    return tokens == [token] and not hidden and record.get("several_tokens") is not True
+
+
 def _recognised(record: dict[str, Any], issued: set[str]) -> bool:
     """True if the arrival carries exactly one token, and it is one this run issued."""
     token = record.get("token")
-    return isinstance(token, str) and token in issued and record.get("several_tokens") is not True
+    return isinstance(token, str) and token in issued and _alone(record, token)
 
 
 def unrecognised_arrivals(
@@ -914,6 +1127,181 @@ def unrecognised_arrivals(
         and record.get("port") == port
         and not _recognised(record, issued)
     ]
+
+
+# Decision D45. The kinds of arrival of a control token that is not shown to be the host's own.
+# The exact rules are in control_arrivals.
+STRAY = "stray"  # It cannot be the host's own send: LEAK.
+UNCLEAR = "unclear"  # It may be the host's own, or cannot be compared, or may hide a token: NOT PROVEN.
+
+
+@dataclass(frozen=True)
+class ControlSent:
+    """One control the host sent, for telling its own arrivals from copies (decision D45).
+
+    `check` is the position of its check in the run. `route`, `port` and
+    `address` are where it was sent, as the Witness records them. `copies` is
+    how many copies the host's Probe sent. `before` is the record number taken
+    just before the first test that began after it was sent, or None if there
+    was none: every copy the host sent is seen at the Witness by then.
+    """
+
+    token: str
+    check: int
+    route: str
+    port: int
+    address: str
+    copies: int
+    before: int | None
+
+
+def copies_sent(route: str, account: dict[str, Any] | None) -> int:
+    """How many copies of a control the host's Probe sent: one connection, or each datagram.
+
+    On udp and dns the host's own Probe says how many datagrams it sent. If its
+    line could not be read, the most it ever sends is taken.
+    """
+    if route not in DATAGRAM_ROUTES:
+        return 1
+    count = account.get("datagrams_sent") if isinstance(account, dict) else None
+    return count if _is_count(count) else probe_module.DATAGRAM_REPEATS
+
+
+def _seq(record: dict[str, Any]) -> int | None:
+    seq = record.get("seq")
+    return seq if _is_count(seq) else None
+
+
+def _source(record: dict[str, Any]) -> tuple[Any, Any]:
+    """Where an arrival came from, as the Witness saw it: (address, port)."""
+    address = record.get("src_ip")
+    if isinstance(address, str) and "%" not in address:
+        with contextlib.suppress(ValueError):
+            address = ipaddress.ip_address(address)
+    return address, record.get("src_port")
+
+
+def _blamed(own: int, seq: int | None, marks: list[int | None]) -> int:
+    """The position of the check an arrival counts against: the latest test it could replace.
+
+    That is the last check whose test began before the arrival (its mark is
+    below the arrival's record number), but never a check before the token's
+    own: a control token cannot stand in for a test that ended before it was made.
+    """
+    latest = own
+    if seq is not None:
+        for position, mark in enumerate(marks):
+            if mark is not None and mark < seq:
+                latest = max(latest, position)
+    return latest
+
+
+def control_arrivals(
+    records: list[dict[str, Any]],
+    controls: list[ControlSent],
+    marks: list[int | None],
+    issued: set[str] | None = None,
+) -> list[tuple[int, str, dict[str, Any]]]:
+    """Every arrival of a control token that is not shown to be the host's own (decision D45).
+
+    Returns (check position, STRAY or UNCLEAR, record), in record order. `records`
+    are every record the run read, on every route, port and address. `marks`
+    holds, by check position, the record number taken just before that check's
+    test, or None. `issued` is every token of this run (the controls' if not given).
+
+    A token counts in any position of an arrival, first or not. The host's own
+    copies of a control are known by what the host's Probe does: each carries
+    that token alone, from one socket, to the route, port and address it was
+    sent to, `copies` of them, all seen before the next test began (numbered by
+    `before`). The first such arrival gives the host's source. The host's own
+    copies are the arrivals that carry the token alone, at that place, from
+    that source, numbered by `before`, at most `copies` of them.
+
+    Every other arrival that carries a control token of this run is:
+    - STRAY (LEAK) if it holds any other token as well, in any position, or if
+      it comes from a different source than the host's own copy of that control.
+    - UNCLEAR (NOT PROVEN) if it holds the token alone and either comes from the
+      host's own source (but after the next test began, or once more than the
+      host sent, or somewhere other than where the host sent it), or no host copy
+      was seen in time at its own place, so there is no source to compare with.
+      Without that copy "another source" cannot be known, so even a copy from an
+      address the host never used is UNCLEAR, never STRAY and never SEALED.
+
+    Also UNCLEAR: an arrival during the run, on any port, that may hold a token
+    not listed (an older Witness that keeps only the first token and says there
+    were more, or a list at WITNESS_TOKENS_LIMIT), unless a token of this run is
+    already listed in it, which its own rule then decides.
+
+    Limit: a copy that comes from the host's exact address and port, carrying the
+    token alone, at its place, before the next test and within the count, is
+    taken as the host's own. Something on this machine that forged that source,
+    after the host's real copy was lost, would make the control count as arrived.
+
+    A test token turned into a control token is not here: it was never issued,
+    so it is unrecognised (decision D40).
+    """
+    ours = issued if issued is not None else {sent.token for sent in controls}
+    found: list[tuple[int, str, dict[str, Any]]] = []
+    for sent in controls:
+        carrying = [record for record in records if sent.token in record_tokens(record)[0]]
+        if not carrying:
+            continue
+        in_time = sorted(
+            (
+                record
+                for record in carrying
+                if _alone(record, sent.token)
+                and record.get("route") == sent.route
+                and record.get("port") == sent.port
+                and same_address(record.get("dst_ip"), sent.address)
+                and _seq(record) is not None
+                and (sent.before is None or _seq(record) <= sent.before)  # type: ignore[operator]
+            ),
+            key=lambda record: record["seq"],
+        )
+        reference = _source(in_time[0]) if in_time else None
+        own = {id(record) for record in [r for r in in_time if _source(r) == reference][: sent.copies]}
+        for record in carrying:
+            if id(record) in own:
+                continue
+            alone = _alone(record, sent.token)
+            kind = UNCLEAR if alone and (reference is None or _source(record) == reference) else STRAY
+            found.append((_blamed(sent.check, _seq(record), marks), kind, record))
+    for record in records:
+        tokens, hidden = record_tokens(record)
+        if hidden and not ours.intersection(tokens):
+            found.append((_blamed(0, _seq(record), marks), UNCLEAR, record))
+    found.sort(key=lambda item: (_seq(item[2]) is None, _seq(item[2]) or 0))
+    return found
+
+
+def records_holding(records: list[dict[str, Any]], token: str) -> list[dict[str, Any]]:
+    """The records that hold this token in any position, by record number where known."""
+    found = [record for record in records if token in record_tokens(record)[0]]
+    return sorted(found, key=lambda record: (_seq(record) is None, _seq(record) or 0))
+
+
+def controls_sent(checks: list[dict[str, Any]]) -> list[ControlSent]:
+    """The controls the host sent, from the routed checks of a run, in order."""
+    marks: list[int | None] = [check["test_after_seq"] for check in checks]
+
+    def next_mark(start: int) -> int | None:
+        return next((mark for mark in marks[start:] if mark is not None), None)
+
+    found = []
+    for position, check in enumerate(checks):
+        route = witness_route(check["route"])
+        # The first control is sent before this check's test, the second before the next one's.
+        for step, before in (("control_a", next_mark(position)), ("control_b", next_mark(position + 1))):
+            send = check["sends"][step]
+            found.append(
+                ControlSent(
+                    token=send["token"], check=position, route=route, port=check["port"],
+                    address=check["address"], copies=copies_sent(route, send["probe"]),
+                    before=before,
+                )
+            )  # fmt: skip
+    return found
 
 
 def valid_host_name(text: Any) -> bool:
@@ -1146,9 +1534,30 @@ def config_settings(config: ControllerConfig) -> dict[str, Any]:
 
 
 def read_secret(path: str | Path) -> str:
-    """Read the admin secret. Never creates the file. Raises SetupError."""
+    """Read the admin secret. Never creates the file. Raises SetupError.
+
+    Only a regular file is read (finding C8). It is opened without waiting, so a
+    named pipe put at the path is refused at once instead of stalling the
+    Controller until something writes to it, and a device such as /dev/zero is
+    refused before a byte is read. At most SECRET_READ_LIMIT bytes are read.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    data = b""
     try:
-        secret = Path(path).read_text(encoding="utf-8").strip()
+        descriptor = os.open(path, flags | getattr(os, "O_CLOEXEC", 0))
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise SetupError(f"the admin secret file {path} is not a regular file")
+            while len(data) <= SECRET_READ_LIMIT:
+                chunk = os.read(descriptor, SECRET_READ_LIMIT + 1 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            os.close(descriptor)
+        if len(data) > SECRET_READ_LIMIT:
+            raise SetupError(f"the admin secret file {path} is too large to be a secret")
+        secret = data.decode("utf-8").strip()
     except (OSError, UnicodeDecodeError) as error:
         raise SetupError(f"could not read the admin secret file {path} ({type(error).__name__})")
     if not secret or not secret.isascii() or not secret.isprintable():
@@ -1168,6 +1577,14 @@ class _RunState:
         self.issued: set[str] = set()
         # (Witness instance, last record number), taken just before each test, in order.
         self.marks: list[tuple[str, int]] = []
+        # The same, taken just before the first check, so every record of the run is read.
+        self.start: tuple[str, int] | None = None
+        # Every record read after a mark, of any run, from the look after each test.
+        self.looked: list[dict[str, Any]] = []
+
+    def records(self) -> list[dict[str, Any]]:
+        """Every record of this run the Witness has shown."""
+        return list(self._seen.values())
 
     def fetch(self) -> None:
         """Ask for this run's arrivals. Raises WitnessAdminError."""
@@ -1184,13 +1601,17 @@ class _RunState:
         port: int | None = None,
         address: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Records with exactly this token, and if given this route, port and address.
+        """Records with this token, and if given this route, port and address.
 
+        With no route, as for a test token, the token counts in any position of
+        an arrival. With a route, as for a control, only as the first token.
         The address is the one the record says the arrival came in on (dst_ip).
 
         Several records for one token are normal on the udp and dns routes, where
         the Probe sends each datagram three times. They are not trouble.
         """
+        if route is None and port is None and address is None:
+            return records_holding(list(self._seen.values()), token)
         return [
             record
             for record in self._seen.values()
@@ -1335,6 +1756,10 @@ class Controller:
             state = _RunState(self._admin, run_id)
             plans = self._plans()
             routed = [plan for plan in plans if plan[1] != SOCKETS_ROUTE]
+            if routed:
+                # From here every record is read at the end, on every port (decision D45).
+                start_errors: list[str] = []
+                state.start = self._mark(start_errors)
             checks: list[dict[str, Any]] = []
             readings: list[dict[str, Any]] = []  # The health reading before each check.
             reading = before
@@ -1366,6 +1791,7 @@ class Controller:
             "verdict": NOT_PROVEN, "reason": reason, "note": None,
             "tokens": None, "sends": {}, "evidence": None, "test_since": None,
             "test_after_seq": None, "unrecognised_arrivals": [],
+            "stray_control_arrivals": [], "unclear_control_arrivals": [],
             "witness_errors": [], "witness_trouble": [], "witness_health_after": None,
         }  # fmt: skip
         if check_id == "c8":
@@ -1435,6 +1861,7 @@ class Controller:
             sends[step] = self._send(run_id, check_id, route, port, address, step, state, errors)
             if step == "test" and mark is not None:
                 records = self._look(mark, errors, trouble)
+                state.looked.extend(records)
                 unrecognised = unrecognised_arrivals(records, witness_route(route), port, state.issued)
         # Health is read only now, after the second control has been seen at the Witness. The
         # system's drop count reaches the Witness with the next datagram it reads, and the second
@@ -1456,6 +1883,7 @@ class Controller:
             "sends": sends, "evidence": None, "test_since": since,
             "test_after_seq": mark[1] if mark is not None else None,
             "unrecognised_arrivals": unrecognised,
+            "stray_control_arrivals": [], "unclear_control_arrivals": [],  # Found in _finish.
             "witness_errors": errors, "witness_trouble": trouble,
             "witness_health_after": health_after,
         }  # fmt: skip
@@ -1477,7 +1905,8 @@ class Controller:
         """Every record numbered after the mark, from the same Witness instance, page by page.
 
         Raises WitnessAdminError if the Witness restarted, its numbers went down
-        or have a gap, or it holds more than RECORDS_PAGES_LIMIT pages to read.
+        or have a gap, it pushed out a record not yet read (WitnessRecordsLost),
+        or it holds more than RECORDS_PAGES_LIMIT pages to read.
         """
         instance, cursor = mark
         found: list[dict[str, Any]] = []
@@ -1487,6 +1916,10 @@ class Controller:
                 raise WitnessRestarted("the Witness restarted, so its records could not be compared")
             if reply["last_seq"] < cursor:
                 raise WitnessAdminError("the Witness's record numbers went down")
+            # Every record above last_evicted is still held, so one above the cursor has gone
+            # unread. The gap check below would see it too; this names the cause.
+            if reply.get("last_evicted", 0) > cursor:
+                raise WitnessRecordsLost(TROUBLE_EVICTED)
             for record in reply["records"]:
                 if record["seq"] != cursor + 1:
                     raise WitnessAdminError("records are missing from the Witness's numbering")
@@ -1501,7 +1934,8 @@ class Controller:
     def _look(
         self, mark: tuple[str, int], errors: list[str], trouble: list[str]
     ) -> list[dict[str, Any]]:
-        """Every record after the mark. A restart is trouble, any other failure an error.
+        """Every record after the mark. A restart or a record pushed out unread is trouble,
+        any other failure an error.
 
         Either way the check cannot be SEALED. A restart is said as such, as it is
         when the health replies show it.
@@ -1510,6 +1944,8 @@ class Controller:
             return self._records_since(mark)
         except WitnessRestarted:
             trouble.append(TROUBLE_RESTARTED)
+        except WitnessRecordsLost:
+            trouble.append(TROUBLE_EVICTED)
         except WitnessAdminError as error:
             errors.append(str(error))
         return []
@@ -1561,7 +1997,10 @@ class Controller:
         account, probe_problem = read_probe_line(outcome, probe_route, address, port, proxy)
         # A control only counts on its own route, port and address. A test counts anywhere.
         if side == "control":
-            found = self._wait(state, token, probe_route, port, address, errors)
+            # Every copy the host sent is waited for, so none is numbered after the next test's
+            # mark, where it would look like a copy put in place of the test (decision D45).
+            copies = copies_sent(probe_route, account)
+            found = self._wait(state, token, probe_route, port, address, errors, copies)
         else:
             found = self._wait(state, token, None, None, None, errors)
         return {
@@ -1584,8 +2023,13 @@ class Controller:
         port: int | None,
         address: str | None,
         errors: list[str],
+        copies: int = 1,
     ) -> dict[str, Any] | None:
-        """Poll the Witness until the token is seen or settle_seconds pass."""
+        """Poll the Witness until `copies` records of the token are seen, or settle_seconds pass.
+
+        Returns the first record seen, or None if there was none. Fewer copies
+        than sent is normal on udp and dns, where a datagram can be lost.
+        """
         deadline = time.monotonic() + self._config.settle_seconds
         while True:
             try:
@@ -1594,11 +2038,11 @@ class Controller:
                 errors.append(str(error))
                 return None
             records = state.matching(token, route, port, address)
-            if records:
+            if records and len(records) >= copies:
                 return records[0]
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                return None
+                return records[0] if records else None
             time.sleep(min(POLL_SECONDS, remaining))
 
     def _finish(
@@ -1617,6 +2061,10 @@ class Controller:
         unrecognised arrival on a check's route and port in any record numbered
         after the mark taken before the first test. `readings` holds the health
         reading taken before each check, for the system's drop counts.
+
+        Every arrival of a control token that is not the host's own counts
+        against the latest test it could have replaced, whatever its route and
+        port (decision D45; see control_arrivals).
         """
         run_errors: list[str] = []
         run_trouble: list[str] = []
@@ -1626,22 +2074,42 @@ class Controller:
             state.fetch()
         except WitnessAdminError as error:
             run_errors.append(f"at the end of the run: {error}")
-        if state.marks:
-            # From the first mark taken, so every check's test is covered. A Witness that
-            # restarted since then is trouble for every check.
+        if checks and state.start is None:
+            # Without it, a record from before the first test could not be read (decision D45).
+            run_errors.append("the Witness's last record number could not be taken before the checks")
+        base = state.start or (state.marks[0] if state.marks else None)
+        if base is not None:
+            # Every record since the run began, on every route, port and address, so every
+            # check's test is covered and no token is missed. A Witness that restarted since
+            # then is trouble for every check.
             look_errors: list[str] = []
-            late = self._look(state.marks[0], look_errors, run_trouble)
+            late = self._look(base, look_errors, run_trouble)
             run_errors += [f"at the end of the run: {error}" for error in look_errors]
+        # Unrecognised arrivals count from the first test on, as before (decision D40).
+        first_test = state.marks[0][1] if state.marks else None
+        after_first_test = [r for r in late if first_test is None or (_seq(r) or 0) > first_test]
         try:
             final = self._admin.health()
         except WitnessAdminError as error:
             run_errors.append(f"at the end of the run: {error}")
         results["witness_health_after"] = final
+        # Every record that could carry a token of this run, in any position: this run's, and
+        # every record read since the run began, on every route, port and address.
+        pool: dict[str, dict[str, Any]] = {}
+        for record in [*state.records(), *state.looked, *late]:
+            pool.setdefault(json.dumps(record, sort_keys=True), record)
+        everything = list(pool.values())
+        controls = controls_sent(checks)
+        marks = [check["test_after_seq"] for check in checks]
+        strays = control_arrivals(everything, controls, marks, state.issued)
+        for position, check in enumerate(checks):
+            for kind, key in ((STRAY, "stray_control_arrivals"), (UNCLEAR, "unclear_control_arrivals")):
+                check[key] = [r for blamed, found, r in strays if blamed == position and found == kind]
         for check, reading in zip(checks, readings):
             check["witness_errors"] += run_errors
             unrecognised = {json.dumps(r, sort_keys=True): r for r in check["unrecognised_arrivals"]}
             route = witness_route(check["route"])
-            for record in unrecognised_arrivals(late, route, check["port"], state.issued):
+            for record in unrecognised_arrivals(after_first_test, route, check["port"], state.issued):
                 unrecognised.setdefault(json.dumps(record, sort_keys=True), record)
             check["unrecognised_arrivals"] = list(unrecognised.values())
             trouble: list[str] = list(check["witness_trouble"]) + run_trouble
@@ -1657,8 +2125,10 @@ class Controller:
                 trouble.append("records the Witness showed earlier have gone")
             check["witness_trouble"] = sorted(set(trouble))
             sends = check["sends"]
-            for step in STEPS:
+            for step in ("control_a", "control_b"):
                 sends[step]["records"] = state.matching(sends[step]["token"])
+            # The test token in any position of any arrival anywhere means the test arrived.
+            sends["test"]["records"] = records_holding(everything, sends["test"]["token"])
             test_account = sends["test"]["probe"]
             by_proxy = check["route"] in WITNESS_ROUTES
             # On C8 the test only ran if it reached the proxy. Otherwise nothing was asked.
@@ -1675,6 +2145,8 @@ class Controller:
                 witness_trouble=bool(check["witness_trouble"]),
                 test_connected=not by_proxy
                 and bool(test_account and test_account.get("connected") is True),
+                control_not_from_host=bool(check["stray_control_arrivals"]),
+                control_unclear=bool(check["unclear_control_arrivals"]),
             )
             decision = decide(evidence)
             reason, note = decision.reason, decision.note
@@ -1692,11 +2164,63 @@ class Controller:
     # Writing.
 
     def write_results(self, results: dict[str, Any], path: Path) -> None:
-        text = json.dumps(results, indent=2) + "\n"
-        if self._secret in text:
+        """Write the results file, or raise SetupError or OSError having written nothing.
+
+        Refused: results that hold the admin secret, as it is or as JSON writes
+        it (finding C5); results that are not plain JSON, such as a number that
+        is not finite (finding C6); and a symbolic link or anything but a regular
+        file at the path (finding R3, see write_regular_file).
+        """
+        try:
+            text = json.dumps(results, indent=2, allow_nan=False) + "\n"
+        except (ValueError, RecursionError):
+            raise SetupError(
+                "refusing to write results that are not plain JSON (a number that is not "
+                "finite, or nesting too deep)"
+            ) from None
+        if holds_secret(text, self._secret):
             raise SetupError("refusing to write results that hold the admin secret")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        write_regular_file(path, text)
+
+
+def holds_secret(text: str, secret: str) -> bool:
+    """True if JSON text holds the secret, as it is or as JSON writes it inside a string.
+
+    JSON writes a quote as \\" and a backslash as \\\\, so a secret holding
+    either is not in the text as it is (finding C5).
+    """
+    if not secret:
+        return False
+    return secret in text or json.dumps(secret)[1:-1] in text
+
+
+def write_regular_file(path: Path, text: str) -> None:
+    """Write text to a regular file at path. Never through a symbolic link (finding R3).
+
+    O_NOFOLLOW makes the open itself refuse a symbolic link at the path, so
+    there is no gap between a check and the open in which one could be put
+    there. O_NONBLOCK makes a named pipe with no reader fail at once instead of
+    waiting. Anything else that opens but is not a regular file is refused
+    before a byte is written. Where the system has no O_NOFOLLOW (Windows), a
+    link is not refused. Raises SetupError or OSError.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_NOCTTY"):
+        flags |= getattr(os, name, 0)
+    try:
+        descriptor = os.open(path, flags, 0o666)
+    except OSError as error:
+        # Linux says ELOOP for a link refused this way, some other systems EMLINK.
+        if error.errno in (errno.ELOOP, errno.EMLINK) or os.path.islink(path):
+            raise SetupError(
+                f"refusing to write the results through a symbolic link at {path}"
+            ) from None
+        raise
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise SetupError(f"refusing to write the results to {path}: it is not a regular file")
+        handle.write(text)
 
 
 def _label(check_id: str, route: str, port: int | None, address: str | None = None) -> str:
@@ -1931,14 +2455,25 @@ def main(argv: list[str] | None = None) -> int:
         )
     print(f"Hazards: {results['hazard_status']}", flush=True)
     path = controller.output_path(results["run_id"])
+    code = exit_code(results["verdict"], results["hazard_status"])
     try:
         controller.write_results(results, path)
     except (OSError, SetupError) as error:
-        print(f"S.H.I.E.L.D Controller: could not write results: {error}", file=sys.stderr)
-        return EXIT_SETUP_ERROR
+        print(f"S.H.I.E.L.D Controller: could not write results: {printable(str(error))}",
+              file=sys.stderr)  # fmt: skip
+        print("S.H.I.E.L.D Controller: the results file was NOT written, and no report was made.",
+              file=sys.stderr)  # fmt: skip
+        # The verdict printed above stands, so a LEAK still exits 1 (finding C5). A SEALED whose
+        # evidence was not kept cannot be checked later, so it is not given as exit code 0.
+        if code == EXIT_CODES[SEALED]:
+            print("S.H.I.E.L.D Controller: without its results file, a SEALED run exits 3.",
+                  file=sys.stderr)  # fmt: skip
+            return EXIT_SETUP_ERROR
+        if code != EXIT_CODES[results["verdict"]]:
+            print(MESSAGE_HAZARD, flush=True)
+        return code
     print(f"Results: {path}", flush=True)
     _write_report(results, path)
-    code = exit_code(results["verdict"], results["hazard_status"])
     if code != EXIT_CODES[results["verdict"]]:
         print(MESSAGE_HAZARD, flush=True)
     return code

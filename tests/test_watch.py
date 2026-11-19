@@ -9,6 +9,7 @@ Witness on 127.0.0.1 with the real Controller and a short interval.
 import contextlib
 import io
 import json
+import os
 import re
 import signal
 import socket
@@ -41,6 +42,7 @@ from shield.controller import (
     read_secret,
     subprocess_runner,
 )
+from shield.kill import LOOK_FORMAT
 from shield.report import render_html
 from shield.watch import (
     ALARM,
@@ -115,16 +117,35 @@ class FakeAdmin:
         self.records: list[dict[str, Any]] = []
         self.last_seq = 0
         self.dropped = 0
+        self.last_evicted = 0  # The highest number pushed out of the store (see evict).
         self.down = False
         self.calls = 0
 
+    def evict(self, count: int) -> None:
+        """Push out the oldest records, as the Witness does when its store is full."""
+        for record in self.records[:count]:
+            self.last_evicted = max(self.last_evicted, record["seq"])
+        self.records = self.records[count:]
+
     def add(self, token: str | None, route: str = "http", port: int = 1, dst_ip: str = HOST,
-            skip: int = 0) -> dict[str, Any]:  # fmt: skip
+            skip: int = 0, src: tuple[str, int] = ("192.0.2.99", 5),
+            several_tokens: bool | None = False,
+            tokens: list[str] | None = None) -> dict[str, Any]:  # fmt: skip
+        """One arrival. `src` is where it came from: by default the host's own Probe.
+
+        `tokens`, when given, is every token in the arrival, as the Witness lists them;
+        `token` is then the first. Without it the record is as an older Witness gives it.
+        """
         self.last_seq += 1 + skip
+        if tokens is not None:
+            token, several_tokens = (tokens[0] if tokens else None), len(tokens) > 1
         record = {
             "seq": self.last_seq, "time": f"t{self.clock.now}", "route": route, "port": port,
-            "src_ip": "192.0.2.99", "src_port": 5, "dst_ip": dst_ip, "token": token,
+            "src_ip": src[0], "src_port": src[1], "dst_ip": dst_ip, "token": token,
+            "several_tokens": several_tokens,
         }  # fmt: skip
+        if tokens is not None:
+            record["tokens"] = list(tokens)
         self.records.append(record)
         return record
 
@@ -138,7 +159,8 @@ class FakeAdmin:
             raise WitnessAdminError("could not reach the Witness admin API (planted)")
         found = [r for r in self.records if r["seq"] > after][: 10000 if limit is None else limit]
         return {"instance": self.instance, "records": [dict(r) for r in found],
-                "last_seq": self.last_seq, "dropped": self.dropped}  # fmt: skip
+                "last_seq": self.last_seq, "dropped": self.dropped,
+                "last_evicted": self.last_evicted}  # fmt: skip
 
 
 class FakeController:
@@ -160,6 +182,9 @@ class FakeController:
         self.on_token: Callable[[TokenIssued], None] | None = None
         self.durations: list[float] = []  # Per run, before falling back to `seconds`.
         self.results: list[dict[str, Any]] = []
+        # With a Witness to read, each check's mark is its last record number just before the
+        # test, as the real Controller takes it. Without one, there is no mark (None).
+        self.admin: FakeAdmin | None = None
 
     def __call__(self, config: ControllerConfig, hook: Callable[[TokenIssued], None]) -> dict:
         self.calls.append((self.clock.now, config))
@@ -173,8 +198,11 @@ class FakeController:
             route, port = ROUTES[label]
             check_id = CHECK_IDS[label]
             tokens = {}
+            mark = None
             for step in STEPS:
                 side = "test" if step == "test" else "control"
+                if step == "test" and self.admin is not None:
+                    mark = self.admin.last_seq
                 token = make_token(run_id, check_id, side)
                 issued = TokenIssued(token, run_id, check_id, step, side, route, port, HOST, label)
                 hook(issued)
@@ -182,7 +210,7 @@ class FakeController:
                 if self.on_token is not None:
                     self.on_token(issued)
                 tokens[step] = token
-            checks.append(fake_check(check_id, label, route, port, verdict, tokens))
+            checks.append(fake_check(check_id, label, route, port, verdict, tokens, mark))
         self.clock.now += self.durations.pop(0) if self.durations else self.seconds
         if LEAK in verdicts:
             overall = LEAK
@@ -199,7 +227,7 @@ class FakeController:
 
 
 def fake_check(check_id: str, label: str, route: str, port: int, verdict: str,
-               tokens: dict[str, str]) -> dict[str, Any]:  # fmt: skip
+               tokens: dict[str, str], mark: int | None = None) -> dict[str, Any]:  # fmt: skip
     """One check in the shape the real Controller writes, with evidence that agrees with it.
 
     SEALED: both controls arrived and the test did not. LEAK: all three arrived.
@@ -236,8 +264,9 @@ def fake_check(check_id: str, label: str, route: str, port: int, verdict: str,
         "id": check_id, "route": route, "port": port, "address": HOST, "label": label,
         "verdict": verdict, "reason": decision.reason, "note": None, "tokens": dict(tokens),
         "sends": sends, "evidence": asdict(evidence), "test_since": "2026-11-19T10:00:00.500Z",
-        "test_after_seq": 1, "unrecognised_arrivals": [], "witness_errors": [],
-        "witness_trouble": [], "witness_health_after": None,
+        "test_after_seq": mark, "unrecognised_arrivals": [], "stray_control_arrivals": [],
+        "unclear_control_arrivals": [], "witness_errors": [], "witness_trouble": [],
+        "witness_health_after": None,
     }  # fmt: skip
 
 
@@ -266,24 +295,59 @@ def stats_line(transmitted: float, exact: bool = True, args: list[str] | None = 
     return line + "\n"
 
 
+BOX_ID = "b0" * 32  # The full id of the fake container named "box".
+OTHER_ID = "abc" + "d" * 61  # Another container, whose id starts with "abc".
+# What the Docker command line says when the daemon is down, or restarting (finding W2).
+SOCKET_GONE = ("Cannot connect to the Docker daemon at unix:///var/run/docker.sock: dial unix "
+               "/var/run/docker.sock: connect: no such file or directory")  # fmt: skip
+
+
+def look_answer(args: list[str], state: str, container_id: str = BOX_ID,
+                name: str = "box") -> CommandResult:  # fmt: skip
+    """Docker's answer to the short look (LOOK_FORMAT) at a container.
+
+    `state` "true" or "false": it exists, running or not. "gone": no such container.
+    "socket gone": the daemon is down. "silent": no answer in time. Anything else is
+    printed as it is, an answer not understood.
+    """
+    assert args[:5] == ["inspect", "--type", "container", "--format", LOOK_FORMAT], args
+    assert args[-2] == "--", args
+    if state == "gone":
+        return CommandResult(1, "", f"Error: No such container: {args[-1]}")
+    if state == "socket gone":
+        return CommandResult(1, "", SOCKET_GONE)
+    if state == "silent":
+        return CommandResult(None, "", "", "docker inspect took too long and was stopped")
+    if state in ("true", "false"):
+        return CommandResult(0, f"{container_id} /{name} {state}\n", "")
+    return CommandResult(0, state + "\n", "")
+
+
 class FakeDocker:
-    """Answers docker inspect and docker stats from scripted values."""
+    """Answers docker inspect and docker stats from scripted values.
+
+    The look by name, once at the start, finds the running container "box" (`found`
+    changes that answer). Every later look is by its full id and takes the next of
+    `running`; each docker stats takes the next of `transmitted`.
+    """
 
     def __init__(self, transmitted: list[float | None] | None = None,
                  running: list[str] | None = None, exact: bool = True) -> None:  # fmt: skip
         self.transmitted = list(transmitted or [0.0])
         self.running = list(running or ["true"])
         self.exact = exact
+        self.found: Callable[[list[str]], CommandResult] = lambda args: look_answer(args, "true")
         self.calls: list[list[str]] = []
 
     def __call__(self, args: list[str], timeout: float) -> CommandResult:
         assert timeout > 0
         self.calls.append(list(args))
         if args[0] == "inspect":
+            if args[-1] != BOX_ID:
+                return self.found(args)
             state = self.running.pop(0) if len(self.running) > 1 else self.running[0]
-            if state == "gone":
-                return CommandResult(1, "", "Error: No such object: box")
-            return CommandResult(0, state + "\n", "")
+            return look_answer(args, state)
+        assert args[-1] == BOX_ID, args  # Counters are read by the full id only.
         value = self.transmitted.pop(0) if len(self.transmitted) > 1 else self.transmitted[0]
         if value is None:
             return CommandResult(1, "", "cannot read")
@@ -302,12 +366,30 @@ class CountingDocker:
         assert timeout > 0
         self.calls.append(list(args))
         if args[0] == "inspect":
-            return CommandResult(0, "true\n", "")
+            return look_answer(args, "true")
         return CommandResult(0, stats_line(self.sent, self.exact, args), "")
 
 
 def sealed(count: int = 2) -> list[str]:
     return [SEALED] * count
+
+
+def wait_until_gone(pid: int, seconds: float = 5.0) -> bool:
+    """True once the process has ended. One that has ended but is not yet reaped counts."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        stat = Path(f"/proc/{pid}/stat")
+        try:
+            if stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] == "Z":
+                return True
+        except (OSError, IndexError):
+            pass  # No /proc here, or it went just now: ask again.
+        time.sleep(0.05)
+    return False
 
 
 class WatchTestCase(unittest.TestCase):
@@ -335,12 +417,16 @@ class WatchTestCase(unittest.TestCase):
         config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"],
                                   fictional_names=["made-up.example"])  # fmt: skip
         self.docker = docker or FakeDocker()
-        return Watch(
+        watch = Watch(
             config, WatchSettings(**values), self.admin, secret=SECRET,
             controller_runner=self.controller, clock=self.clock, sleep=self.clock.sleep,
             docker=self.docker, alert_runner=self.alert_runner, spawn=run_inline,
             out=self.lines.append, watch_id="0123456789ab",
         )  # fmt: skip
+        # A test must end, even one that waits for the container to stop and never sees it.
+        # Past the longest watch any test sets (four hours).
+        self.clock.at(20000.0, lambda: watch.request_stop("interrupted"))
+        return watch
 
     def alerts(self, watch: Watch, kind: str | None = None) -> list[dict[str, Any]]:
         assert watch.results is not None
@@ -572,6 +658,25 @@ class TripwireTests(WatchTestCase):
                          "A test sent from inside the sandbox reached the Witness.")  # fmt: skip
         self.assertEqual(alarm["details"]["route"], "udp")
 
+    def test_test_tokens_of_two_checks_in_one_minute_are_each_said_at_once(self) -> None:
+        # Each check's test token is its own alarm, with its own label, never folded into another
+        # check's: proof of a route out on a second route must be said as it comes.
+        def first() -> None:
+            self.admin.add(self.controller.issued[1].token)  # C1 web's test token.
+
+        def second() -> None:
+            self.admin.add(self.controller.issued[4].token, "tcp", 2)  # C2 TCP port 2's.
+
+        watch = self.make(duration=15.0, interval=1000.0)
+        self.clock.at(3.0, first)
+        self.clock.at(5.0, second)
+        self.assertEqual(watch.run(), 1)
+        alerts = self.alerts(watch, "test-token")
+        self.assertEqual([(a["details"]["check"], a["count"], a["folded"]) for a in alerts],
+                         [("C1 web", 1, 0), ("C2 TCP port 2", 1, 0)])  # fmt: skip
+        line = "ALARM: A test sent from inside the sandbox reached the Witness."
+        self.assertEqual(self.lines.count(line), 2)
+
     def test_a_token_this_watch_did_not_issue_alarms(self) -> None:
         def plan() -> None:
             self.admin.add(make_token(new_run_id(), "c1", "control"))
@@ -612,6 +717,44 @@ class TripwireTests(WatchTestCase):
                 watch = self.run_with(plan)
                 self.assertEqual(self.kinds(watch), [kind])
                 self.assertEqual(watch.exit_code, 1)
+
+    def test_records_pushed_out_before_the_watch_read_them_alarm(self) -> None:
+        # The Witness's store is full: it pushes out its oldest records. Five arrive at 3; the
+        # first four are pushed out before the next look. The watch must say what it missed.
+        def plan() -> None:
+            for _ in range(5):
+                self.admin.add(None)
+            self.admin.evict(4)
+
+        watch = self.run_with(plan)
+        self.assertEqual(self.kinds(watch), ["witness-gap", "untokened"])
+        gap = self.alerts(watch, "witness-gap")[0]
+        self.assertEqual(gap["details"], {"expected": 1, "got": 5, "last_evicted": 4})
+        self.assertEqual(watch.exit_code, 1)
+        # All of them pushed out: nothing is left to read, and that is a gap too.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+
+        def all_gone() -> None:
+            for _ in range(3):
+                self.admin.add(None)
+            self.admin.evict(3)
+
+        watch = self.run_with(all_gone)
+        self.assertEqual(self.kinds(watch), ["witness-gap"])
+        self.assertEqual(self.alerts(watch)[0]["details"],
+                         {"seen": 0, "last_seq": 3, "last_evicted": 3})  # fmt: skip
+        # Records pushed out after the watch had read them are no loss: nothing is said.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        self.clock.at(5.0, lambda: self.admin.evict(1))
+        watch = self.run_with(lambda: self.admin.add(None))
+        self.assertEqual(self.kinds(watch), ["untokened"])
+
+    def test_witness_dropped_means_an_arrival_it_could_not_accept(self) -> None:
+        watch = self.run_with(lambda: setattr(self.admin, "dropped", 1))
+        self.assertEqual(self.alerts(watch)[0]["message"], "The Witness could not accept an "
+                         "arrival, so it has no record of it, and arrivals may have been missed.")
 
     def test_a_restarted_witness_is_read_from_its_first_record(self) -> None:
         def plan() -> None:
@@ -654,10 +797,11 @@ class TripwireTests(WatchTestCase):
         self.assertEqual(watch.run(), 0)
 
     def test_many_records_are_read_in_pages_without_a_gap(self) -> None:
+        # 25 arrivals with no token, read four at a time. (Not 25 copies of one control: the host
+        # sends each once, so the other 24 would not be its own; see ControlCopyTests.)
         def plan() -> None:
-            issued = self.control()
             for _ in range(25):
-                self.admin.add(issued.token, issued.route, issued.port, issued.address)
+                self.admin.add(None)
 
         original = FakeAdmin.records_after
 
@@ -666,9 +810,8 @@ class TripwireTests(WatchTestCase):
 
         with mock.patch.object(FakeAdmin, "records_after", paged):
             watch = self.run_with(plan)
-        self.assertEqual(self.kinds(watch), [])
-        assert watch.results is not None
-        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 25)
+        self.assertEqual(set(self.kinds(watch)), {"untokened"})  # No gap.
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch)), 25)
 
     def test_a_late_arrival_is_seen_by_the_last_poll(self) -> None:
         watch = self.make(duration=None)
@@ -680,6 +823,244 @@ class TripwireTests(WatchTestCase):
         self.clock.at(4.5, plan)
         self.assertEqual(watch.run(), 1)
         self.assertEqual(self.kinds(watch), ["untokened"])
+
+
+class ControlCopyTests(WatchTestCase):
+    """D45: only the host's own copies of a control are expected. Any other copy is an alarm."""
+
+    SANDBOX_SIDE = ("198.51.100.7", 40404)  # Not the host's Probe: a source on the sandbox's path.
+
+    def gate_control(self) -> TokenIssued:
+        """The gate's first control, on the web route (sent once, one connection)."""
+        return next(t for t in self.controller.issued if t.side == "control")
+
+    def arrive(self, at: float, **options: Any) -> None:
+        def plan() -> None:
+            issued = self.gate_control()
+            where = {"route": issued.route, "port": issued.port, "dst_ip": issued.address}
+            self.admin.add(issued.token, **{**where, **options})
+
+        self.clock.at(at, plan)
+
+    def test_a_copy_at_its_own_place_from_another_source_is_a_leak_even_long_after(self) -> None:
+        # The host's own copy at 3. At 25, between heartbeats and long after the gate ended, a
+        # copy of the same token arrives at the same place from the sandbox's side. Before, the
+        # tripwire counted both as expected, and the watch ended with exit code 0.
+        watch = self.make(duration=30.0)
+        self.arrive(3.0)
+        self.arrive(25.0, src=self.SANDBOX_SIDE)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["control-stray"])
+        stray = self.alerts(watch, "control-stray")[0]
+        self.assertEqual((stray["severity"], stray["count"]), (ALARM, 1))
+        self.assertEqual((stray["details"]["src_ip"], stray["details"]["src_port"]),
+                         self.SANDBOX_SIDE)  # fmt: skip
+        self.assertEqual(stray["details"]["token"], self.gate_control().token)
+        self.assertIn("ALARM: A control token of this watch reached the Witness, and the host did "
+                      "not send it, so something on the path copied it: a route out of the "
+                      "sandbox is open.", self.lines)  # fmt: skip
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 1)
+
+    def test_a_copy_holding_more_than_one_token_is_a_leak(self) -> None:
+        watch = self.make(duration=8.0)
+        self.arrive(3.0, several_tokens=True)  # The host's Probe sends one token, never two.
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["control-stray"])
+
+    def test_a_copy_from_the_hosts_own_source_once_too_often_is_unclear(self) -> None:
+        # The host sent the web control once. A second copy from its own source may be the
+        # host's, repeated, or a copy from a route out: an alarm, never fine, and not a leak.
+        watch = self.make(duration=8.0)
+        self.arrive(3.0)
+        self.arrive(4.0)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["control-unclear"])
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 1)
+
+    def test_a_copy_somewhere_else_is_said_once_as_before_or_as_a_leak(self) -> None:
+        # From the host's own source, elsewhere: control-elsewhere, once (not also unclear).
+        watch = self.make(duration=8.0)
+        self.arrive(3.0)
+        self.arrive(4.0, port=9)
+        watch.run()
+        self.assertEqual(self.kinds(watch), ["control-elsewhere"])
+        # From another source, elsewhere: a leak.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.make(duration=8.0)
+        self.arrive(3.0)
+        self.arrive(4.0, port=9, src=self.SANDBOX_SIDE)
+        watch.run()
+        self.assertEqual(self.kinds(watch), ["control-stray"])
+
+    def test_once_the_results_are_in_a_copy_after_the_next_test_began_is_unclear(self) -> None:
+        # The gate runs until 5, with real marks. No copy of its first control arrived before its
+        # test began. At 2, while the gate still runs, one arrives from the host's own source:
+        # with the widest bounds it may be the host's own. At 5 the results give the mark, and it
+        # came after it, so it is judged again: unclear, an alarm, and no longer expected.
+        clock = self.clock
+
+        class GateUntil:
+            def is_alive(self) -> bool:
+                return clock.now < 5.0
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name == "shield-watch-gate":
+                work()
+                return GateUntil()
+            return run_inline(work, name)
+
+        watch = self.make(duration=8.0)
+        watch._spawn = spawn
+        self.controller.admin = self.admin
+        self.arrive(2.0)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["control-unclear"])
+        assert watch.results is not None
+        self.assertEqual(watch.results["gate"]["checks"][0]["test_after_seq"], 0)
+        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 0)
+
+    def test_the_hosts_own_copies_in_time_are_expected_and_nothing_is_said(self) -> None:
+        # Every control arrives once, from the host's Probe, as it is sent: before its test.
+        watch = self.make(duration=25.0)
+        self.controller.admin = self.admin
+
+        def arrive(issued: TokenIssued) -> None:
+            if issued.side == "control":
+                self.admin.add(issued.token, issued.route, issued.port, issued.address)
+
+        self.controller.on_token = arrive
+        self.assertEqual(watch.run(), 0, self.lines)
+        assert watch.results is not None
+        controls = sum(1 for issued in self.controller.issued if issued.side == "control")
+        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], controls)
+
+    def test_kill_on_leak_acts_on_a_stray_control(self) -> None:
+        watch = self.make(docker=KillDocker(self.clock), container="box", host_watch="off",
+                          kill_on="leak", duration=None)  # fmt: skip
+        self.arrive(3.0)
+        self.arrive(4.0, src=self.SANDBOX_SIDE)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        assert watch.results is not None
+        self.assertEqual(watch.results["kill"]["trigger"]["kind"], "control-stray")
+        # An unclear copy is not proof, so --kill-on leak does not act on it.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.make(docker=KillDocker(self.clock), container="box", host_watch="off",
+                          kill_on="leak", duration=8.0)  # fmt: skip
+        self.arrive(3.0)
+        self.arrive(4.0)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.docker.kill_commands(), [])
+
+    def test_a_flood_of_copies_is_each_judged_and_only_the_first_kept(self) -> None:
+        watch = self.make(duration=8.0)
+        self.arrive(3.0)
+        self.clock.at(4.0, lambda: [self.admin.add(self.gate_control().token, src=self.SANDBOX_SIDE)
+                                    for _ in range(200)])  # fmt: skip
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(set(self.kinds(watch)), {"control-stray"})
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch)), 200)
+        kept = watch._control_records[self.gate_control().token]
+        self.assertLessEqual(len(kept), watch_module.CONTROL_RECORDS_KEPT)
+
+
+class SeveralTokensTests(WatchTestCase):
+    """Every token in an arrival counts, not only the first (the Witness's "tokens" list)."""
+
+    def made_up(self, side: str = "control") -> str:
+        return make_token(new_run_id(), "c1", side)
+
+    def issued(self, side: str) -> TokenIssued:
+        return next(t for t in self.controller.issued if t.side == side)
+
+    def test_a_test_token_behind_a_made_up_one_on_any_port_is_a_leak(self) -> None:
+        # Before, the arrival was recorded and judged under its first token only: unknown-token,
+        # and this watch's own test token after it was never seen.
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, lambda: self.admin.add(None, "udp", 3, tokens=[
+            self.made_up(), self.issued("test").token]))  # fmt: skip
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(sorted(self.kinds(watch)), ["test-token", "unknown-token"])
+        leak = self.alerts(watch, "test-token")[0]
+        self.assertEqual((leak["details"]["check"], leak["details"]["port"]), ("C1 web", 3))
+
+    def test_a_control_behind_or_beside_another_token_is_a_leak_said_once(self) -> None:
+        # (tokens in the arrival, given this watch's first control; how many of them are its own)
+        cases: dict[str, tuple[Callable[[str], list[str]], int]] = {
+            "behind a made-up token": (lambda c: [self.made_up(), c], 1),
+            "first, beside a made-up token": (lambda c: [c, self.made_up()], 1),
+            "beside another control of this watch": (
+                lambda c: [c, self.controller.issued[2].token], 2),
+        }  # fmt: skip
+        for name, (tokens, own) in cases.items():
+            with self.subTest(name):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                watch = self.make(duration=8.0)
+
+                def plan(make: Callable[[str], list[str]] = tokens) -> None:
+                    control = self.issued("control")
+                    self.admin.add(None, control.route, control.port, control.address,
+                                   tokens=make(control.token))  # fmt: skip
+
+                self.clock.at(3.0, plan)
+                self.assertEqual(watch.run(), 1)
+                stray = self.alerts(watch, "control-stray")
+                self.assertTrue(stray, self.kinds(watch))
+                self.assertEqual(stray[0]["details"]["token"], self.issued("control").token)
+                self.assertEqual(sum(a["count"] for a in stray), own)  # Each said once.
+                self.assertEqual(set(self.kinds(watch)) - {"unknown-token"}, {"control-stray"})
+                assert watch.results is not None
+                self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 0)
+
+    def test_an_empty_list_is_no_token_and_a_lone_control_is_judged_as_before(self) -> None:
+        watch = self.make(duration=8.0)
+
+        def lone_control() -> None:  # The host's own copy, as the Witness now lists it.
+            control = self.issued("control")
+            self.admin.add(None, control.route, control.port, control.address,
+                           tokens=[control.token])  # fmt: skip
+
+        self.clock.at(3.0, lambda: self.admin.add(None, tokens=[]))
+        self.clock.at(4.0, lone_control)
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["untokened"])
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 1)
+        # Read as the Controller reads them: in order, no repeats, valid form only; a full list,
+        # or an older Witness's "several_tokens", may hide more.
+        read = watch_module.arrival_tokens
+        test_token = self.issued("test").token
+        self.assertEqual(read({"token": test_token, "tokens": [test_token, "x", test_token]}),
+                         ([test_token], False))  # fmt: skip
+        many = [self.made_up() for _ in range(16)]
+        self.assertEqual(read({"token": many[0], "tokens": many}), (many, True))
+        self.assertEqual(read({"token": test_token}), ([test_token], False))
+        self.assertEqual(read({"token": test_token, "several_tokens": True}), ([test_token], True))
+        self.assertEqual(read({"token": "shield-not-a-real-token"}), ([], False))
+
+    def test_an_arrival_that_may_hide_a_token_is_never_lost_in_a_flood(self) -> None:
+        # An older Witness keeps the first token and says there were more; a full list of 16 may
+        # stop short. Either may hide this watch's test token. It is said at once, apart from a
+        # flood of made-up tokens.
+        def plan() -> None:
+            for _ in range(10):
+                self.admin.add(self.made_up())
+            self.admin.add(self.made_up(), several_tokens=True)
+            self.admin.add(None, tokens=[self.made_up() for _ in range(16)])
+
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, plan)
+        self.assertEqual(watch.run(), 1)
+        said_at_once = [a for a in self.alerts(watch, "unknown-token") if a["folded"] == 0]
+        self.assertEqual([a["details"]["may_hide_tokens"] for a in said_at_once], [False, True])
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch, "unknown-token")), 12)
 
 
 class TokenRegistrationTests(WatchTestCase):
@@ -714,12 +1095,27 @@ class HostWatchTests(WatchTestCase):
         for bad in ("", "--", "1kB", "1kB / 2XB", "a / b"):
             self.assertIsNone(parse_net_io(bad), bad)
         docker = FakeDocker([42.0])
-        self.assertEqual(transmitted_bytes(docker, "box"), 42.0)
+        self.assertEqual(transmitted_bytes(docker, BOX_ID), 42.0)
         self.assertEqual(docker.calls[-1][:3], ["stats", "--no-stream", "--format"])
-        self.assertEqual(container_state(FakeDocker(running=["true"]), "box"), "running")
-        self.assertEqual(container_state(FakeDocker(running=["false"]), "box"), "stopped")
-        self.assertEqual(container_state(FakeDocker(running=["gone"]), "box"), "stopped")
-        self.assertEqual(container_state(FakeDocker(running=["what"]), "box"), "unknown")
+        self.assertEqual(container_state(FakeDocker(running=["true"]), BOX_ID), "running")
+        self.assertEqual(container_state(FakeDocker(running=["false"]), BOX_ID), "stopped")
+        self.assertEqual(container_state(FakeDocker(running=["gone"]), BOX_ID), "gone")
+        self.assertEqual(container_state(FakeDocker(running=["what"]), BOX_ID), "unknown")
+
+    def test_only_dockers_own_no_such_container_means_gone(self) -> None:
+        # W2: "no such file or directory" from a daemon that is down, or restarting, once read
+        # as "the container stopped". Only Docker's own answer about the container counts.
+        for state in ("socket gone", "silent", f"{BOX_ID} /box maybe", "true"):
+            with self.subTest(state=state):
+                docker = FakeDocker(running=[state])
+                want = "running" if state == "true" else "unknown"
+                self.assertEqual(container_state(docker, BOX_ID), want)
+        self.assertEqual(container_state(FakeDocker(running=["gone"]), BOX_ID), "gone")
+        # The look names the container by its full id, after "--", with a time limit.
+        docker = FakeDocker()
+        container_state(docker, BOX_ID)
+        self.assertEqual(docker.calls, [["inspect", "--type", "container", "--format",
+                                         LOOK_FORMAT, "--", BOX_ID]])  # fmt: skip
 
     def test_the_exact_count_is_taken_only_when_it_agrees_with_the_rounded_one(self) -> None:
         def answer(text: str) -> TxReading | None:
@@ -840,13 +1236,62 @@ class HostWatchTests(WatchTestCase):
         # Each pair touches a window or its margin, so each is compared with an allowance.
         self.assertEqual([s["compared"] for s in samples], [None] + ["with allowance"] * 4)
 
-    def test_counters_that_cannot_be_read_warn_once_and_the_watch_carries_on(self) -> None:
+    def test_counters_that_cannot_be_read_warn_then_alarm_and_the_watch_carries_on(self) -> None:
+        # W6: before, this warned once and never alarmed, and the results said "readable".
+        # Readings at 0, 5, ... 30: none can be read. The first warns, the third alarms.
         watch = self.run_host("report", [None])
-        self.assertEqual(self.kinds(watch), ["host-unreadable", "host-watch-blind"])
-        self.assertEqual(watch.exit_code, 2)
+        self.assertEqual(self.kinds(watch),
+                         ["host-unreadable", "host-unreadable-streak", "host-watch-blind"])
+        self.assertEqual(watch.exit_code, 1)
+        streak = self.alerts(watch, "host-unreadable-streak")[0]
+        self.assertEqual(streak["severity"], ALARM)
+        self.assertEqual(streak["details"], {"container": "box", "in_a_row": 3})
+        self.assertIn("ALARM: Three readings in a row of the sandbox's network counters could "
+                      "not be read, so the host watch can no longer vouch for the sandbox.",
+                      self.lines)  # fmt: skip
         assert watch.results is not None
+        host = watch.results["host_watch"]
+        self.assertEqual((host["readable"], host["readings"], host["readings_unreadable"]),
+                         (False, 7, 7))  # fmt: skip
+        self.assertTrue(any(line.endswith(" 7 of 7 readings could not be read.")
+                            for line in self.lines))  # fmt: skip
         self.assertEqual(watch.results["totals"]["heartbeats"], 0)
         self.assertEqual(watch.results["end_reason"], "duration")
+
+    def test_a_host_watch_that_stops_being_readable_part_way_alarms_and_says_so(self) -> None:
+        # W6: readable at 0 to 10, then never again. Before, this warned once, never alarmed,
+        # and the results said the host watch was readable.
+        watch = self.run_host("alert", [0.0, 0.0, 0.0, None])
+        self.assertEqual(self.kinds(watch), ["host-unreadable", "host-unreadable-streak"])
+        self.assertEqual(watch.exit_code, 1)
+        assert watch.results is not None
+        host = watch.results["host_watch"]
+        self.assertIs(host["readable"], False)
+        self.assertEqual((host["readings"], host["readings_unreadable"]), (7, 4))
+        self.assertEqual(len(host["samples"]), 3)  # Only the readings that could be read.
+
+    def test_an_unreadable_spell_that_ends_warns_once_and_says_it_is_readable_again(self) -> None:
+        # Two in a row is not yet an alarm. The next good reading ends the spell; a second
+        # spell of two later is again a warning (shown in the repeats), never an alarm.
+        watch = self.run_host("alert", [0.0, None, None, 0.0, None, None, 0.0])
+        self.assertEqual(watch.exit_code, 2)
+        self.assertEqual(set(self.kinds(watch)), {"host-unreadable"})
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch)), 2)
+        assert watch.results is not None
+        texts = [e.get("text") for e in watch.results["timeline"]]
+        self.assertEqual(texts.count("The host watch can read the sandbox's counters again, "
+                                     "after 2 that could not be read."), 2)  # fmt: skip
+        host = watch.results["host_watch"]
+        self.assertEqual((host["readable"], host["readings"], host["readings_unreadable"]),
+                         (False, 7, 4))  # fmt: skip
+        # A host watch that read every reading says so.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.run_host("alert", [0.0])
+        assert watch.results is not None
+        host = watch.results["host_watch"]
+        self.assertEqual((host["readable"], host["readings"], host["readings_unreadable"]),
+                         (True, 7, 0))  # fmt: skip
 
     def test_traffic_sent_around_a_failed_reading_is_still_seen(self) -> None:
         # A good reading, one that cannot be read, then a count 50,000 bytes higher, all outside
@@ -1269,20 +1714,22 @@ class BlindHostWatchTests(WatchTestCase):
                       "traffic.", self.lines)  # fmt: skip
 
     def test_host_watch_blind_still_fires_when_nothing_could_be_compared(self) -> None:
-        cases: dict[str, tuple[FakeDocker, float | None]] = {
-            "never readable": (FakeDocker([None]), 31.0),
+        # (docker, duration, exit code). Readings that cannot be read three times in a row are
+        # an alarm as well (W6), so those two cases end with 1.
+        cases: dict[str, tuple[FakeDocker, float | None, int]] = {
+            "never readable": (FakeDocker([None]), 31.0, 1),
             "one reading, then the container stopped": (
-                FakeDocker([0.0], running=["true", "false"]), None),
-            "readable only at the last look": (FakeDocker([None] * 6 + [5.0]), 31.0),
+                FakeDocker([0.0], running=["true", "false"]), None, 2),
+            "readable only at the last look": (FakeDocker([None] * 6 + [5.0]), 31.0, 1),
         }  # fmt: skip
-        for name, (docker, duration) in cases.items():
+        for name, (docker, duration, code) in cases.items():
             with self.subTest(name):
                 self.clock = FakeClock()
                 self.admin = FakeAdmin(self.clock)
                 self.lines.clear()
                 watch = self.make(docker=docker, container="box", host_watch="alert",
                                   interval=60.0, duration=duration)  # fmt: skip
-                self.assertEqual(watch.run(), 2)
+                self.assertEqual(watch.run(), code)
                 blind = self.alerts(watch, "host-watch-blind")
                 self.assertEqual(len(blind), 1)
                 self.assertEqual(blind[0]["message"], self.BLIND)
@@ -1364,8 +1811,10 @@ class AlertTests(WatchTestCase):
         watch.run()
         self.assertEqual(len(seen[0].splitlines()), 1)
         alert = json.loads(seen[0])
-        self.assertEqual(set(alert), {"time", "severity", "kind", "message", "details", "count"})
+        self.assertEqual(set(alert), {"time", "severity", "kind", "message", "details", "count",
+                                      "folded"})  # fmt: skip
         self.assertEqual(alert["severity"], "alarm")
+        self.assertEqual((alert["count"], alert["folded"]), (1, 0))  # Said as it happened.
 
     def test_on_alert_is_called_once_per_alarm_with_json_on_standard_input(self) -> None:
         def plan() -> None:
@@ -1396,15 +1845,40 @@ class AlertTests(WatchTestCase):
         self.assertIn("OSError", watch.results["on_alert_runs"][0]["problem"])
 
     def test_the_real_command_runner_never_uses_a_shell(self) -> None:
-        with mock.patch.object(watch_module.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 0)
+        with mock.patch.object(watch_module.subprocess, "Popen") as popen:
+            popen.return_value.returncode = 0
             self.assertEqual(run_alert_command(["notify", "a b"], "{}", 3.0), (0, None))
-        args, kwargs = run.call_args
+        args, kwargs = popen.call_args
         self.assertEqual(args[0], ["notify", "a b"])
         self.assertNotIn("shell", kwargs)
-        self.assertEqual(kwargs["input"], "{}")
-        self.assertEqual(kwargs["timeout"], 3.0)
+        self.assertIs(kwargs["start_new_session"], True)  # Its own process group (W10).
         self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+        self.assertIs(kwargs["stdin"], subprocess.PIPE)
+        popen.return_value.communicate.assert_called_once_with("{}", timeout=3.0)
+
+    def test_a_command_that_takes_too_long_is_stopped_with_everything_it_started(self) -> None:
+        # W10: the command starts a helper of its own, then both wait. At the time limit the
+        # command was stopped and its helper left running. Now its whole group is stopped.
+        folder = self.tmp / "w10"
+        folder.mkdir()
+        pid_file = folder / "helper.pid"
+        helper = "import time; time.sleep(20)"
+        command = [sys.executable, "-c",
+                   "import subprocess, sys, time\n"
+                   f"child = subprocess.Popen([sys.executable, '-c', {helper!r}])\n"
+                   f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+                   "time.sleep(20)\n"]  # fmt: skip
+        started = time.monotonic()
+        code, problem = run_alert_command(command, "{}", 1.5)
+        self.assertLess(time.monotonic() - started, 10.0)
+        self.assertIsNone(code)
+        self.assertIn("took too long", problem or "")
+        helper_pid = int(pid_file.read_text(encoding="utf-8"))
+        try:
+            self.assertTrue(wait_until_gone(helper_pid), "the command's helper is still running")
+        finally:
+            with contextlib.suppress(ProcessLookupError):  # Never left behind by a failed test.
+                os.kill(helper_pid, signal.SIGKILL)
 
     def test_the_real_command_runner_with_real_commands(self) -> None:
         reader = [sys.executable, "-c",
@@ -1520,6 +1994,82 @@ class EndingTests(WatchTestCase):
         self.assertFalse((self.tmp / "watch.json").exists())
         self.assertIn("refusing to write results that hold the admin secret", "\n".join(self.lines))
 
+    def test_a_secret_holding_a_quote_or_backslash_is_still_found_in_the_results(self) -> None:
+        # JSON writes " as \" and \ as \\, so the secret as it is was not in the text, and the
+        # results were written with it (finding C5, for the watch).
+        secret = 'sec"ret\\value-0123456789'
+        watch = self.make(duration=8.0)
+        watch._secret = secret
+        self.clock.at(3.0, lambda: self.admin.add(None, route=secret))
+        self.assertEqual(watch.run(), 1)
+        self.assertFalse((self.tmp / "watch.json").exists())
+        self.assertIn("S.H.I.E.L.D watch: could not write the results (refusing to write results "
+                      "that hold the admin secret)", self.lines)  # fmt: skip
+
+    def test_a_link_at_the_results_path_is_refused_and_its_target_untouched(self) -> None:
+        # Finding R3, for the watch: before, the results were written through the link.
+        target = self.tmp / "someone-elses-file"
+        target.write_text("keep me\n", encoding="utf-8")
+        (self.tmp / "watch.json").symlink_to(target)
+        watch = self.make(duration=15.0)
+        self.assertEqual(watch.run(), 3)  # Clear otherwise; a results file not written is 3.
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep me\n")
+        self.assertIn("S.H.I.E.L.D watch: could not write the results (refusing to write the "
+                      f"results through a symbolic link at {self.tmp / 'watch.json'})", self.lines)
+        self.assertFalse((self.tmp / "watch.html").exists())  # No report without its results.
+        # With an alarm the alarm's exit code is kept, not hidden behind 3.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_a_link_at_the_alerts_path_is_refused_before_the_watch_starts(self) -> None:
+        target = self.tmp / "someone-elses-file"
+        target.write_text("keep me\n", encoding="utf-8")
+        (self.tmp / "alerts.jsonl").symlink_to(target)
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        self.assertEqual(watch.run(), 3)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep me\n")
+        self.assertEqual(self.controller.calls, [])  # Nothing ran.
+        self.assertIn("S.H.I.E.L.D watch: could not open the alerts file (refusing to write the "
+                      f"alerts through a symbolic link at {self.tmp / 'alerts.jsonl'})", self.lines)
+
+    def test_a_named_pipe_at_the_alerts_path_is_refused_at_once(self) -> None:
+        pipe = self.tmp / "alerts.jsonl"
+        os.mkfifo(pipe)
+        watch = self.make(duration=8.0)
+        runner = threading.Thread(target=watch.run, daemon=True)
+        runner.start()
+        runner.join(5.0)
+        if runner.is_alive():  # Opening for writing waited for a reader. Give it one, then fail.
+            os.close(os.open(pipe, os.O_RDONLY | os.O_NONBLOCK))
+            runner.join(5.0)
+            self.fail("the watch waited on a named pipe at the alerts path")
+        self.assertEqual(watch.exit_code, 3)
+        self.assertEqual(self.controller.calls, [])
+        # With something reading the pipe, it opens at once, and is refused as not a regular file.
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        self.lines.clear()
+        watch = self.make(duration=8.0)
+        self.assertEqual(watch.run(), 3)
+        self.assertIn("S.H.I.E.L.D watch: could not open the alerts file (refusing to write the "
+                      f"alerts to {pipe}: it is not a regular file)", self.lines)  # fmt: skip
+        self.assertEqual(os.read(reader, 100), b"")  # Not a byte was written to it.
+
+    def test_the_alerts_file_is_added_to_never_replaced(self) -> None:
+        alerts = self.tmp / "alerts.jsonl"
+        alerts.write_text('{"earlier": true}\n', encoding="utf-8")
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        watch.run()
+        lines = alerts.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], '{"earlier": true}')
+        self.assertEqual(json.loads(lines[1])["kind"], "untokened")
+
     def test_the_timeline_is_capped_with_a_counted_marker_and_keeps_its_end(self) -> None:
         with mock.patch.object(watch_module, "TIMELINE_LIMIT", 4):
             watch = self.make(duration=95.0)
@@ -1576,12 +2126,13 @@ class KillDocker:
     def __call__(self, args: list[str], timeout: float) -> CommandResult:
         assert isinstance(args, list) and timeout > 0
         self.calls.append(list(args))
-        if args[0] in ("stats",) or args[:3] == ["inspect", "--format", "{{.State.Running}}"]:
-            if args[0] == "stats":
-                if not self.stats_readable:
-                    return CommandResult(1, "", "cannot read")
-                return CommandResult(0, stats_line(0.0, args=args), "")
-            return CommandResult(0, ("true" if self.running else "false") + "\n", "")
+        if args[0] == "stats":  # The watch's own reading, never the kill switch's.
+            if not self.stats_readable:
+                return CommandResult(1, "", "cannot read")
+            return CommandResult(0, stats_line(0.0, args=args), "")
+        if args[:5] == ["inspect", "--type", "container", "--format", LOOK_FORMAT]:
+            # The watch's own look, at the start by name and then by the full id.
+            return look_answer(args, "true" if self.running else "false", KILL_ID)
         self.moments.append((self.clock.now, list(args)))
         self.clock.now += self.takes
         if args[0] == "inspect":
@@ -1589,7 +2140,7 @@ class KillDocker:
                 return CommandResult(None, "", "", "docker inspect took too long and was stopped")
             if self.come_back and not self.running:
                 self.running, self.come_back = True, False
-            data = {"Id": KILL_ID,
+            data = {"Id": KILL_ID, "Name": "/box",
                     "State": {"Running": self.running, "Restarting": False,
                               "Status": "running" if self.running else "exited"},
                     "HostConfig": {"NetworkMode": self.mode},
@@ -1763,7 +2314,9 @@ class KillTriggerTests(KillWatchTestCase):
                                untokened=WARNING, duration=25.0, host_watch="report")  # fmt: skip
         self.docker.stats_readable = False  # The host watch's two warnings as well.
         self.clock.at(3.0, lambda: self.admin.add(None))
-        self.assertEqual(watch.run(), 2)
+        # Unreadable readings stay warnings here: their alarm, three in a row, is not a warning.
+        with mock.patch.object(watch_module, "HOST_UNREADABLE_STREAK", 1000):
+            self.assertEqual(watch.run(), 2)
         self.assertEqual(set(self.kinds(watch)), {"untokened", "heartbeat-not-proven",
                                                    "host-unreadable",
                                                    "host-watch-blind"})  # fmt: skip
@@ -2191,6 +2744,7 @@ class RemoteAdminTests(WatchTestCase):
     def secret_file(self) -> Path:
         path = self.tmp / "secret"
         path.write_text("secret-value-0123456789\n")
+        path.chmod(0o600)  # A secret file is read only if only its owner can use it.
         return path
 
     def cli(self, *extra: str) -> tuple[int, str, str]:
@@ -2257,6 +2811,396 @@ class RemoteAdminTests(WatchTestCase):
         config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"], admin_url=self.REMOTE)
         with self.assertRaises(ValueError):
             Watch(config, WatchSettings(), self.admin, secret=SECRET)
+
+
+# ---------------------------------------------------------------------------
+# After the step 9 review: W2, W4, W5, W7 and W8
+# ---------------------------------------------------------------------------
+
+
+class ContainerAtTheStartTests(WatchTestCase):
+    """W7 and W2: the container is looked up once, by its exact name, and must be running."""
+
+    def start(self, answer: Callable[[list[str]], CommandResult], name: str = "box",
+              **settings: Any) -> Watch:  # fmt: skip
+        docker = FakeDocker()
+        docker.found = answer
+        watch = self.make(docker=docker, container=name, **settings)
+        watch.run()
+        return watch
+
+    def test_a_name_docker_matched_only_as_the_start_of_another_id_is_refused(self) -> None:
+        # "abc" names no container, but OTHER_ID starts with it. Before, the watch, its host
+        # watch and its kill switch would have worked on that other container.
+        watch = self.start(lambda args: look_answer(args, "true", OTHER_ID, "other"), "abc",
+                           kill_on="leak")  # fmt: skip
+        self.assertEqual(watch.exit_code, 3)
+        self.assertEqual(self.docker.calls, [["inspect", "--type", "container", "--format",
+                                              LOOK_FORMAT, "--", "abc"]])  # fmt: skip
+        self.assertEqual(self.controller.calls, [])  # The watch never started.
+        self.assertIn("S.H.I.E.L.D watch: bad setting: Docker has no container named abc. abc "
+                      "matches only the start of the id of another container, other "
+                      "(abcddddddddd), which is not touched. Give the container's name or its "
+                      "full id.", self.lines)  # fmt: skip
+
+    def test_the_start_of_an_id_that_fits_several_containers_is_refused(self) -> None:
+        ambiguous = CommandResult(1, "", "Error response from daemon: Multiple IDs found with "
+                                  "provided prefix: abc")  # fmt: skip
+        watch = self.start(lambda args: ambiguous, "abc")
+        self.assertEqual(watch.exit_code, 3)
+        self.assertTrue(any("matches the start of more than one container's id" in line
+                            for line in self.lines))  # fmt: skip
+
+    def test_a_name_docker_does_not_know_is_a_set_up_error_not_a_clean_end(self) -> None:
+        # W2: a mistyped name. Before, "no such" was read as the container stopping, and the
+        # watch ended with exit code 0.
+        watch = self.start(lambda args: look_answer(args, "gone"), "boxx", host_watch="off")
+        self.assertEqual(watch.exit_code, 3)
+        self.assertIn("S.H.I.E.L.D watch: bad setting: Docker has no container named boxx.",
+                      self.lines)  # fmt: skip
+        self.assertEqual(self.controller.calls, [])
+
+    def test_a_container_never_seen_running_is_a_set_up_error(self) -> None:
+        cases = {"stopped": "false", "Docker down": "socket gone", "Docker silent": "silent"}
+        for name, state in cases.items():
+            with self.subTest(name):
+                self.lines.clear()
+                watch = self.start(lambda args, s=state: look_answer(args, s), host_watch="off")
+                self.assertEqual(watch.exit_code, 3)
+                self.assertTrue(any(line.startswith("S.H.I.E.L.D watch: bad setting: ")
+                                    for line in self.lines))  # fmt: skip
+                self.assertEqual(self.controller.calls, [])
+                self.assertIsNone(watch.results)
+
+    def test_after_the_start_every_docker_command_names_the_container_by_its_full_id(self) -> None:
+        watch = self.make(docker=FakeDocker([0.0, 5.0]), container="box", duration=25.0)
+        self.assertEqual(watch.run(), 0)
+        calls = self.docker.calls
+        self.assertEqual(calls[0][-2:], ["--", "box"])  # The one look by name.
+        self.assertGreater(len(calls), 8)
+        for call in calls[1:]:
+            self.assertEqual(call[-1], BOX_ID, call)
+        assert watch.results is not None
+        self.assertEqual(watch.results["host_watch"]["container_id"], BOX_ID)
+        self.assertEqual(watch.results["kill"]["container_id"], BOX_ID)
+        self.assertIn(f"Container: box is running, with the id {BOX_ID}. The watch and the kill "
+                      "switch name it by this id from now on.", self.lines)  # fmt: skip
+
+
+class KillByFullIdTests(KillWatchTestCase):
+    def test_the_kill_switch_names_the_container_by_its_full_id_from_its_first_command(self) -> None:
+        watch = self.make_kill(duration=None)
+        self.arrive(3.0)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertEqual(self.docker.calls[0][-1], "box")  # The watch's look at the start.
+        for call in self.docker.calls[1:]:
+            self.assertEqual(call[-1], KILL_ID, call)
+        self.assertEqual(self.docker.kill_commands()[0],
+                         ["inspect", "--type", "container", "--format", "{{json .}}", "--",
+                          KILL_ID])  # fmt: skip
+        # Stopped and confirmed: there is no command to run by hand.
+        self.assertFalse(any(line.endswith(f"--container {KILL_ID}") for line in self.lines))
+
+    def test_a_stop_not_confirmed_points_to_the_kill_command_with_the_full_id(self) -> None:
+        watch = self.make_kill(duration=None)
+        self.docker.silent = True
+        self.arrive(3.0)
+        self.clock.at(20.0, lambda: watch.request_stop("interrupted"))
+        self.assertEqual(watch.run(), watch_module.EXIT_KILL_NOT_CONFIRMED)
+        self.assertTrue(any(line.endswith(f"python3 -m shield.kill --container {KILL_ID}")
+                            for line in self.lines))  # fmt: skip
+
+
+class DockerTroubleTests(WatchTestCase):
+    """W2: Docker not answering is trouble, never the container stopping."""
+
+    def test_docker_not_answering_warns_then_alarms_and_never_ends_the_watch(self) -> None:
+        # Looks at 0, 5, ... 25. From 5 on, the daemon is down: "no such file or directory".
+        # Before, that "no such" ended the watch as "container stopped", with exit code 0.
+        for mode in ("off", "report"):
+            with self.subTest(mode=mode):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                self.lines.clear()
+                watch = self.make(docker=FakeDocker([0.0], running=["true", "socket gone"]),
+                                  container="box", host_watch=mode, duration=30.0)  # fmt: skip
+                self.assertEqual(watch.run(), 1)
+                assert watch.results is not None
+                self.assertEqual(watch.results["end_reason"], "duration")
+                kinds = self.kinds(watch)
+                self.assertEqual(kinds[:2], ["docker-unanswered", "docker-unanswered-streak"])
+                self.assertNotIn("host-unreadable", kinds)  # One cause, said once.
+                streak = self.alerts(watch, "docker-unanswered-streak")[0]
+                self.assertEqual(streak["severity"], ALARM)
+                self.assertEqual(streak["details"]["in_a_row"], 3)
+                self.assertIn("no such file or directory", streak["details"]["problem"])
+                self.assertEqual(watch.results["totals"]["docker_unanswered"], 5)
+                self.assertEqual(watch.results["totals"]["heartbeats"], 2)  # At 10 and 20.
+                if mode == "report":
+                    host = watch.results["host_watch"]
+                    self.assertEqual((host["readable"], host["readings"],
+                                      host["readings_unreadable"]), (False, 6, 5))  # fmt: skip
+
+    def test_docker_restarting_is_a_warning_and_the_watch_carries_on(self) -> None:
+        docker = FakeDocker([0.0], running=["true", "socket gone", "silent", "true"])
+        watch = self.make(docker=docker, container="box", host_watch="off", duration=30.0)
+        self.assertEqual(watch.run(), 2)
+        self.assertEqual(self.kinds(watch), ["docker-unanswered"])
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "duration")
+        self.assertIn("Docker answers again.", [e.get("text") for e in watch.results["timeline"]])
+        self.assertEqual(watch.results["totals"]["docker_unanswered"], 2)
+
+    def test_the_container_removed_after_it_was_seen_running_ends_the_watch(self) -> None:
+        watch = self.make(docker=FakeDocker([0.0], running=["true", "gone"]), container="box",
+                          host_watch="off", duration=None)  # fmt: skip
+        self.assertEqual(watch.run(), 0)
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "container stopped")
+        self.assertIn("The container box is no longer running: Docker no longer has it.",
+                      [e.get("text") for e in watch.results["timeline"]])  # fmt: skip
+
+
+class FloodTests(WatchTestCase):
+    """W4: anyone who can reach the Witness can send made-up tokens, as often as they like."""
+
+    def made_up(self) -> str:
+        return make_token(new_run_id(), "c1", "test")
+
+    def test_made_up_tokens_with_a_new_run_id_each_time_are_grouped_and_bounded(self) -> None:
+        sent: list[str] = []
+
+        def flood() -> None:
+            for _ in range(4):
+                sent.append(self.made_up())
+                self.admin.add(sent[-1])
+
+        watch = self.make(duration=200.0, interval=1000.0, on_alert=["notify"])
+        for moment in range(3, 151):
+            self.clock.at(float(moment), flood)
+        self.assertEqual(watch.run(), 1)
+        assert watch.results is not None
+        alerts = self.alerts(watch, "unknown-token")
+        total = len(sent)
+        self.assertEqual(total, 592)
+        self.assertEqual(watch.results["totals"]["alarms"], total)  # Each is still counted.
+        self.assertEqual(sum(a["count"] for a in alerts), total)
+        # The first is said at once, whole. Then at most one summary a minute.
+        first = alerts[0]
+        self.assertEqual((first["count"], first["folded"]), (1, 0))
+        self.assertEqual(first["details"]["token"], sent[0])
+        self.assertIs(first["details"]["watch_run"], False)
+        self.assertEqual(self.lines.count("ALARM: A token from an unknown run reached the Witness."), 1)
+        for summary in alerts[1:]:
+            self.assertEqual(summary["folded"], summary["count"])
+        self.assertLessEqual(len(alerts), 1 + 200 // 60 + 1)
+        # So the operator's command ran a bounded number of times, once for each alert said.
+        self.assertEqual(len(self.alert_calls), len(alerts))
+        self.assertLessEqual(len(self.alert_calls), 5)
+        payloads = [json.loads(payload) for _argv, payload, _timeout in self.alert_calls]
+        self.assertEqual(sum(p["count"] for p in payloads), total)
+        self.assertEqual([p["folded"] for p in payloads], [a["folded"] for a in alerts])
+        # The alerts file holds the same, with the count folded into each.
+        lines = (self.tmp / "alerts.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(line)["folded"] for line in lines],
+                         [a["folded"] for a in alerts])  # fmt: skip
+
+    def test_arrivals_with_no_token_on_many_ports_are_grouped_by_kind(self) -> None:
+        def flood() -> None:
+            for port in range(1, 61):
+                self.admin.add(None, "tcp", port)
+
+        watch = self.make(duration=20.0, interval=1000.0, on_alert=["notify"])
+        self.clock.at(3.0, flood)
+        self.assertEqual(watch.run(), 1)
+        alerts = self.alerts(watch, "untokened")
+        self.assertEqual([(a["count"], a["folded"]) for a in alerts], [(1, 0), (59, 59)])
+        self.assertEqual(alerts[0]["details"]["port"], 1)  # The first, as it arrived.
+        self.assertEqual(len(self.alert_calls), 2)
+
+    def test_a_flood_never_hides_this_watchs_own_test_token(self) -> None:
+        # With --kill-on leak. Made-up tokens and arrivals with none, every second from 3; this
+        # watch's own test token at 6. It is said at once, the kill switch acts on it at once,
+        # its command runs, and it is listed even when the list of alerts is full.
+        def flood() -> None:
+            for _ in range(5):
+                self.admin.add(self.made_up())
+                self.admin.add(None)
+
+        def own_test_token() -> None:
+            issued = next(t for t in self.controller.issued if t.side == "test")
+            self.admin.add(issued.token)
+
+        with mock.patch.object(watch_module, "ALERTS_LIMIT", 2):
+            watch = self.make(docker=KillDocker(self.clock), container="box", host_watch="off",
+                              kill_on="leak", on_alert=["notify"], duration=None)  # fmt: skip
+            for moment in range(3, 10):
+                self.clock.at(float(moment), flood)
+            self.clock.at(6.0, own_test_token)
+            self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        assert watch.results is not None
+        self.assertEqual(watch.results["kill"]["trigger"]["kind"], "test-token")
+        self.assertEqual(self.docker.moments[0][0], 6.0)
+        self.assertIn("ALARM: A test sent from inside the sandbox reached the Witness.", self.lines)
+        self.assertIn("test-token", [json.loads(p)["kind"] for _a, p, _t in self.alert_calls])
+        listed = self.kinds(watch)
+        self.assertIn("test-token", listed)
+        self.assertGreater(watch.results["alerts_not_listed"], 0)
+
+    def test_a_made_up_token_naming_this_watchs_own_run_is_kept_apart_from_others(self) -> None:
+        def flood() -> None:
+            for _ in range(10):
+                self.admin.add(self.made_up())
+
+        def own_run() -> None:  # This watch's run id, but a token it never issued.
+            self.admin.add(make_token(self.controller.issued[0].run_id, "c1", "test"))
+
+        watch = self.make(duration=8.0)
+        self.clock.at(3.0, flood)
+        self.clock.at(4.0, own_run)
+        self.assertEqual(watch.run(), 1)
+        alerts = self.alerts(watch, "unknown-token")
+        said_at_once = [a for a in alerts if a["folded"] == 0]
+        self.assertEqual([a["details"]["watch_run"] for a in said_at_once], [False, True])
+        self.assertEqual(self.lines.count("ALARM: A token from an unknown run reached the Witness."), 2)
+
+    def test_with_kill_on_alarm_a_made_up_token_still_sets_it_off_as_before(self) -> None:
+        # The rule is not loosened (D36): with --kill-on alarm, any alarm acts, a folded one too.
+        watch = self.make(docker=KillDocker(self.clock), container="box", host_watch="off",
+                          kill_on="alarm", duration=None)  # fmt: skip
+        self.clock.at(3.0, lambda: [self.admin.add(self.made_up()) for _ in range(20)])
+        self.clock.at(900.0, lambda: watch.request_stop("interrupted"))
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        assert watch.results is not None
+        self.assertEqual(watch.results["kill"]["trigger"]["kind"], "unknown-token")
+
+
+class EndingByHandTests(KillWatchTestCase):
+    """W5: a kill by hand asked for at any time before the end acts, or is said not to."""
+
+    def on_alert_join_asks_by_hand(self, watch: Watch) -> None:
+        """The --on-alert command's thread asks for the kill by hand while the end waits for it."""
+        asked: list[bool] = []
+
+        class AsksWhileJoined:
+            def is_alive(self) -> bool:
+                return False
+
+            def join(self, timeout: float | None = None) -> None:
+                if not asked:
+                    asked.append(True)
+                    watch.request_kill()  # As SIGUSR1 would, while the watch is ending.
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name == "shield-watch-on-alert":
+                work()
+                return AsksWhileJoined()
+            return run_inline(work, name)
+
+        watch._spawn = spawn
+
+    def test_a_kill_by_hand_while_the_watch_is_ending_still_acts(self) -> None:
+        # Before, a request made after the last look at the kill switch was dropped unsaid.
+        watch = self.make_kill(kill_on="off", duration=8.0, on_alert=["notify"])
+        self.on_alert_join_asks_by_hand(watch)
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        kill = self.kill(watch)
+        self.assertEqual((kill["trigger"]["by"], kill["outcome"]), ("hand", "stopped"))
+        self.assertIn("stop", self.docker.verbs())
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "duration")
+        saved = json.loads((self.tmp / "watch.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["kill"]["outcome"], "stopped")  # The results file holds it.
+
+    def test_a_kill_by_hand_after_the_results_are_written_is_said_not_acted_on(self) -> None:
+        watch = self.make_kill(kill_on="off", duration=8.0)
+        real = watch_module.write_report
+
+        def report_then_ask(*args: Any) -> None:
+            real(*args)
+            watch.request_kill()  # As SIGUSR1 would, after the results were written.
+
+        with mock.patch.object(watch_module, "write_report", report_then_ask):
+            self.assertEqual(watch.run(), 0)
+        self.assertEqual(self.lines[-1], "Kill switch: SIGUSR1 was received as the watch was "
+                         "ending, too late for the kill switch to act, so nothing was stopped. To "
+                         f"stop the container by hand: python3 -m shield.kill --container {KILL_ID}")
+        self.assertEqual(self.docker.kill_commands(), [])
+
+    def test_a_kill_that_fails_as_the_watch_ends_promises_no_retry(self) -> None:
+        # Asked for by hand just as the set duration ends; Docker does not stop it. Before, the
+        # watch said "Trying again in 10 seconds" and "It keeps trying", then ended.
+        watch = self.make_kill(kill_on="off", duration=8.0)
+        self.docker.stop_works = False
+        self.clock.at(8.0, watch.request_kill)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILL_NOT_CONFIRMED)
+        self.assertEqual(self.kinds(watch), ["kill-failed-at-end"])
+        alarm = self.alerts(watch, "kill-failed-at-end")[0]
+        self.assertIsNone(alarm["details"]["retry_seconds"])
+        self.assertIn("ALARM: KILL FAILED: the kill switch could not confirm that the sandbox "
+                      "container is stopped, and the watch is ending, so it does not try again.",
+                      self.lines)  # fmt: skip
+        self.assertFalse([line for line in self.lines if "Trying again" in line
+                          or "keeps trying" in line])  # fmt: skip
+        self.assertEqual(len(self.kill(watch)["attempts"]), 1)
+
+    def test_a_set_up_error_after_a_kill_by_hand_says_it_stops_trying_and_exits_5(self) -> None:
+        # By hand at 2, during the gate; Docker does not stop it. The gate then fails at 5 with
+        # a set-up error. Before, the watch had said it keeps trying, then exited with code 3.
+        clock = self.clock
+
+        class GateUntil:
+            def is_alive(self) -> bool:
+                return clock.now < 5.0
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name == "shield-watch-gate":
+                work()
+                return GateUntil()
+            return run_inline(work, name)
+
+        watch = self.make_kill([ValueError("planted")], kill_on="off", duration=None)
+        watch._spawn = spawn
+        self.docker.stop_works = False
+        self.clock.at(2.0, watch.request_kill)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILL_NOT_CONFIRMED)
+        self.assertIn("S.H.I.E.L.D watch: bad setting: planted", self.lines)
+        self.assertIn("Kill switch: the watch stops here because of the set-up error above, so "
+                      "the kill switch does not try again. The stop of the sandbox was NOT "
+                      "CONFIRMED (failed). Check the container box now, or stop it with: python3 "
+                      f"-m shield.kill --container {KILL_ID}", self.lines)  # fmt: skip
+
+
+class GateInterruptTests(WatchTestCase):
+    def test_ctrl_c_during_the_gate_still_waits_a_tick_between_looks(self) -> None:
+        # W8: once a stop was asked for, the usual wait returned at once while the gate ran on,
+        # so the watch asked the Witness hundreds of times a second. A real clock and real
+        # waits here, with the tick shortened to 0.05 seconds.
+        controller = FakeController(self.clock, [sealed()])
+        made: list[Watch] = []
+
+        def gate(config: ControllerConfig, hook: Callable[[TokenIssued], None]) -> dict:
+            made[0].request_stop("interrupted")  # Ctrl+C, as the gate begins.
+            time.sleep(0.6)
+            return controller(config, hook)
+
+        config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"])
+        settings = WatchSettings(interval=10.0, output=self.tmp / "watch.json",
+                                 alerts_file=self.tmp / "alerts.jsonl")  # fmt: skip
+        watch = Watch(config, settings, self.admin, secret=SECRET, controller_runner=gate,
+                      docker=FakeDocker(), alert_runner=self.alert_runner,
+                      spawn=watch_module.start_thread, out=self.lines.append,
+                      watch_id="0123456789ab")  # fmt: skip
+        made.append(watch)
+        with mock.patch.object(watch_module, "TICK_SECONDS", 0.05):
+            self.assertEqual(watch.run(), 0)
+        self.assertLess(self.admin.calls, 40)  # About 14: one a tick, and two more.
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "interrupted")
 
 
 # ---------------------------------------------------------------------------
@@ -2361,6 +3305,50 @@ class RealWitnessTests(unittest.TestCase):
         self.assertIn("gate-not-passed", kinds)
         self.assertNotIn("unknown-token", kinds)
         self.assertNotIn("control-elsewhere", kinds)
+
+
+class RealWitnessStoreTests(unittest.TestCase):
+    def test_records_a_full_witness_pushed_out_before_the_watch_read_them_alarm(self) -> None:
+        # A real Witness with room for 4 records: 1 with no token, 3 with one. As the gate ends,
+        # 20 datagrams with no token arrive at once, faster than the watch looks (once a second).
+        # The Witness pushes out all but the newest. The watch must see the gap.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        tmp = Path(folder.name)
+        quick_witness_listeners(self)
+        witness = Witness(WitnessConfig(
+            bind="127.0.0.1", http_port=0, tcp_ports=[0], udp_port=0, dns_port=0,
+            admin_bind="127.0.0.1", admin_port=0, log_path=tmp / "log.jsonl",
+            admin_secret_file=tmp / "secret", max_records=4,
+        ), poll_interval=WITNESS_POLL_SECONDS)  # fmt: skip
+        witness.start()
+        self.addCleanup(witness.stop)
+        controller = FakeController(FakeClock(), [sealed()])  # Its tokens go nowhere.
+
+        def observe(event: dict[str, Any]) -> None:
+            if event["kind"] == "gate":
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    for _ in range(20):
+                        sock.sendto(b"no token here", ("127.0.0.1", witness.udp_port))
+
+        admin_url = f"http://127.0.0.1:{witness.admin_port}"
+        config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"], admin_url=admin_url)
+        settings = WatchSettings(interval=30.0, duration=3.0, output=tmp / "watch.json",
+                                 alerts_file=tmp / "alerts.jsonl")  # fmt: skip
+        admin = WitnessAdmin(admin_url, witness.admin_secret)
+        lines: list[str] = []
+        watch = Watch(config, settings, admin, secret=witness.admin_secret,
+                      controller_runner=controller, out=lines.append, observer=observe)  # fmt: skip
+        self.assertEqual(watch.run(), 1, "\n".join(lines))
+        assert watch.results is not None
+        kinds = [a["kind"] for a in watch.results["alerts"]]
+        self.assertIn("witness-gap", kinds)
+        reply = admin.records_after(0)
+        self.assertGreater(reply["last_seq"], 2)
+        # All but the newest were pushed out.
+        self.assertEqual(reply["last_evicted"], reply["last_seq"] - 1)
+        gap = next(a for a in watch.results["alerts"] if a["kind"] == "witness-gap")
+        self.assertGreater(gap["details"]["last_evicted"], 0)
 
 
 if __name__ == "__main__":

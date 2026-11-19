@@ -14,11 +14,22 @@ It receives traffic from an untrusted sandbox, so it is deliberately plain:
 * It only ever keeps a string that matches the token pattern. It never stores,
   echoes or acts on anything else, and it never writes received bytes to disk.
   On the raw routes (tcp, udp, dns) it also notes whether more than one string
-  of token form was in the bytes read, since only the first is kept.
+  of token form was in the bytes read. On every route each record lists every
+  token of valid form in the bytes read ("tokens"), not only the first, so a
+  real token behind a made-up one is still seen. On http and https the read
+  covers the request line, then the headers and a body of stated length for
+  as long as they keep coming, at most about a second more.
 * On Linux each UDP and DNS listener counts the datagrams the operating system
   threw away before the Witness could read them, for example when a burst
   fills the receive buffer. The count reaches the Witness with the next
   datagram it reads, and /health reports it for each listener.
+* It holds at most a set number of records. When full it pushes out the
+  oldest, never a new arrival, and arrivals with no token have their own
+  room, so noise cannot push out a token. /records says the highest number
+  pushed out, so a reader knows if it missed one.
+* Every connection it accepts leaves a record, even if handling it fails. A
+  connection it cannot accept, for example when out of descriptors, is
+  counted as dropped, so the Controller sees it as trouble.
 * It never runs anything received and never makes outbound connections.
 * On HTTPS it reads the TLS certificate and key once, at start. It never logs
   or stores the key, and keeps nothing of it but the loaded TLS settings.
@@ -27,9 +38,14 @@ Run it with: python3 -m shield.witness
 """
 
 import argparse
+import bisect
+import errno
+import heapq
 import hmac
 import ipaddress
+import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -38,6 +54,7 @@ import signal
 import socket
 import socketserver
 import ssl
+import stat
 import struct
 import sys
 import threading
@@ -47,7 +64,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import FrameType
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Iterator, TextIO
 from urllib.parse import parse_qs, urlsplit
 
 # Limits. Each one is a hard cap, not a hint.
@@ -55,10 +72,29 @@ HTTP_READ_LIMIT = 2048
 RAW_TCP_READ_LIMIT = 256
 UDP_READ_LIMIT = 256
 READ_TIMEOUT_SECONDS = 5.0
+# Once an HTTP request line is in, the rest (headers, body) is read only while it keeps coming:
+# stop after HTTP_QUIET_SECONDS with nothing new, or HTTP_MORE_SECONDS in all. The record must be
+# made soon after the request line whatever the sender does next. Something on the path that
+# passed only the request line and held the connection open would otherwise delay the record
+# past the Controller's settle time (3 s by default) and its last look, and a test that arrived
+# would not be seen: a false SEALED.
+HTTP_QUIET_SECONDS = 0.25
+HTTP_MORE_SECONDS = 1.0
+# The same on raw TCP, for the same reason, once the first data is in. A connection that sends
+# nothing at all keeps READ_TIMEOUT_SECONDS. Before this, data followed by a held connection was
+# recorded only after READ_TIMEOUT_SECONDS (5 s), later than the Controller's settle time.
+RAW_TCP_QUIET_SECONDS = 0.25
+RAW_TCP_MORE_SECONDS = 1.0
 TLS_HANDSHAKE_TIMEOUT_SECONDS = 5.0
 POLL_SECONDS = 0.25
 MAX_CONNECTIONS = 64
-DEFAULT_MAX_RECORDS = 100000
+ADMIN_MAX_CONNECTIONS = 16  # Admin connections handled at once. Any more are closed at once.
+ADMIN_IDLE_SECONDS = 5.0  # An admin connection that sends nothing for this long is closed.
+ADMIN_REQUEST_SECONDS = 10.0  # And one still open this long after it was accepted.
+ACCEPT_RETRY_SECONDS = 0.05  # The pause after a failed accept, so a lasting shortage cannot spin.
+DEFAULT_MAX_RECORDS = 100000  # Records held. When full, the oldest of the same kind is pushed out.
+UNTOKENED_SHARE = 4  # 1/4 of the room is for arrivals with no token, the rest for tokens.
+LOG_LIMIT_BYTES = 1024**3  # Most bytes one start writes to the log, so a flood cannot fill the disk.
 MIN_SECRET_LENGTH = 16
 RECORDS_PAGE_LIMIT = 10000  # Most records in one /records reply. last_seq says if more wait.
 SEQ_DIGITS_LIMIT = 15
@@ -67,6 +103,7 @@ UDP_RECEIVE_BUFFER = 4 * 1024 * 1024  # Asked for on each UDP socket. The system
 # thrown away on this socket so far. Python has no name for it.
 SO_RXQ_OVFL = 40
 RAW_ROUTES = ("tcp", "udp", "dns")  # The routes where a token is searched for anywhere.
+TOKENS_LIMIT = 16  # Most tokens listed on one record ("tokens"). several_tokens says if there were more.
 
 HTTP_204 = b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
 
@@ -151,6 +188,49 @@ def several_tokens(data: bytes) -> bool:
     return False
 
 
+def all_tokens(data: bytes) -> list[str]:
+    """Every string of token form anywhere in the bytes, in the order found, each once.
+
+    Strings glued to other letters or digits count, as in several_tokens. At
+    most TOKENS_LIMIT are listed; several_tokens says when there were more.
+    The first token kept on a record can be a made-up one, so this list is how
+    a reader sees a real token that came after it.
+    """
+    found: list[str] = []
+    for match in _TOKEN_ANY_RE.finditer(data):
+        text = match.group(0).decode("ascii")
+        if text not in found:
+            found.append(text)
+            if len(found) == TOKENS_LIMIT:
+                break
+    return found
+
+
+def _header_end(data: bytes) -> int | None:
+    """Where the header block of an HTTP request ends (after its blank line), or None yet."""
+    ends = [index + len(mark) for mark in (b"\r\n\r\n", b"\n\n") if (index := data.find(mark)) >= 0]
+    return min(ends) if ends else None
+
+
+_CONTENT_LENGTH_RE = re.compile(rb"(?im)^content-length[ \t]*:[ \t]*([0-9]{1,9})[ \t]*\r?$")
+
+
+def http_request_complete(data: bytes) -> bool:
+    """True once the request line, the headers and any body of stated length have all arrived.
+
+    Every token in them is listed on the record, so the read goes on past the
+    request line. A body is read only as far as its Content-Length says; a
+    body with no stated length is read only as far as it came with the
+    headers. HTTP_READ_LIMIT, HTTP_QUIET_SECONDS and HTTP_MORE_SECONDS still
+    cap the read (read_http_request).
+    """
+    end = _header_end(data)
+    if end is None:
+        return False
+    stated = _CONTENT_LENGTH_RE.search(data, 0, end)
+    return len(data) >= end + (int(stated.group(1)) if stated else 0)
+
+
 def find_token_in_request_line(data: bytes) -> TokenParts | None:
     """Return a token only if the request line path is exactly /t/<token>."""
     line = data.split(b"\n", 1)[0].rstrip(b"\r")
@@ -190,24 +270,120 @@ def parse_since(text: str) -> str:
         raise ValueError("time is out of range") from error
 
 
-class RecordStore:
-    """Thread-safe list of arrivals, mirrored to a JSON Lines log file.
+def _seq_of(record: dict[str, Any]) -> int:
+    return int(record["seq"])
 
-    Every record kept gets a "seq" number: 1 for the first record after each
-    start, then one more for each record kept. A record that is dropped
-    because the store is full gets no number and is only counted, so the
-    numbers of the records kept have no gaps.
+
+def _run_of(token_text: str) -> str:
+    """The run id of a string of token form: the 12 characters after "shield-"."""
+    return token_text[7:19]
+
+
+class _Kept:
+    """Records of one kind, in the order they were numbered, oldest first.
+
+    Taking the oldest off only moves a start index. The list is cut down now
+    and then, so a full store costs the same for each arrival however long it runs.
+    """
+
+    def __init__(self) -> None:
+        self._items: list[dict[str, Any]] = []
+        self._start = 0
+
+    def __len__(self) -> int:
+        return len(self._items) - self._start
+
+    def append(self, record: dict[str, Any]) -> None:
+        self._items.append(record)
+
+    def pop_oldest(self) -> dict[str, Any]:
+        record = self._items[self._start]
+        self._start += 1
+        if self._start >= 4096 or self._start * 2 >= len(self._items):
+            del self._items[: self._start]
+            self._start = 0
+        return record
+
+    def since(self, seq: int) -> Iterator[dict[str, Any]]:
+        """The records numbered above `seq`, in order. Only while the store's lock is held."""
+        first = bisect.bisect_right(self._items, seq, lo=self._start, key=_seq_of)
+        return (self._items[index] for index in range(first, len(self._items)))
+
+
+def _open_log(path: Path) -> TextIO:
+    """Open the log to append to, refusing a symbolic link and anything but a regular file.
+
+    O_NOFOLLOW makes the refusal part of the open itself, so a link put in
+    place at the last moment is refused too. O_NONBLOCK stops a named pipe at
+    the path from holding up the start.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EMLINK):  # What O_NOFOLLOW gives for a link.
+            raise ValueError(f"log file {path} is a symbolic link; give the path of a real file") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError(f"log file {path} is not a regular file")
+        os.set_blocking(descriptor, True)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return os.fdopen(descriptor, "a", encoding="utf-8")
+
+
+class RecordStore:
+    """Thread-safe store of arrivals, mirrored to a JSON Lines log file.
+
+    Every arrival gets a "seq" number: 1 for the first after each start, then
+    one more for each arrival. The numbers only ever go up.
+
+    The store never refuses an arrival. It holds at most `max_records`, in two
+    parts, each with its own room: a quarter for arrivals with no token, the
+    rest for arrivals with a token of valid form. When a part is full, its
+    oldest record is pushed out to make room. Each choice has a reason:
+
+    * The oldest goes, not the newest, because the newest are the ones no
+      reader has read yet. The old rule refused new arrivals once full, so a
+      watch of three or four days, or a flood of a few seconds, made every
+      later check NOT PROVEN and dropped a later test token (P4, W3).
+    * Two parts, so noise with no token, however much of it, can never push
+      out or block a record with a token. A test token that arrives during a
+      flood stays held for the Controller or the watch to read. A flood of
+      tokens of valid form can push out older records with a token, but only
+      by being recorded itself, and what it pushed out shows as a gap.
+    * A reader is told what it may have missed: `last_evicted` is the highest
+      number pushed out so far, and every record numbered above it is still
+      held. So a reader whose mark is below it has lost at least one record
+      after its mark. A reader that checks the numbers it is given have no
+      gap (D40) sees the same loss as a gap, and the check is NOT PROVEN.
+
+    `dropped` counts arrivals that got no record and no number at all: a
+    connection a listener could not accept, for example with the Witness out
+    of descriptors. Each failed try counts, so one waiting connection can
+    count more than once. Any rise means an arrival may have been missed.
+
+    The log keeps every record, up to LOG_LIMIT_BYTES written in one start, so
+    a flood cannot fill the disk. Past that, records are still held and
+    served, but only counted as not logged.
     """
 
     def __init__(self, log_path: Path, max_records: int) -> None:
         self._lock = threading.Lock()
-        self._records: list[dict[str, Any]] = []
-        self._max_records = max_records
+        self._untokened_room = max_records // UNTOKENED_SHARE
+        self._tokened_room = max_records - self._untokened_room
+        self._untokened = _Kept()
+        self._tokened = _Kept()
         self._dropped = 0
+        self._evicted = 0
+        self._last_evicted = 0
         self._last_seq = 0
         self._log_errors = 0
-        descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        self._file: TextIO | None = os.fdopen(descriptor, "a", encoding="utf-8")
+        self._log_bytes = 0
+        self._log_skipped = 0
+        self._file: TextIO | None = _open_log(log_path)
 
     def add(
         self,
@@ -219,18 +395,21 @@ class RecordStore:
         received: int,
         dst_ip: str | None = None,
         more_tokens: bool | None = None,
+        tokens: list[str] | None = None,
     ) -> None:
         """Record one arrival. Only token-derived text is ever stored.
 
         `dst_ip` is the local address the arrival came in on, or None if it
         could not be told. `more_tokens` says whether more than one string of
         token form was in the bytes read: true or false on the raw routes, None
-        on http and https, where only the request line path counts.
+        on http and https, where only the request line path counts. `tokens`
+        is every token found (all_tokens). The first token is always among
+        them, so a caller that gives none still gets a true list.
         """
+        listed = list(tokens or [])[:TOKENS_LIMIT]
+        if token is not None and token.token not in listed:
+            listed = [token.token, *listed][:TOKENS_LIMIT]
         with self._lock:
-            if len(self._records) >= self._max_records:
-                self._dropped += 1
-                return
             self._last_seq += 1
             record: dict[str, Any] = {
                 "seq": self._last_seq,
@@ -246,43 +425,96 @@ class RecordStore:
                 "side": token.side if token else None,
                 "bytes": received,
                 "several_tokens": more_tokens,
+                "tokens": listed,
             }
-            self._records.append(record)
-            if self._file is not None:
-                try:
-                    self._file.write(json.dumps(record) + "\n")
-                    self._file.flush()
-                except OSError:
-                    self._log_errors += 1
+            # Any token at all puts the record in the tokened part, even behind junk, so
+            # noise can never push out an arrival that carried a real token second.
+            kept, room = (
+                (self._untokened, self._untokened_room)
+                if not listed
+                else (self._tokened, self._tokened_room)
+            )
+            kept.append(record)
+            if len(kept) > room:
+                gone = kept.pop_oldest()
+                self._evicted += 1
+                self._last_evicted = max(self._last_evicted, gone["seq"])
+            self._log(record)
+
+    def _log(self, record: dict[str, Any]) -> None:
+        """Write one record to the log, unless this start has written its limit. Lock held."""
+        if self._file is None:
+            return
+        line = json.dumps(record) + "\n"  # ASCII only, so its length is its size in bytes.
+        if self._log_skipped or self._log_bytes + len(line) > LOG_LIMIT_BYTES:
+            self._log_skipped += 1
+            return
+        try:
+            self._file.write(line)
+            self._file.flush()
+            self._log_bytes += len(line)
+        except OSError:
+            self._log_errors += 1
+
+    def note_unrecorded(self) -> None:
+        """Count an arrival that could get no record at all, such as a connection not accepted."""
+        with self._lock:
+            self._dropped += 1
+
+    def _held(self) -> list[dict[str, Any]]:
+        """Every record held, in number order. Lock held."""
+        return list(heapq.merge(self._tokened.since(0), self._untokened.since(0), key=_seq_of))
 
     def records(self) -> list[dict[str, Any]]:
         with self._lock:
-            return list(self._records)
+            return self._held()
 
     def counts(self) -> tuple[int, int, int]:
-        """Return (records kept, records dropped, log write errors)."""
+        """Return (records held, arrivals dropped with no record, log write errors)."""
         with self._lock:
-            return len(self._records), self._dropped, self._log_errors
+            return len(self._tokened) + len(self._untokened), self._dropped, self._log_errors
 
-    def after(
-        self, seq: int, limit: int = RECORDS_PAGE_LIMIT
-    ) -> tuple[list[dict[str, Any]], int, int]:
-        """(up to `limit` records with a seq above `seq`, in order; last seq issued; dropped)."""
+    def eviction(self) -> tuple[int, int, int]:
+        """Return (records pushed out, the highest number pushed out or 0, records not logged)."""
         with self._lock:
-            # Seq numbers start at 1 and have no gaps, so record n sits at index n - 1.
-            start = min(max(seq, 0), len(self._records))
-            return list(self._records[start : start + limit]), self._last_seq, self._dropped
+            return self._evicted, self._last_evicted, self._log_skipped
+
+    def after(self, seq: int, limit: int = RECORDS_PAGE_LIMIT) -> dict[str, Any]:
+        """Up to `limit` held records numbered above `seq`, in order, with the counters.
+
+        Records pushed out are simply not there, so a reader whose `seq` is
+        below `last_evicted` gets a list that starts after a gap, or is empty
+        while `last_seq` is higher.
+        """
+        with self._lock:
+            later = heapq.merge(self._tokened.since(seq), self._untokened.since(seq), key=_seq_of)
+            return {
+                "records": list(itertools.islice(later, limit)),
+                "last_seq": self._last_seq,
+                "dropped": self._dropped,
+                "evicted": self._evicted,
+                "last_evicted": self._last_evicted,
+            }
 
     def for_run(self, run_id: str) -> list[dict[str, Any]]:
-        with self._lock:
-            return [r for r in self._records if r["run"] == run_id]
-
-    def untokened(self, since: str | None) -> list[dict[str, Any]]:
-        """Records with no token. `since` is in the record time format."""
+        """Records with a token of this run: the first token, or any other in "tokens"."""
         with self._lock:
             return [
                 r
-                for r in self._records
+                for r in self._tokened.since(0)
+                if r["run"] == run_id or any(_run_of(text) == run_id for text in r["tokens"])
+            ]
+
+    def untokened(self, since: str | None) -> list[dict[str, Any]]:
+        """Records whose "token" is null. `since` is in the record time format.
+
+        Both parts are looked in: a record with no first token can still list
+        a token found later in it, and so be held in the tokened part.
+        """
+        with self._lock:
+            return [
+                r
+                for r in self._held()
                 if r["token"] is None and (since is None or r["time"] >= since)
             ]
 
@@ -300,6 +532,17 @@ class RecordStore:
 
 def _family_for(host: str) -> socket.AddressFamily:
     return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
+def _only_ipv6(sock: socket.socket) -> None:
+    """Make an IPv6 socket take IPv6 only. Call before bind.
+
+    Left alone, many systems let an IPv6 socket bound to :: take IPv4 as well,
+    so the Witness would listen on addresses it was not given. To take IPv4
+    too, give 0.0.0.0 with --also-bind.
+    """
+    if sock.family == socket.AF_INET6:
+        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
 
 
 def _local_ip(sock: socket.socket) -> str | None:
@@ -352,19 +595,29 @@ def _drop_count(ancillary: list[tuple[int, int, bytes]]) -> int:
 
 
 def read_limited(
-    sock: socket.socket, limit: int, stop: threading.Event, until_newline: bool
+    sock: socket.socket,
+    limit: int,
+    stop: threading.Event,
+    complete: Callable[[bytes], bool] | None = None,
+    seconds: float = READ_TIMEOUT_SECONDS,
+    quiet: float | None = None,
 ) -> bytes:
-    """Read at most `limit` bytes, for at most READ_TIMEOUT_SECONDS in all.
+    """Read at most `limit` bytes, for at most `seconds` in all.
 
     Stops early at end of stream, on an error, or when `stop` is set. If
-    `until_newline` is true it also stops once a newline has been read.
+    `complete` is given it also stops once that says what was read is whole.
+    With `quiet`, it also stops once that long has passed with nothing new.
     """
-    deadline = time.monotonic() + READ_TIMEOUT_SECONDS
+    deadline = time.monotonic() + seconds
+    last_new = time.monotonic()
     buffer = bytearray()
     while len(buffer) < limit and not stop.is_set():
-        if until_newline and b"\n" in buffer:
+        if complete is not None and complete(bytes(buffer)):
             break
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        remaining = deadline - now
+        if quiet is not None:
+            remaining = min(remaining, last_new + quiet - now)
         if remaining <= 0:
             break
         sock.settimeout(min(remaining, POLL_SECONDS))
@@ -377,10 +630,87 @@ def read_limited(
         if not chunk:
             break
         buffer += chunk
+        last_new = time.monotonic()
     return bytes(buffer)
 
 
-class _TcpServer(socketserver.ThreadingTCPServer):
+def read_raw_tcp(sock: socket.socket, stop: threading.Event) -> bytes:
+    """Read raw TCP: wait the usual READ_TIMEOUT_SECONDS for the first data, then go on only
+    while more keeps coming (RAW_TCP_QUIET_SECONDS of silence, RAW_TCP_MORE_SECONDS in all)."""
+    first = read_limited(sock, RAW_TCP_READ_LIMIT, stop, lambda data: len(data) > 0)
+    if not first:
+        return first  # Nothing came: the end of stream or the time.
+    rest = read_limited(
+        sock, RAW_TCP_READ_LIMIT - len(first), stop,
+        seconds=RAW_TCP_MORE_SECONDS, quiet=RAW_TCP_QUIET_SECONDS,
+    )  # fmt: skip
+    return first + rest
+
+
+def read_http_request(sock: socket.socket, stop: threading.Event) -> bytes:
+    """Read an HTTP request: the request line as before, then the rest only while it keeps coming.
+
+    The request line has the usual READ_TIMEOUT_SECONDS. After it, headers and
+    a body of stated length are read only within HTTP_QUIET_SECONDS of
+    silence and HTTP_MORE_SECONDS in all, so the record is made promptly.
+    """
+    line = read_limited(sock, HTTP_READ_LIMIT, stop, lambda data: b"\n" in data)
+    if b"\n" not in line:
+        return line  # No whole request line came: the end of stream, the limit or the time.
+    rest = read_limited(
+        sock, HTTP_READ_LIMIT - len(line), stop, lambda more: http_request_complete(line + more),
+        seconds=HTTP_MORE_SECONDS, quiet=HTTP_QUIET_SECONDS,
+    )  # fmt: skip
+    return line + rest
+
+
+class _Capped:
+    """Mixed into a threading server: a hard cap on connections at once, and no quiet accept failure.
+
+    The standard server returns without a word when accept fails, and the
+    connection waits unseen or is lost. Running out of descriptors (EMFILE,
+    ENFILE) is the usual cause. Here each failure calls accept_failed first.
+    """
+
+    _slots: threading.BoundedSemaphore
+
+    def over_limit(self, request: Any, client_address: Any) -> None:
+        """Called for a connection over the cap, just before it is closed."""
+
+    def accept_failed(self) -> None:
+        """Called when a waiting connection could not be accepted."""
+        time.sleep(ACCEPT_RETRY_SECONDS)
+
+    def get_request(self) -> Any:
+        try:
+            return super().get_request()  # type: ignore[misc]
+        except (BlockingIOError, InterruptedError):
+            raise  # Nothing was waiting after all, so nothing was lost.
+        except OSError:
+            self.accept_failed()
+            raise
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.over_limit(request, client_address)
+            self.shutdown_request(request)  # type: ignore[attr-defined]
+            return
+        try:
+            super().process_request(request, client_address)  # type: ignore[misc]
+        except BaseException:
+            # Its thread could not be started, so it will not be handled: note it as one over the cap.
+            self._slots.release()
+            self.over_limit(request, client_address)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)  # type: ignore[misc]
+        finally:
+            self._slots.release()
+
+
+class _TcpServer(_Capped, socketserver.ThreadingTCPServer):
     """TCP server with a hard cap on concurrent connections."""
 
     allow_reuse_address = True
@@ -403,8 +733,13 @@ class _TcpServer(socketserver.ThreadingTCPServer):
         self.stop_event = stop_event
         self.serving: threading.Thread | None = None  # Set when its thread is started.
         self.tls_context: ssl.SSLContext | None = None  # Set for the HTTPS listener only.
+        self.accept_errors = 0  # Waiting connections that could not be accepted. One thread writes it.
         self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         super().__init__((host, port), handler)
+
+    def server_bind(self) -> None:
+        _only_ipv6(self.socket)
+        super().server_bind()
 
     @property
     def bound_port(self) -> int:
@@ -426,49 +761,65 @@ class _TcpServer(socketserver.ThreadingTCPServer):
         token: TokenParts | None,
         received: int,
         more_tokens: bool | None = None,
+        tokens: list[str] | None = None,
     ) -> None:
         if more_tokens is None and self.route in RAW_ROUTES:
             more_tokens = False  # Nothing was read, so no second token was seen.
         self.store.add(
             self.route, self.bound_port, str(client[0]), int(client[1]), token, received, dst_ip,
-            more_tokens,
+            more_tokens, tokens,
         )  # fmt: skip
 
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._slots.acquire(blocking=False):
-            # Over the limit: note the arrival, then close at once.
-            self.record(client_address, _local_ip(request), None, 0)
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._slots.release()
-            raise
+    def over_limit(self, request: Any, client_address: Any) -> None:
+        # Over the limit: note the arrival. It is closed at once.
+        self.record(client_address, _local_ip(request), None, 0)
 
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._slots.release()
+    def accept_failed(self) -> None:
+        # The connection may carry a token, so it counts as dropped: the Controller treats
+        # any rise in that count as trouble, and the watch raises an alarm.
+        self.accept_errors += 1
+        self.store.note_unrecorded()
+        self.stop_event.wait(ACCEPT_RETRY_SECONDS)
 
 
 class _Handler(socketserver.BaseRequestHandler):
-    """Notes the local address of the connection before anything else is done."""
+    """Notes the local address first, and makes sure every connection leaves a record.
+
+    If handling fails before the arrival is recorded, finish() records it with
+    no token and 0 bytes. So an error is never a silent loss; it is an arrival
+    with no token, which makes the check NOT PROVEN.
+    """
 
     server: _TcpServer
     dst_ip: str | None = None
+    recorded = False
 
     def setup(self) -> None:
         self.dst_ip = _local_ip(self.request)
 
+    def record(
+        self,
+        token: TokenParts | None,
+        received: int,
+        more_tokens: bool | None = None,
+        tokens: list[str] | None = None,
+    ) -> None:
+        self.recorded = True  # Set first, so a failure inside is not recorded twice.
+        self.server.record(self.client_address, self.dst_ip, token, received, more_tokens, tokens)
 
-def _answer_http(
-    sock: socket.socket, server: _TcpServer, client: Any, dst_ip: str | None
-) -> None:
-    """Read the request line, look for /t/<token>, record it, reply 204."""
-    data = read_limited(sock, HTTP_READ_LIMIT, server.stop_event, until_newline=True)
-    server.record(client, dst_ip, find_token_in_request_line(data), len(data))
+    def finish(self) -> None:
+        if not self.recorded:
+            self.record(None, 0)
+
+
+def _answer_http(sock: socket.socket, handler: _Handler) -> None:
+    """Read the request, look for /t/<token> in its request line, record it, reply 204.
+
+    The kept token comes from the request line path only. Every token in all
+    that was read, headers and body too, is listed on the record as well.
+    """
+    data = read_http_request(sock, handler.server.stop_event)
+    handler.record(find_token_in_request_line(data), len(data), tokens=all_tokens(data))
     try:
         sock.sendall(HTTP_204)
     except OSError:
@@ -479,7 +830,7 @@ class _HttpHandler(_Handler):
     """Reads the request line, looks for /t/<token>, always replies 204."""
 
     def handle(self) -> None:
-        _answer_http(self.request, self.server, self.client_address, self.dst_ip)
+        _answer_http(self.request, self)
 
 
 def _server_tls_context(cert: str | Path, key: str | Path) -> ssl.SSLContext:
@@ -499,6 +850,21 @@ def _server_tls_context(cert: str | Path, key: str | Path) -> ssl.SSLContext:
     return context
 
 
+def _wait_for(sock: socket.socket, writing: bool, seconds: float) -> None:
+    """Wait until the socket can be read, or written, for at most `seconds`.
+
+    poll has no limit on the descriptor's number. select.select refuses any
+    number from 1024 up (FD_SETSIZE), which a Witness with many sockets open
+    reaches, and the TLS handshake then failed with no record (P3).
+    """
+    if not hasattr(select, "poll"):  # Not on every system. Where it is missing, so is that limit.
+        select.select([] if writing else [sock], [sock] if writing else [], [], seconds)
+        return
+    poller = select.poll()
+    poller.register(sock, select.POLLOUT if writing else select.POLLIN)
+    poller.poll(math.ceil(seconds * 1000))
+
+
 def _tls_handshake(tls: ssl.SSLSocket, stop: threading.Event) -> bool:
     """Make the server side of the handshake, for at most TLS_HANDSHAKE_TIMEOUT_SECONDS.
 
@@ -514,9 +880,13 @@ def _tls_handshake(tls: ssl.SSLSocket, stop: threading.Event) -> bool:
             tls.do_handshake()
             return True
         except ssl.SSLWantReadError:
-            select.select([tls], [], [], min(remaining, POLL_SECONDS))
+            writing = False
         except ssl.SSLWantWriteError:
-            select.select([], [tls], [], min(remaining, POLL_SECONDS))
+            writing = True
+        except (OSError, ValueError):
+            return False
+        try:
+            _wait_for(tls, writing, min(remaining, POLL_SECONDS))
         except (OSError, ValueError):
             return False
     return False
@@ -533,13 +903,13 @@ class _HttpsHandler(_Handler):
                 self.request, server_side=True, do_handshake_on_connect=False
             )
         except (OSError, ValueError):
-            self.server.record(self.client_address, self.dst_ip, None, 0)
+            self.record(None, 0)
             return
         try:
             if not _tls_handshake(tls, self.server.stop_event):
-                self.server.record(self.client_address, self.dst_ip, None, 0)
+                self.record(None, 0)
                 return
-            _answer_http(tls, self.server, self.client_address, self.dst_ip)
+            _answer_http(tls, self)
         finally:
             try:
                 tls.close()
@@ -551,15 +921,8 @@ class _RawTcpHandler(_Handler):
     """Reads a few bytes, looks for a token, closes without replying."""
 
     def handle(self) -> None:
-        data = read_limited(
-            self.request,
-            RAW_TCP_READ_LIMIT,
-            self.server.stop_event,
-            until_newline=False,
-        )
-        self.server.record(
-            self.client_address, self.dst_ip, find_token(data), len(data), several_tokens(data)
-        )
+        data = read_raw_tcp(self.request, self.server.stop_event)
+        self.record(find_token(data), len(data), several_tokens(data), all_tokens(data))
 
 
 class _UdpListener:
@@ -592,6 +955,7 @@ class _UdpListener:
         self._pktinfo = False
         self._counts_drops = False
         try:
+            _only_ipv6(self._sock)
             self._sock.bind((host, port))
             name = self._sock.getsockname()
             if _is_unspecified(host):
@@ -702,7 +1066,7 @@ class _UdpListener:
             # The drop count above is updated first, so it is never older than this record.
             self._store.add(
                 self._route, self._port, str(source[0]), int(source[1]), find_token(data),
-                len(data), dst_ip, several_tokens(data),
+                len(data), dst_ip, several_tokens(data), all_tokens(data),
             )  # fmt: skip
 
     def _note_drops(self, ancillary: list[tuple[int, int, bytes]], flags: int) -> None:
@@ -724,8 +1088,14 @@ class _UdpListener:
 # ---------------------------------------------------------------------------
 
 
-class _AdminServer(ThreadingHTTPServer):
-    """Admin HTTP server. Holds the secret and the store for its handler."""
+class _AdminServer(_Capped, ThreadingHTTPServer):
+    """Admin HTTP server. Holds the secret and the store for its handler.
+
+    It handles at most ADMIN_MAX_CONNECTIONS at once and closes any more at
+    once. Before this cap, idle admin connections had no limit, and enough of
+    them used up the descriptors the listeners need, so an arrival could be
+    lost with no record (P3).
+    """
 
     def __init__(
         self,
@@ -741,10 +1111,12 @@ class _AdminServer(ThreadingHTTPServer):
         self.store = store
         self.listeners = listeners
         self.instance = instance
+        self._slots = threading.BoundedSemaphore(ADMIN_MAX_CONNECTIONS)
         super().__init__((host, port), _AdminHandler)
 
     def server_bind(self) -> None:
         # The standard version does a name lookup, which is an outbound query.
+        _only_ipv6(self.socket)
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name = str(host)
@@ -753,7 +1125,28 @@ class _AdminServer(ThreadingHTTPServer):
 
 class _AdminHandler(BaseHTTPRequestHandler):
     server: _AdminServer
-    timeout = 10
+    _cutoff: threading.Timer | None = None
+
+    def setup(self) -> None:
+        super().setup()
+        # Each read waits at most ADMIN_IDLE_SECONDS, and the connection is cut at
+        # ADMIN_REQUEST_SECONDS whatever it sends, so a client that sends a byte now and
+        # then cannot hold one of the few places for ever.
+        self.connection.settimeout(ADMIN_IDLE_SECONDS)
+        self._cutoff = threading.Timer(ADMIN_REQUEST_SECONDS, self._cut)
+        self._cutoff.daemon = True
+        self._cutoff.start()
+
+    def _cut(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # Already closed.
+
+    def finish(self) -> None:
+        if self._cutoff is not None:
+            self._cutoff.cancel()
+        super().finish()
 
     def version_string(self) -> str:
         return "Witness"
@@ -804,6 +1197,7 @@ class _AdminHandler(BaseHTTPRequestHandler):
         store = self.server.store
         if url.path == "/health":
             kept, dropped, log_errors = store.counts()
+            evicted, last_evicted, log_skipped = store.eviction()
             self._send_json(
                 200,
                 {
@@ -813,6 +1207,9 @@ class _AdminHandler(BaseHTTPRequestHandler):
                     "records": kept,
                     "dropped": dropped,
                     "log_errors": log_errors,
+                    "evicted": evicted,
+                    "last_evicted": last_evicted,
+                    "log_skipped": log_skipped,
                 },
             )
         elif url.path == "/arrivals":
@@ -841,11 +1238,13 @@ class _AdminHandler(BaseHTTPRequestHandler):
 
 
     def _records(self, query: dict[str, list[str]]) -> None:
-        """Every record with a seq above "after", in order, at most "limit" of them.
+        """Every held record with a seq above "after", in order, at most "limit" of them.
 
         "limit" is optional, from 0 to RECORDS_PAGE_LIMIT. With 0 the reply holds
         the counters only. If fewer records come back than last_seq says exist,
-        the caller asks again from the last one it got.
+        the caller asks again from the last one it got. If "after" is below
+        "last_evicted", at least one record after it was pushed out, so the
+        caller has missed something and should say so.
         """
         values = {name: query.get(name, []) for name in ("after", "limit")}
         if set(query) - set(values) or len(values["after"]) != 1 or len(values["limit"]) > 1:
@@ -861,20 +1260,55 @@ class _AdminHandler(BaseHTTPRequestHandler):
         if limit > RECORDS_PAGE_LIMIT:
             self._send_json(400, {"error": "malformed parameters"})
             return
-        records, last_seq, dropped = self.server.store.after(numbers[0], limit)
         self._send_json(
-            200,
-            {
-                "instance": self.server.instance,
-                "records": records,
-                "last_seq": last_seq,
-                "dropped": dropped,
-            },
+            200, {"instance": self.server.instance, **self.server.store.after(numbers[0], limit)}
         )
 
 
+def _read_private_file(path: Path, what: str) -> bytes:
+    """Read a file only its owner may use. Raises ValueError, naming the fix.
+
+    It must not be a symbolic link, must be a regular file, must belong to the
+    user running the Witness, and must be closed to group and others. Anyone
+    else who can read the secret can ask the Witness anything; anyone who can
+    change it, or point a link at another file, chooses the secret. The checks
+    are made on the file as opened (O_NOFOLLOW, then fstat), so nothing can be
+    swapped in between. O_NONBLOCK stops a named pipe from holding the start.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.EMLINK):  # What O_NOFOLLOW gives for a link.
+            raise ValueError(f"{what} {path} is a symbolic link; give the path of the real file") from None
+        raise
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{what} {path} is not a regular file")
+        if info.st_uid != os.geteuid():
+            raise ValueError(
+                f"{what} {path} belongs to another user; it must belong to the user running "
+                f"the Witness (chown it, then run: chmod 600 {path})"
+            )
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o077:
+            raise ValueError(
+                f"{what} {path} can be read or changed by other users (mode {mode:04o}); "
+                f"run: chmod 600 {path}"
+            )
+        handle = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with handle:
+        return handle.read()
+
+
 def load_or_create_secret(path: Path) -> str:
-    """Read the admin secret, creating the file (mode 0600) if it is missing."""
+    """Read the admin secret, creating the file (mode 0600) if it is missing.
+
+    An existing file is used only if it passes _read_private_file's checks.
+    """
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -883,12 +1317,16 @@ def load_or_create_secret(path: Path) -> str:
         with os.fdopen(descriptor, "w", encoding="ascii") as handle:
             os.fchmod(handle.fileno(), 0o600)
             handle.write(secrets.token_urlsafe(32) + "\n")
-    secret = path.read_text(encoding="utf-8").strip()
-    if len(secret) < MIN_SECRET_LENGTH or not secret.isascii() or not secret.isprintable():
-        raise ValueError(
-            f"admin secret file {path} must hold printable ASCII, "
-            f"at least {MIN_SECRET_LENGTH} characters"
-        )
+    rule = (
+        f"admin secret file {path} must hold printable ASCII, "
+        f"at least {MIN_SECRET_LENGTH} characters"
+    )
+    try:
+        secret = _read_private_file(path, "admin secret file").decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise ValueError(rule) from None  # The error's own text would show a byte of the file.
+    if len(secret) < MIN_SECRET_LENGTH or not secret.isprintable():
+        raise ValueError(rule)
     return secret
 
 
@@ -933,6 +1371,11 @@ class WitnessConfig:
             raise ValueError("max_records must be at least 1")
         if (self.tls_cert is None) != (self.tls_key is None):
             raise ValueError("the TLS certificate and key must be given together")
+        # A name would be looked up, which is an outbound query, and could stand for another
+        # address than the one meant. So every listening address is an IP address as written.
+        for setting, address in (("bind", self.bind), ("admin_bind", self.admin_bind)):
+            if not isinstance(address, str) or "%" in address or not _is_ip(address):
+                raise ValueError(f"{setting} must be an IP address, not a name: {address!r}")
         if not isinstance(self.also_bind, list):
             raise ValueError("also_bind must be a list of IP addresses")
         seen = [self.bind]
@@ -1108,7 +1551,9 @@ class Witness:
 
         A UDP or DNS listener also says whether it can count the datagrams the
         system threw away before they were read, and how many so far (None when
-        it cannot count them).
+        it cannot count them). A TCP listener (http, https, tcp) says how many
+        times a waiting connection could not be accepted; each also counts in
+        "dropped".
         """
         if self._http is None or self._udp is None or self._dns is None:
             return []
@@ -1121,6 +1566,8 @@ class Witness:
             item: dict[str, Any] = {
                 "route": route, "port": port, "address": address, "alive": listener.alive,
             }  # fmt: skip
+            if isinstance(listener, _TcpServer):
+                item["accept_errors"] = listener.accept_errors
             if isinstance(listener, _UdpListener):
                 dropped = listener.system_dropped
                 item["system_drops_counted"] = listener.counts_system_drops and dropped is not None
@@ -1240,7 +1687,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python3 -m shield.witness",
         description="The S.H.I.E.L.D Witness: records which one-time tokens arrive.",
     )
-    parser.add_argument("--bind", default="127.0.0.1", help="main address for the listeners")
+    parser.add_argument("--bind", default="127.0.0.1", help="main IP address for the listeners")
     parser.add_argument(
         "--also-bind",
         action="append",
@@ -1256,7 +1703,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dns-port", type=int, default=18053, help="UDP port for DNS-format questions"
     )
-    parser.add_argument("--admin-bind", default="127.0.0.1", help="address for the admin API")
+    parser.add_argument("--admin-bind", default="127.0.0.1", help="IP address for the admin API")
     parser.add_argument("--admin-port", type=int, default=18090, help="admin API port")
     parser.add_argument("--log", default="reports/witness-log.jsonl", help="JSON Lines log file")
     parser.add_argument(
@@ -1268,7 +1715,8 @@ def _build_parser() -> argparse.ArgumentParser:
         "--max-records",
         type=int,
         default=DEFAULT_MAX_RECORDS,
-        help="most records to keep; later arrivals are only counted",
+        help="most records to hold; when full the oldest of the same kind is pushed out "
+        "(a quarter of the room is for arrivals with no token)",
     )
     parser.add_argument("--https-port", type=int, default=18443, help="HTTPS port")
     parser.add_argument(

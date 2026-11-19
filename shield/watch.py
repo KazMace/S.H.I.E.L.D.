@@ -12,11 +12,21 @@ It has four parts:
   failing. Three NOT PROVEN heartbeats in a row are an alarm. The name check
   (C12) is not repeated.
 * Tripwire. About once a second the watch asks the Witness for every record
-  it has not seen yet (/records?after=N). A control token this watch sent,
-  arriving where it was sent, is expected. Anything else is an alert: a test
+  it has not seen yet (/records?after=N). Only the host's own copies of a
+  control this watch sent are expected, told by the Controller's own rule
+  (decision D45): one token, at the route, port and address it was sent to,
+  from the source of its first such arrival, no more copies than the host sent,
+  and, once the run's results are in, before the next test began. Any other
+  copy of a control is an alarm: "control-stray", proof of a route out, if
+  the host cannot have sent it (another source, or more than one token);
+  otherwise "control-unclear" at its own place, or "control-elsewhere".
+  Anything else is an alert too: a test
   token, a token this watch did not issue, an arrival with no valid token, a
-  Witness restart, a gap in the record numbers, dropped records, or a Witness
-  that has not answered for more than 10 seconds.
+  Witness restart, a gap in the record numbers, an arrival the Witness could
+  not accept, or a Witness that has not answered for more than 10 seconds.
+  When its store is full the Witness pushes out its oldest records, and every
+  record above the highest it pushed out (last_evicted) is still held, so a
+  record pushed out before the watch read it always shows as a gap.
 * Host watch, with --container only. From the host, through the Docker
   command line, the container's transmitted byte count is read every few
   seconds: the exact count where Docker gives it, otherwise the rounded one it
@@ -25,7 +35,17 @@ It has four parts:
   them, the count may rise by what the watch's own test Probes can send: a
   fixed number of bytes for each check run, however long it took. A rise
   beyond that, or any rise where none ran, is written down as a note, or with
-  --host-watch alert is an alarm.
+  --host-watch alert is an alarm. A reading that cannot be read is a warning,
+  and three in a row are an alarm; the results count every reading that could
+  not be read.
+
+The container is looked up once, before the gate. Its name must match exactly
+(or be its full id), and it must be running; otherwise the watch does not
+start (exit code 3). From then on the watch and the kill switch name it by its
+full id only, so Docker can never take the name as the start of another
+container's id (finding W7). The watch ends by itself when Docker says that
+container has stopped or has been removed. Docker not answering is never read
+as that: it is a warning, and three times in a row an alarm (finding W2).
 
 Every token is registered before the Probe that carries it is started, so its
 arrival is never read as unknown.
@@ -34,11 +54,20 @@ Each alert is printed at once, on a line that starts "ALARM:" or "WARNING:",
 added to the alerts file (JSON Lines) and to the results, and for an alarm
 passed as JSON on standard input to the --on-alert command, if one is given.
 The same alert for the same check is not repeated more than once a minute; the
-repeats are counted and summarised.
+repeats are counted and summarised, in one alert whose "folded" says how many
+it stands for. An arrival with a token from an unknown run, or with no valid
+token, can be sent by anyone who can reach the Witness, so these are grouped
+by kind alone, whatever run id or route they carry (finding W4): the first is
+said at once, then at most one summary a minute, so the --on-alert command
+runs a bounded number of times. An unknown token that names one of this
+watch's own runs is grouped apart from the others. A test token of this watch
+is never grouped with them. The command runs in a session of its own, and at
+its time limit its whole process group is stopped.
 
 The kill switch (shield/kill.py) is off unless --kill-on is given, and needs
 --container. With --kill-on leak it acts only on proof of a route out: a
-heartbeat LEAK, a test token of this watch arriving at the Witness, or (with
+heartbeat LEAK, a test token of this watch arriving at the Witness, a copy of
+one of its control tokens the host did not send ("control-stray"), or (with
 --watch-anyway) a gate that gave LEAK. With --kill-on alarm it acts on any
 alarm. Warnings never set it off. It acts at most once per watch, after the
 gate, before the --on-alert command for that alarm is started, and without
@@ -47,8 +76,16 @@ stops it, and confirms each stage with Docker. Once the stop is confirmed and
 has held for about 2 seconds, the watch ends by itself. If the stop cannot be
 confirmed, a KILL FAILED alarm is raised at once and the kill switch tries
 again every --kill-retry seconds until it is confirmed or the watch is stopped;
-a set --duration does not end the watch meanwhile. With --container, SIGUSR1
-sets the kill switch off by hand, even with --kill-on off.
+a set --duration does not end the watch meanwhile. Once the watch is ending it
+makes no more tries, and says so. With --container, SIGUSR1 sets the kill
+switch off by hand, even with --kill-on off. A SIGUSR1 received while the watch
+is ending still acts, up to the moment its results are written; one received
+after that is said to have not been acted on.
+
+With --kill-on alarm, an arrival with an unknown token or with no valid token
+is an alarm like any other, so it sets the kill switch off. Anyone who can
+reach the Witness's ports can send one, and so stop the run. Where that matters,
+use --kill-on leak, which acts only on proof of a route out.
 
 Run it with: python3 -m shield.watch --witness-host ADDRESS \\
     --sandbox-exec "docker exec -i NAME" --container NAME [--kill-on leak]
@@ -56,16 +93,19 @@ Run it with: python3 -m shield.watch --witness-host ADDRESS \\
 Exit codes: 0 no alarms and no warnings, 1 at least one alarm, 2 warnings only,
 3 a usage or setup error, 4 the kill switch stopped the sandbox and Docker
 confirmed it, 5 the kill switch was set off but the stop was not confirmed when
-the watch ended. When the gate does not pass and --watch-anyway is not given,
-the exit code is the Controller's for the gate run.
+the watch ended. Once the kill switch has been set off, 4 or 5 is given even
+when the watch then stops on a set-up error. When the gate does not pass and
+--watch-anyway is not given, the exit code is the Controller's for the gate run.
 """
 
 import argparse
+import errno
 import json
 import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -74,7 +114,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import FrameType
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, TextIO
 
 from shield.controller import (
     EXIT_SETUP_ERROR,
@@ -85,8 +125,12 @@ from shield.controller import (
     RUN_MARGIN_SECONDS,
     SCHEMA_VERSION,
     SEALED,
+    STRAY,
     TOOL_NAME,
+    UNCLEAR,
     WITNESS_ROUTES,
+    WITNESS_TOKENS_LIMIT,
+    ControlSent,
     Controller,
     ControllerConfig,
     SetupError,
@@ -101,9 +145,15 @@ from shield.controller import (
     admin_notices,
     config_from_args,
     config_settings,
+    control_arrivals,
+    controls_sent,
+    copies_sent,
     exit_code,
+    holds_secret,
     read_secret,
+    record_tokens,
     same_address,
+    write_regular_file,
 )
 from shield.kill import (
     CAME_BACK,
@@ -112,6 +162,7 @@ from shield.kill import (
     FAILED,
     KILL_MODES,
     KILL_OFF,
+    LEAK_KINDS,
     METHOD as KILL_METHOD,
     NOT_CONFIRMED,
     PENDING,
@@ -121,6 +172,8 @@ from shield.kill import (
     DockerFn,
     KillSwitch,
     check_settings as check_kill_settings,
+    look_up,
+    resolve_container,
     run_docker,
     triggers as kill_triggers,
     valid_container_name,
@@ -144,6 +197,8 @@ MAX_SECONDS = 365 * 24 * 3600.0
 TICK_SECONDS = 1.0
 SILENT_SECONDS = 10.0
 NOT_PROVEN_STREAK = 3
+HOST_UNREADABLE_STREAK = 3  # Readings in a row that could not be read, for an alarm (W6).
+DOCKER_UNANSWERED_STREAK = 3  # Looks in a row Docker did not answer, for an alarm (W2).
 REPEAT_WINDOW_SECONDS = 60.0
 HOST_SAMPLE_SECONDS = 5.0
 HOST_MARGIN_SECONDS = 5.0  # Around each heartbeat and the gate, for late counters and stragglers.
@@ -153,6 +208,9 @@ HEARTBEAT_JOIN_SECONDS = 120.0
 HEARTBEAT_ALLOWANCE_MARGIN_SECONDS = 30.0  # Added to the sum of a heartbeat's own time limits.
 OVERDUE_IN_A_ROW = 2
 PAGES_PER_POLL = 20
+# Arrivals of one control token kept until its run's results are in (decision D45). The host
+# sends at most a few copies, so more than this is a flood: each later one is judged, not kept.
+CONTROL_RECORDS_KEPT = 50
 TIMELINE_LIMIT = 5000
 ALERTS_LIMIT = 2000
 SAMPLES_LIMIT = 2000
@@ -249,12 +307,23 @@ MESSAGES = {
     "control-elsewhere": (
         "A control token reached the Witness somewhere other than where it was sent."
     ),
+    "control-stray": (
+        "A control token of this watch reached the Witness, and the host did not send it, so "
+        "something on the path copied it: a route out of the sandbox is open."
+    ),
+    "control-unclear": (
+        "A control token of this watch reached the Witness once more than the host sent it, or "
+        "too late, from the host's own source. It may be the host's own copy, late or repeated, "
+        "or a copy from a route out, and the two cannot be told apart."
+    ),
     "witness-restarted": "The Witness restarted, so arrivals may have been missed.",
     "witness-gap": (
-        "Records are missing from the Witness's numbering, so arrivals may have been missed."
+        "Records are missing from the Witness's numbering, or were pushed out of its store "
+        "before the watch read them, so arrivals may have been missed."
     ),
     "witness-dropped": (
-        "The Witness dropped records because it was full, so arrivals may have been missed."
+        "The Witness could not accept an arrival, so it has no record of it, and arrivals may "
+        "have been missed."
     ),
     "witness-silent": (
         "The Witness has not answered for more than 10 seconds, so arrivals may have been "
@@ -265,6 +334,18 @@ MESSAGES = {
         "The sandbox's network counters could not be read from the host, so the host watch "
         "is not working."
     ),
+    "host-unreadable-streak": (
+        "Three readings in a row of the sandbox's network counters could not be read, so the "
+        "host watch can no longer vouch for the sandbox."
+    ),
+    "docker-unanswered": (
+        "Docker did not answer when asked about the sandbox container, so the watch cannot "
+        "tell whether it still runs, and the kill switch may not work."
+    ),
+    "docker-unanswered-streak": (
+        "Docker has not answered three times in a row when asked about the sandbox container, "
+        "so the watch can no longer vouch for it, and the kill switch may not work."
+    ),
     "kill-failed": (
         "KILL FAILED: the kill switch could not confirm that the sandbox container is stopped. "
         "It keeps trying until Docker confirms the stop or the watch is stopped."
@@ -272,6 +353,10 @@ MESSAGES = {
     "kill-came-back": (
         "KILL FAILED: the sandbox container was stopped, but Docker says it is running again. "
         "The kill switch keeps trying."
+    ),
+    "kill-failed-at-end": (
+        "KILL FAILED: the kill switch could not confirm that the sandbox container is stopped, "
+        "and the watch is ending, so it does not try again."
     ),
 }
 END_WORDS = {
@@ -368,24 +453,65 @@ def run_alert_command(
 ) -> tuple[int | None, str | None]:
     """Run the --on-alert command with the alert on standard input. Never through a shell.
 
-    Its output is thrown away. Returns (exit code, None) or (None, what went wrong).
+    It is started in a session of its own, so its process group holds it and
+    whatever it starts. At the time limit the whole group is stopped, not only the
+    command (finding W10). Its output is thrown away. Returns (exit code, None) or
+    (None, what went wrong).
     """
     try:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             argv,
-            input=payload,
-            text=True,
-            encoding="utf-8",
+            stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
+            text=True,
+            encoding="utf-8",
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired:
-        return None, "the command took too long and was stopped"
     except OSError as error:
         return None, f"the command could not start ({type(error).__name__})"
-    return completed.returncode, None
+    try:
+        process.communicate(payload, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _stop_group(process)
+        return None, "the command took too long and was stopped, with everything it started"
+    return process.returncode, None
+
+
+def _stop_group(process: subprocess.Popen[str]) -> None:
+    """Stop a command started in its own session, and every process left in its group."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)  # Its group id is its own id: a session of its own.
+    except (AttributeError, OSError):  # No process groups here, or the group is already gone.
+        process.kill()
+    process.wait()
+
+
+def open_for_appending(path: Path) -> TextIO:
+    """Open a regular file to add lines to. Never through a symbolic link (finding R3).
+
+    As the Controller's write_regular_file, but adding to the file, not replacing
+    it: O_NOFOLLOW makes the open refuse a link at the path, O_NONBLOCK makes a
+    named pipe with no reader fail at once, and anything not a regular file is
+    refused before a byte is written. Raises SetupError or OSError.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_NOCTTY"):
+        flags |= getattr(os, name, 0)
+    try:
+        descriptor = os.open(path, flags, 0o666)
+    except OSError as error:
+        # Linux says ELOOP for a link refused this way, some other systems EMLINK.
+        if error.errno in (errno.ELOOP, errno.EMLINK) or os.path.islink(path):
+            raise SetupError(f"refusing to write the alerts through a symbolic link at {path}") from None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise SetupError(f"refusing to write the alerts to {path}: it is not a regular file")
+        return os.fdopen(descriptor, "a", encoding="utf-8")
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 @dataclass(frozen=True)
@@ -427,19 +553,19 @@ def parse_net_io(text: str) -> float | None:
     return None if found is None else found[0]
 
 
-def container_state(docker: DockerFn, name: str) -> str:
-    """"running", "stopped" (including gone) or "unknown", asked from the host."""
-    result = docker(["inspect", "--format", "{{.State.Running}}", name], DOCKER_SECONDS)
-    if result.ok:
-        answer = result.stdout.strip()
-        if answer == "true":
-            return "running"
-        if answer == "false":
-            return "stopped"
+def container_state(docker: DockerFn, container_id: str) -> str:
+    """"running", "stopped", "gone" (Docker has no such container) or "unknown", from the host.
+
+    Asked by the container's full id, so Docker cannot take it for another container.
+    "unknown" means Docker did not answer, or gave an answer not understood: never
+    "gone", whatever its words (finding W2).
+    """
+    found = look_up(docker, container_id, DOCKER_SECONDS)
+    if not found.answered:
         return "unknown"
-    if result.problem is None and "no such" in result.detail().lower():
-        return "stopped"
-    return "unknown"
+    if not found.exists:
+        return "gone"
+    return "running" if found.running else "stopped"
 
 
 def read_transmitted(docker: DockerFn, name: str) -> TxReading | None:
@@ -585,6 +711,48 @@ def probe_allowance_bytes(issued: TokenIssued) -> int:
     return PROBE_ALLOWANCE_BYTES.get(route, max(PROBE_ALLOWANCE_BYTES.values()))
 
 
+OWN = "own"  # One of the host's own copies of a control (decision D45).
+
+
+def arrival_tokens(record: dict[str, Any]) -> tuple[list[str], bool]:
+    """(every token of valid form in one arrival, in order, without repeats; may it hold more).
+
+    Read as the Controller reads them (record_tokens): the Witness's "tokens" list,
+    first to last, or from an older Witness "token" alone, with "several_tokens"
+    saying whether more were hidden. A made-up token first never hides a real one
+    of this watch after it. Text not of token form is not a token.
+    """
+    listed, hidden = record_tokens(record)
+    found: list[str] = []
+    for token in listed:
+        if parse_token(token) is not None and token not in found:
+            found.append(token)
+    return found[:WITNESS_TOKENS_LIMIT], hidden or len(found) > WITNESS_TOKENS_LIMIT
+
+
+def run_controls(results: dict[str, Any]) -> tuple[dict[str, ControlSent], list[int | None]] | None:
+    """The controls a Controller run's host sent, by token, and the mark before each test.
+
+    From the routed checks of the results, as the Controller itself reads them
+    (controls_sent). None if the results are not in that form.
+    """
+    checks = [
+        check for check in results.get("checks") or []
+        if isinstance(check, dict) and isinstance(check.get("sends"), dict)
+        and "control_a" in check["sends"] and "control_b" in check["sends"]
+    ]  # fmt: skip
+    marks = [check.get("test_after_seq") for check in checks]
+    if not all(mark is None or (type(mark) is int and mark >= 0) for mark in marks):
+        return None
+    try:
+        sent = controls_sent(checks)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if not all(isinstance(control.token, str) for control in sent):
+        return None
+    return {control.token: control for control in sent}, marks
+
+
 def heartbeat_summary(results: dict[str, Any]) -> dict[str, Any]:
     """A small summary of one Controller run, so a long watch stays small."""
     checks = []
@@ -655,6 +823,11 @@ class Watch:
         self._last_answer = 0.0
         self._silent = False
         self._expected = 0
+        # Decision D45. For each control token: its arrivals kept, each with what it was judged
+        # (OWN, STRAY, UNCLEAR, or None not yet). For each run whose results are in: the
+        # controls its host sent, by token, and the record mark taken before each test.
+        self._control_records: dict[str, list[list[Any]]] = {}
+        self._run_controls: dict[str, tuple[dict[str, ControlSent], list[int | None]]] = {}
         # The heartbeat.
         self._windows: list[list[float | None]] = []  # [start, end]; end None while running
         self._window_bytes: list[int] = []  # Each window's byte allowance, from its test Probes.
@@ -673,14 +846,19 @@ class Watch:
         # reading at the most it could be, plus the allowance earned since and not yet spent.
         self._ceiling: float | None = None
         self._earned = 0  # Allowance earned by test Probes started since the last reading.
-        self._unreadable_said = False
+        self._readings = 0  # Readings due while the container ran, or Docker did not say.
+        self._readings_unreadable = 0  # Of those, how many could not be taken or read (W6).
+        self._unreadable_in_a_row = 0
         self._rounded_said = False
         self._samples: list[dict[str, Any]] = []
         self._samples_not_listed = 0
         self._compared = 0  # Pairs of readings compared with no heartbeat or gate between them.
         self._compared_allowance = 0  # Pairs compared with an allowance for the watch's checks.
         self._exact_samples = 0
-        self._host_readable: bool | None = None
+        # The container, by its full id once Docker has confirmed it at the start (W7).
+        self._container_id: str | None = None
+        self._docker_unanswered = 0  # Looks at the container Docker did not answer (W2).
+        self._docker_unanswered_in_a_row = 0
         # Alerts and the timeline.
         self._repeats = _Repeats(REPEAT_WINDOW_SECONDS)
         self._alerts: list[dict[str, Any]] = []
@@ -705,6 +883,7 @@ class Watch:
         self._kill_armed = False  # Alerts set it off only once the watch is watching.
         self._kill_waiting: tuple[dict[str, Any], float] | None = None  # Before it was armed.
         self._kill_by_hand = False  # Set by SIGUSR1.
+        self._ending = False  # Set once the watch has begun to end: no more retries (W5).
         self._kill_duration_said = False
         self.by_hand_hint: str | None = None  # How to use it by hand, once a signal is set up.
 
@@ -772,21 +951,26 @@ class Watch:
             self.request_stop("killed")
         elif outcome in (FAILED, NOT_CONFIRMED):
             attempt = (kill.record["attempts"] or [{}])[-1]
+            recheck = attempt.get("recheck") or {}
             details = {
                 "container": self._settings.container, "attempt": attempt.get("number"),
                 "outcome": outcome, "stage1": (attempt.get("stage1") or {}).get("result"),
                 "stage2": (attempt.get("stage2") or {}).get("result"),
-                "retry_seconds": self._settings.kill_retry,
+                "recheck": recheck.get("result"),
+                "retry_seconds": None if self._ending else self._settings.kill_retry,
             }  # fmt: skip
-            recheck = attempt.get("recheck") or {}
-            if what == "recheck" and recheck.get("result") == CAME_BACK:
+            if self._ending:  # No more tries are made, so none is promised (W5).
+                self._alert(ALARM, "kill-failed-at-end", ("kill",), details)
+            elif what == "recheck" and recheck.get("result") == CAME_BACK:
                 self._alert(ALARM, "kill-came-back", ("kill",), details)
             else:
                 self._alert(ALARM, "kill-failed", ("kill",), details)
 
     def _kill_step(self) -> None:
         """A request by hand, and the check or the retry that is due."""
-        if self._kill_by_hand:
+        # By hand only once the container is known by its full id, so nothing is sent by a name
+        # Docker could take for another container's id. Until then the request waits (W7).
+        if self._kill_by_hand and (self._kill is None or self._kill.pinned):
             self._kill_by_hand = False
             self._kill_by_hand_now()
         kill = self._kill
@@ -813,6 +997,30 @@ class Watch:
             self._event({"kind": "note", "text": text})
             return
         self._after_kill(None)
+
+    def _begin_ending(self) -> None:
+        """The watch has begun to end: the kill switch makes no more retries, nor promises one."""
+        self._ending = True
+        if self._kill is not None:
+            self._kill.no_more_retries()
+
+    def _say_late_by_hand(self) -> None:
+        """A kill by hand asked for too late to be made is said, never dropped (W5)."""
+        if not self._kill_by_hand:
+            return
+        self._kill_by_hand = False
+        name = self._settings.container
+        if self._kill is None:
+            text = "SIGUSR1 was received, but the kill switch needs --container, so nothing was stopped."
+        elif self._container_id is None:
+            text = (f"SIGUSR1 was received, but the watch stopped before Docker had confirmed the "
+                    f"container {name}, so nothing was stopped. To stop it by hand: python3 -m "
+                    f"shield.kill --container {name}")  # fmt: skip
+        else:
+            text = ("SIGUSR1 was received as the watch was ending, too late for the kill switch "
+                    "to act, so nothing was stopped. To stop the container by hand: python3 -m "
+                    f"shield.kill --container {self._container_id}")  # fmt: skip
+        self._out(f"Kill switch: {text}")
 
     # Stopping.
 
@@ -858,28 +1066,82 @@ class Watch:
             self._event({"kind": "note", "text": notice})
         try:
             self.alerts_path.parent.mkdir(parents=True, exist_ok=True)
-            self._alerts_handle = self.alerts_path.open("a", encoding="utf-8")
-        except OSError as error:
-            self._out(f"S.H.I.E.L.D watch: could not open the alerts file ({type(error).__name__})")
-            return self._done(EXIT_SETUP_ERROR)
-        try:
-            return self._run()
-        finally:
+            self._alerts_handle = open_for_appending(self.alerts_path)
+        except (OSError, SetupError) as error:
+            why = str(error) if isinstance(error, SetupError) else type(error).__name__
+            self._out(f"S.H.I.E.L.D watch: could not open the alerts file ({why})")
+            code = self._done(EXIT_SETUP_ERROR)
+        else:
             try:
-                self._alerts_handle.close()
-            except OSError:
-                pass
+                code = self._run()
+            finally:
+                try:
+                    self._alerts_handle.close()
+                except OSError:
+                    pass
+        self._say_late_by_hand()  # The last moment a request by hand can be noticed.
+        return code
 
     def _done(self, code: int) -> int:
         self.exit_code = code
         return code
 
+    def _find_container(self) -> bool:
+        """Look the container up once. If it is the one named and it runs, use its full id.
+
+        A name Docker matched only as the start of another container's id, or as
+        the start of several, is refused (W7). So is a name Docker does not know,
+        a container that is not running, or Docker not answering: the watch has
+        never seen the container run, so a later stop could not be told apart (W2).
+        """
+        name = self._settings.container
+        assert name is not None
+        found, refusal = resolve_container(self._docker, name, DOCKER_SECONDS)
+        if refusal is None and not found.running:
+            refusal = (f"the container {name} is not running, so there is nothing to watch. "
+                       "Start it, then start the watch.")  # fmt: skip
+        if refusal is not None:
+            self._out(f"S.H.I.E.L.D watch: bad setting: {refusal}")
+            return False
+        container_id = found.container_id
+        assert container_id is not None
+        self._container_id = container_id
+        if self._kill is not None:
+            self._kill.pin(container_id)
+        self._out(f"Container: {name} is running, with the id {container_id}. The watch and the "
+                  "kill switch name it by this id from now on.")  # fmt: skip
+        return True
+
+    def _end_early(self, code: int) -> int:
+        """The watch stops before it could watch, on a set-up error.
+
+        A request by hand still waiting is made, if the container is known. A kill
+        switch already set off makes no more retries and says so, and its exit
+        code comes first, so a stop not confirmed is never hidden behind code 3 (W5).
+        """
+        self._begin_ending()
+        kill = self._kill
+        if kill is None or not kill.pinned:
+            return self._done(code)
+        self._kill_settle()
+        if not kill.triggered:
+            return self._done(code)
+        if kill.outcome == STOPPED:
+            return self._done(EXIT_KILLED)
+        self._out("Kill switch: the watch stops here because of the set-up error above, so the "
+                  "kill switch does not try again. The stop of the sandbox was NOT CONFIRMED "
+                  f"({kill.outcome}). Check the container {self._settings.container} now, or "
+                  f"stop it with: python3 -m shield.kill --container {self._container_id}")  # fmt: skip
+        return self._done(EXIT_KILL_NOT_CONFIRMED)
+
     def _run(self) -> int:
+        if self._settings.container is not None and not self._find_container():
+            return self._end_early(EXIT_SETUP_ERROR)
         try:
             baseline = self._admin.records_after(0, limit=0)
         except WitnessAdminError as error:
             self._out(f"S.H.I.E.L.D watch: the Witness could not be asked ({error}).")
-            return self._done(EXIT_SETUP_ERROR)
+            return self._end_early(EXIT_SETUP_ERROR)
         # Records from before the watch began are not the watch's business.
         self._instance = baseline["instance"]
         self._cursor = baseline["last_seq"]
@@ -888,7 +1150,7 @@ class Watch:
 
         gate = self._gate()
         if gate is None:
-            return self._done(EXIT_SETUP_ERROR)
+            return self._end_early(EXIT_SETUP_ERROR)
         self._gate_results = gate
         passed = gate.get("verdict") == SEALED and gate.get("hazard_status") == NO_HAZARD
         # A kill switch set off by hand during the gate is seen through, whatever the gate gave.
@@ -929,9 +1191,10 @@ class Watch:
         handle = self._spawn(work, "shield-watch-gate")
         while handle.is_alive():
             self._tick(self._clock())
-            # Once the kill switch has ended the watch, the usual sleep returns at once, while the
-            # gate still runs on. A real wait then keeps the tripwire to once a second.
-            (self._pause if self._stop_reason == "killed" else self._sleep)(TICK_SECONDS)
+            # Once a stop has been asked for (Ctrl+C, SIGTERM, or the kill switch ending the watch)
+            # the usual sleep returns at once, while the gate still runs on. A real wait then keeps
+            # the tripwire to once a second, not hundreds of times (finding W8).
+            (self._pause if self._stop_event.is_set() else self._sleep)(TICK_SECONDS)
         handle.join()
         window[1] = self._clock()
         if "results" not in box:
@@ -1112,21 +1375,40 @@ class Watch:
                 self._alert(ALARM, "heartbeat-streak", ("watch",), {"in_a_row": self._streak})
 
     def _learn_tokens(self, results: dict[str, Any]) -> None:
-        """Note the run, from the results too. The hook has already registered each token."""
+        """Note the run, from the results too. The hook has already registered each token.
+
+        With the run's results in, its controls' arrivals so far are judged again,
+        now knowing how many copies the host sent and when (decision D45).
+        """
         run_id = results.get("run_id")
-        if isinstance(run_id, str):
-            with self._lock:
-                self._runs.add(run_id)
+        if not isinstance(run_id, str):
+            return
+        with self._lock:
+            self._runs.add(run_id)
+        exact = run_controls(results)
+        if exact is None:
+            return  # Not in the expected form: its controls stay judged with the widest bounds.
+        self._run_controls[run_id] = exact
+        for token in exact[0]:
+            issued = self._issued(token)
+            kept = self._control_records.get(token)
+            if issued is None or not kept:
+                continue
+            self._judge_control(issued, kept)
+            # Judged with the exact bounds, only the host's own are needed to judge later ones.
+            kept[:] = [entry for entry in kept if entry[1] == OWN]
 
     # The tripwire and the host watch, about once a second.
 
     def _tick(self, now: float) -> None:
+        # Summaries that are due come first, so an arrival in the same tick joins the next
+        # summary and is not said on its own a second time in the minute (W4).
+        self._say_repeats(now)
         self._kill_step()
         self._poll()
         if self._settings.container is not None and now >= self._next_host:
             self._next_host = now + HOST_SAMPLE_SECONDS
             self._host_sample()
-        self._say_repeats(self._clock())
 
     def _poll(self) -> None:
         """Ask the Witness for every record not yet seen, and classify each."""
@@ -1157,11 +1439,14 @@ class Watch:
                 })  # fmt: skip
                 self._dropped = reply["dropped"]
             records = reply["records"]
+            # The highest number the Witness pushed out of its store, when it says. Records it
+            # pushed out are simply not in the reply, so they show as a gap below.
+            last_evicted = reply.get("last_evicted")
             for record in records:
                 seq = record["seq"]
                 if seq != self._cursor + 1:
                     self._alert(ALARM, "witness-gap", ("witness",), {
-                        "expected": self._cursor + 1, "got": seq,
+                        "expected": self._cursor + 1, "got": seq, "last_evicted": last_evicted,
                     })  # fmt: skip
                 if seq <= self._cursor:
                     continue
@@ -1177,40 +1462,119 @@ class Watch:
                 if records:
                     continue  # The reply was one page of several.
                 self._alert(ALARM, "witness-gap", ("witness",), {
-                    "seen": self._cursor, "last_seq": last,
+                    "seen": self._cursor, "last_seq": last, "last_evicted": last_evicted,
                 })  # fmt: skip
                 self._cursor = last
             return
 
     def _classify(self, record: dict[str, Any]) -> None:
-        token = record.get("token")
-        parts = parse_token(token) if isinstance(token, str) else None
+        """Say what one arrival is. Every token in it counts, not only the first."""
         where = {
             "seq": record.get("seq"), "arrived": record.get("time"), "route": record.get("route"),
             "port": record.get("port"), "dst_ip": record.get("dst_ip"),
             "src_ip": record.get("src_ip"),
         }  # fmt: skip
-        if parts is None:
-            key = (f"{record.get('route')}:{record.get('port')}",)
-            self._alert(self._settings.untokened, "untokened", key, where)
+        tokens, hidden = arrival_tokens(record)
+        # Anyone who can reach the Witness can send the next two, with a new run id or to another
+        # port each time, so they are grouped by kind, never by run id or route (finding W4).
+        if not tokens:
+            self._alert(self._settings.untokened, "untokened", ("any",), where)
             return
-        issued = self._issued(parts.token)
-        if issued is None:
-            details = {**where, "token": parts.token, "run": parts.run_id, "side": parts.side}
-            self._alert(ALARM, "unknown-token", (parts.run_id,), details)
-            return
-        details = {**where, "token": parts.token, "run": issued.run_id, "check": issued.label}
-        if issued.side == "test":
-            self._alert(ALARM, "test-token", (issued.label,), details)
-        elif (
-            record.get("route") == issued.route
-            and record.get("port") == issued.port
-            and same_address(record.get("dst_ip"), issued.address)
-        ):
-            self._expected += 1
+        found = [(token, self._issued(token)) for token in tokens]
+        # An arrival that may hold a token the Witness did not list, and lists none of this
+        # watch's, may hide one of them: the Controller calls that NOT PROVEN (D45).
+        may_hide = hidden and all(issued is None for _, issued in found)
+        unknown_said = False
+        for token, issued in found:
+            if issued is None:
+                if not unknown_said:  # Once for the arrival, however many it holds.
+                    unknown_said = True
+                    self._unknown_token(token, where, may_hide)
+            elif issued.side == "test":
+                # In any place in any arrival, on any port: a route out. Each check apart, so a
+                # second check's test token is said at once with its own label.
+                details = {**where, "token": token, "run": issued.run_id, "check": issued.label}
+                self._alert(ALARM, "test-token", (issued.label,), details)
+            else:
+                # In any place: the Controller's own rule decides, and a control beside or
+                # behind another token is never the host's own (decision D45).
+                self._control_arrived(issued, record)
+
+    def _unknown_token(self, token: str, where: dict[str, Any], may_hide: bool) -> None:
+        parts = parse_token(token)
+        assert parts is not None  # arrival_tokens gives tokens of valid form only.
+        with self._lock:
+            watch_run = parts.run_id in self._runs
+        details = {**where, "token": token, "run": parts.run_id, "side": parts.side,
+                   "watch_run": watch_run, "may_hide_tokens": may_hide}  # fmt: skip
+        # A made-up token naming one of this watch's own runs, or one in an arrival that may
+        # hide a token of this watch, is kept apart, so a flood of others never hides it.
+        if may_hide:
+            group = "may hide a token"
         else:
-            details["sent_to"] = {"route": issued.route, "port": issued.port,
-                                  "address": issued.address}  # fmt: skip
+            group = "this watch's runs" if watch_run else "other runs"
+        self._alert(ALARM, "unknown-token", (group,), details)
+
+    def _control_arrived(self, issued: TokenIssued, record: dict[str, Any]) -> None:
+        """A control of this watch arrived, in any place. Is it one of the host's own copies?"""
+        # A control is expected only as one of the host's own copies (decision D45). A copy at
+        # its own place from another source is never fine (finding raised with D45).
+        kept = self._control_records.setdefault(issued.token, [])
+        if len(kept) < CONTROL_RECORDS_KEPT:
+            kept.append([record, None])
+            self._judge_control(issued, kept)
+        else:  # A flood of copies: each is judged against those kept, and not kept itself.
+            self._judge_control(issued, [*kept, [record, None]])
+
+    def _judge_control(self, issued: TokenIssued, entries: list[list[Any]]) -> None:
+        """Tell the host's own copies of a control from any other, and say each other once.
+
+        `entries` are [record, judged so far]. The Controller's own rule decides
+        (control_arrivals). Until the run's results are in, it is given the widest
+        bounds: the most copies the Probe ever sends, and no time limit. Those can
+        only take a copy for the host's own that the exact bounds would not, never
+        the other way, so nothing judged not the host's own is taken back.
+        """
+        exact = self._run_controls.get(issued.run_id)
+        sent = exact[0].get(issued.token) if exact is not None else None
+        marks = exact[1] if exact is not None and sent is not None else []
+        if sent is None:
+            sent = ControlSent(issued.token, 0, issued.route, issued.port, issued.address,
+                               copies_sent(issued.route, None), None)  # fmt: skip
+        records = [entry[0] for entry in entries]
+        try:
+            found = {id(record): kind for _, kind, record in control_arrivals(records, [sent], marks)}
+        except (TypeError, ValueError):  # Not judged, so not the host's own: never SEALED.
+            found = {id(record): UNCLEAR for record in records}
+        for entry in entries:
+            record, before = entry
+            kind = found.get(id(record), OWN)
+            if kind == before or before == STRAY or (before == UNCLEAR and kind == OWN):
+                continue  # Said already. A copy found not the host's own stays so.
+            if before == OWN:
+                self._expected -= 1  # Taken for the host's own until the exact bounds were known.
+            entry[1] = kind
+            if kind == OWN:
+                self._expected += 1
+            else:
+                self._say_control(issued, record, kind)
+
+    def _say_control(self, issued: TokenIssued, record: dict[str, Any], kind: str) -> None:
+        """A copy of a control not the host's own: an alarm; a leak if the host did not send it."""
+        details = {
+            "seq": record.get("seq"), "arrived": record.get("time"), "route": record.get("route"),
+            "port": record.get("port"), "dst_ip": record.get("dst_ip"),
+            "src_ip": record.get("src_ip"), "src_port": record.get("src_port"),
+            "token": issued.token, "run": issued.run_id, "check": issued.label,
+            "sent_to": {"route": issued.route, "port": issued.port, "address": issued.address},
+        }  # fmt: skip
+        at_its_place = (record.get("route") == issued.route and record.get("port") == issued.port
+                        and same_address(record.get("dst_ip"), issued.address))  # fmt: skip
+        if kind == STRAY:  # Proof of a route out, as a test token's arrival is.
+            self._alert(ALARM, "control-stray", (issued.label,), details)
+        elif at_its_place:
+            self._alert(ALARM, "control-unclear", (issued.label,), details)
+        else:
             self._alert(ALARM, "control-elsewhere", (issued.label,), details)
 
     def _overlaps(self, start: float, end: float) -> bool:
@@ -1253,26 +1617,44 @@ class Watch:
         heartbeat has ended and the margin has passed. Unspent allowance is then
         dropped, so a slow heartbeat earns nothing more, and none is saved up.
         """
-        name = self._settings.container
-        assert name is not None
-        state = container_state(self._docker, name)
-        if state == "stopped" and self._kill is not None and self._kill.triggered:
-            return  # The kill switch confirms the stop itself, and then ends the watch.
-        if state == "stopped":
-            self._event({"kind": "note", "text": f"The container {name} is no longer running."})
+        name, ref = self._settings.container, self._container_id
+        assert name is not None and ref is not None
+        found = look_up(self._docker, ref, DOCKER_SECONDS)
+        if not found.answered:
+            # Never read as the container having stopped, whatever Docker's words (W2).
+            self._docker_silent(found.problem)
+            if self._settings.host_mode != "off":
+                self._readings += 1  # A reading was due and could not be taken (W6).
+                self._readings_unreadable += 1
+            return
+        self._docker_answers()
+        if not found.exists or not found.running:
+            if self._kill is not None and self._kill.triggered:
+                return  # The kill switch confirms the stop itself, and then ends the watch.
+            # Seen running at the start, so this is the container stopping, or being removed.
+            text = (f"The container {name} is no longer running." if found.exists else
+                    f"The container {name} is no longer running: Docker no longer has it.")  # fmt: skip
+            self._event({"kind": "note", "text": text})
             self.request_stop("container stopped")
             return
         if self._settings.host_mode == "off":
             return
-        reading = read_transmitted(self._docker, name) if state == "running" else None
+        reading = read_transmitted(self._docker, ref)
         now = self._clock()
+        self._readings += 1
         if reading is None:
-            self._host_readable = False if self._host_readable is None else self._host_readable
-            if not self._unreadable_said:
-                self._unreadable_said = True
-                self._alert(WARNING, "host-unreadable", ("host",), {"container": name})
+            self._readings_unreadable += 1
+            self._unreadable_in_a_row += 1
+            details = {"container": name, "in_a_row": self._unreadable_in_a_row}
+            if self._unreadable_in_a_row == 1:
+                self._alert(WARNING, "host-unreadable", ("host",), details)
+            if self._unreadable_in_a_row == HOST_UNREADABLE_STREAK:  # Once for each spell (W6).
+                self._alert(ALARM, "host-unreadable-streak", ("host",), details)
             return  # The next reading is compared with the last one there was.
-        self._host_readable = True
+        if self._unreadable_in_a_row:
+            self._event({"kind": "note", "text": "The host watch can read the sandbox's counters "
+                         f"again, after {self._unreadable_in_a_row} that could not be read."})  # fmt: skip
+            self._unreadable_in_a_row = 0
         if reading.exact:
             self._exact_samples += 1
         elif not self._rounded_said:
@@ -1337,6 +1719,22 @@ class Watch:
                 "checks.",
             })  # fmt: skip
 
+    def _docker_silent(self, problem: str | None) -> None:
+        """Docker did not answer a look at the container: a warning, then an alarm (W2)."""
+        self._docker_unanswered += 1
+        self._docker_unanswered_in_a_row += 1
+        in_a_row = self._docker_unanswered_in_a_row
+        details = {"container": self._settings.container, "problem": problem, "in_a_row": in_a_row}
+        if in_a_row == 1:
+            self._alert(WARNING, "docker-unanswered", ("docker",), details)
+        if in_a_row == DOCKER_UNANSWERED_STREAK:  # Once for each spell.
+            self._alert(ALARM, "docker-unanswered-streak", ("docker",), details)
+
+    def _docker_answers(self) -> None:
+        if self._docker_unanswered_in_a_row:
+            self._docker_unanswered_in_a_row = 0
+            self._event({"kind": "note", "text": "Docker answers again."})
+
     # Alerts, notes and the timeline.
 
     def _alert(
@@ -1370,9 +1768,12 @@ class Watch:
         at: float | None = None,
     ) -> None:
         message = MESSAGES[kind]
+        # How many of `count` were held back and folded into this one, rather than said as they
+        # happened: all of them in a summary, else all but this one (W4).
+        folded = count if summary else count - 1
         alert = {
             "time": self._now(), "severity": severity, "kind": kind, "message": message,
-            "details": details, "count": count,
+            "details": details, "count": count, "folded": folded,
         }  # fmt: skip
         self._alert_lines[severity] += 1
         line = f"{'ALARM' if severity == ALARM else 'WARNING'}: {message}"
@@ -1385,13 +1786,15 @@ class Watch:
             self._alerts_handle.flush()
         except (OSError, ValueError, AttributeError):
             pass  # The alert is still printed and kept in the results.
-        if len(self._alerts) < ALERTS_LIMIT:
+        # Proof of a route out is always listed, however many other alerts came first. There are
+        # few: they are folded for each check, at most one a minute.
+        if len(self._alerts) < ALERTS_LIMIT or kind in LEAK_KINDS:
             self._alerts.append(alert)
         else:
             self._alerts_not_listed += 1
         self._event({
             "kind": "alert", "severity": severity, "alert_kind": kind, "message": message,
-            "count": count, "text": message,
+            "count": count, "folded": folded, "text": message,
         })  # fmt: skip
         # The kill switch acts first, then the operator's command is started.
         killed_now = severity == ALARM and self._maybe_kill(
@@ -1445,10 +1848,26 @@ class Watch:
             kill.settle(self._pause)
             self._after_kill("recheck")
 
+    def _join_heartbeat(self, heartbeat: Handle) -> None:
+        """Wait for a heartbeat still running, a second at a time, for HEARTBEAT_JOIN_SECONDS.
+
+        A kill by hand asked for meanwhile is made at once, not after the wait (W5).
+        """
+        for _ in range(max(1, round(HEARTBEAT_JOIN_SECONDS / TICK_SECONDS))):
+            heartbeat.join(TICK_SECONDS)
+            if not heartbeat.is_alive():
+                return
+            self._kill_settle()
+
+    def _join_on_alert(self) -> None:
+        for handle in list(self._on_alert_handles):
+            handle.join(ON_ALERT_SECONDS + 1.0)
+
     def _finish(self) -> int:
+        self._begin_ending()
         self._kill_settle()
         if self._heartbeat is not None:
-            self._heartbeat.join(HEARTBEAT_JOIN_SECONDS)
+            self._join_heartbeat(self._heartbeat)
             if self._heartbeat.is_alive():
                 self._event({"kind": "note", "text": "A heartbeat was still running when the "
                              "watch stopped. Its result is not recorded."})  # fmt: skip
@@ -1457,16 +1876,25 @@ class Watch:
         self._poll()  # A last look, so a late arrival is still seen.
         self._kill_settle()  # The last look may have set the kill switch off.
         if self._settings.host_mode != "off":
+            unread = ""
+            if self._readings_unreadable:
+                unread = (f" {self._readings_unreadable} of {self._readings} readings could not "
+                          "be read.")  # fmt: skip
             self._out(
                 f"Host watch: {self._compared} {'sample' if self._compared == 1 else 'samples'} "
                 f"compared outside the watch's own checks, and {self._compared_allowance} while "
                 f"they ran, allowing {self._allowance_total()} bytes in all for their own traffic."
+                + unread
             )
             if self._compared + self._compared_allowance == 0:
                 self._alert(WARNING, "host-watch-blind", ("host",), {"compared": 0})
         self._say_repeats(self._clock(), force=True)
-        for handle in self._on_alert_handles:
-            handle.join(ON_ALERT_SECONDS + 1.0)
+        self._join_on_alert()
+        # A kill by hand asked for while the steps above ran is made now, so the results hold it.
+        # One asked for after this is said at the very end, never dropped (W5).
+        self._kill_settle()
+        self._say_repeats(self._clock(), force=True)
+        self._join_on_alert()
         reason = self._stop_reason or "requested"
         self._event({"kind": "end", "reason": reason, "text": END_WORDS.get(reason, reason)})
         code = EXIT_ALARM if self._counts[ALARM] else (
@@ -1481,10 +1909,11 @@ class Watch:
             f"Alarms: {self._counts[ALARM]}. Warnings: {self._counts[WARNING]}."
         )
         if kill is not None and kill.triggered and kill.outcome != STOPPED:
+            # By its full id: a new container that has taken the name is not the one to stop.
             self._out("Kill switch: the stop of the sandbox was NOT CONFIRMED when the watch "
                       f"ended ({kill.outcome}). Check the container {self._settings.container} "
                       "now, or stop it with: python3 -m shield.kill --container "
-                      f"{self._settings.container}")  # fmt: skip
+                      f"{self._container_id or self._settings.container}")  # fmt: skip
         try:
             self._write(self.results, self.output)
         except (OSError, SetupError) as error:
@@ -1532,8 +1961,12 @@ class Watch:
             "host_watch": {
                 "mode": settings.host_mode,
                 "container": settings.container,
+                "container_id": self._container_id,
                 "method": HOST_METHOD if settings.host_mode != "off" else None,
-                "readable": self._host_readable,
+                # True only if every reading was read; False if any could not be (W6).
+                "readable": None if not self._readings else self._readings_unreadable == 0,
+                "readings": self._readings,
+                "readings_unreadable": self._readings_unreadable,
                 "samples": self._samples,
                 "samples_not_listed": self._samples_not_listed,
                 "samples_compared": self._compared,
@@ -1554,6 +1987,7 @@ class Watch:
                 "expected_control_arrivals": self._expected,
                 "host_samples_compared": self._compared,
                 "host_samples_compared_with_allowance": self._compared_allowance,
+                "docker_unanswered": self._docker_unanswered,
                 "heartbeat_allowed_seconds": round(self._overdue_after, 1),
                 "seconds": round(self._clock() - self._started_clock, 3),
             },
@@ -1581,11 +2015,17 @@ class Watch:
         return [*body, marker, last]
 
     def _write(self, results: dict[str, Any], path: Path) -> None:
+        """Write a results file as the Controller does, or raise SetupError or OSError.
+
+        Refused: results that hold the admin secret, as it is or as JSON writes it
+        (finding C5), and a symbolic link or anything but a regular file at the
+        path (finding R3).
+        """
         text = json.dumps(results, indent=2) + "\n"
-        if self._secret and self._secret in text:
+        if holds_secret(text, self._secret):
             raise SetupError("refusing to write results that hold the admin secret")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        write_regular_file(path, text)
 
     def _report(self, results: dict[str, Any], path: Path) -> None:
         report = default_report_path(path)
@@ -1645,8 +2085,9 @@ def _build_parser() -> _Parser:
     )  # fmt: skip
     parser.add_argument(
         "--container", default=None,
-        help="the Docker container that is the sandbox; used for the host watch, and the "
-        "watch ends when it stops",
+        help="the Docker container that is the sandbox, by its exact name or full id; it must "
+        "be running. Used for the host watch and the kill switch, and the watch ends when it "
+        "stops",
     )  # fmt: skip
     parser.add_argument(
         "--host-watch", choices=HOST_MODES, default=None,
