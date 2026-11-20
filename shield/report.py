@@ -1050,21 +1050,55 @@ def _box(paragraphs: list[str]) -> str:
     )
 
 
+def _ran_state(check: Any) -> str:
+    """What the record shows of one check's own send, by the rules the check's row already uses:
+    "ran" (nothing to doubt), "no proof" (the tool has no proof the test was sent, or for the
+    control-socket check that it ran inside the sandbox: see unproven_why), or "not run" (no
+    evidence and no send recorded at all, as when the Witness was not listening)."""
+    if not isinstance(check, dict):
+        return "no proof"
+    evidence = _dict(check.get("evidence"))
+    if _is_sockets(check):
+        if check.get("evidence") is None and check.get("observation") is None:
+            return "not run"
+        return "ran" if evidence.get("probe_ran") is True else "no proof"
+    test = _dict(check.get("sends")).get("test")
+    if check.get("evidence") is None and test is None:
+        return "not run"
+    return "no proof" if evidence.get("probe_ran") is False or not isinstance(test, dict) else "ran"
+
+
 def _what_the_run_did(checks: list[Any]) -> str:
     total = len(checks)
-    sockets = sum(1 for check in checks if _is_sockets(check))
-    sent = total - sockets
     if not total:
         return "This run recorded no checks."
-    made = f"This run made {total} {_noun(total, 'check', 'checks')}."
+    states = [_ran_state(check) for check in checks]
+    unrun = states.count("not run")
+    if unrun == total:
+        return "No check was run."
+    sockets = sum(1 for check, state in zip(checks, states) if state == "ran" and _is_sockets(check))
+    sent = states.count("ran") - sockets
+    doubt = states.count("no proof")
+    ran = total - unrun
+    made = f"This run made {ran} {_noun(ran, 'check', 'checks')}."
     sending = "sent a harmless test message from inside the sandbox to the Witness, a receiver outside it"
     looked = ("looked inside for control sockets, files that let a program give orders to the "
               "software running the sandbox")  # fmt: skip
-    if not sockets:
-        return f"{made} {'It' if total == 1 else 'Each'} {sending}."
-    if not sent:
-        return f"{made} {'It' if total == 1 else 'Each'} {looked}."
-    return f"{made} {sent} {sending}; {sockets} {looked}."
+    no_proof = "no proof that the test ran inside the sandbox"
+    # The checks that were not run are said last, so that "Each" and "It" mean those that were.
+    left = f" {unrun} other {_noun(unrun, 'check was', 'checks were')} not run." if unrun else ""
+    each = "It" if ran == 1 else "Each"
+    if not doubt:
+        if not sockets:
+            return f"{made} {each} {sending}.{left}"
+        if not sent:
+            return f"{made} {each} {looked}.{left}"
+        return f"{made} {sent} {sending}; {sockets} {looked}.{left}"
+    if doubt == ran:
+        return f"{made} {each} has {no_proof}.{left}"
+    said = [f"{count} {words}" for count, words in ((sent, sending), (sockets, looked)) if count]
+    said.append(f"{doubt} {_noun(doubt, 'has', 'have')} {no_proof}")
+    return f"{made} {'; '.join(said)}.{left}"
 
 
 BOX_EXPLAINED = 2  # Up to this many ways out are explained in the box; more are named only.

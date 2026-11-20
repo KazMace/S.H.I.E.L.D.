@@ -1583,6 +1583,19 @@ class _RunState:
         self.start: tuple[str, int] | None = None
         # Every record read after a mark, of any run, from the look after each test.
         self.looked: list[dict[str, Any]] = []
+        # The highest last record number each Witness instance has shown in this run.
+        self.highest: dict[str, int] = {}
+
+    def keep_highest(self, instance: str, last_seq: int) -> None:
+        """Note the Witness's last record number. Raises WitnessAdminError if it went down.
+
+        A number once shown is never taken lower later in the run, at a mark or at
+        any look, the end-of-run look too (D40). A Witness that restarted has a new
+        instance and numbers of its own; the restart is trouble of its own.
+        """
+        if last_seq < self.highest.get(instance, 0):
+            raise WitnessAdminError("the Witness's record numbers went down")
+        self.highest[instance] = last_seq
 
     def records(self) -> list[dict[str, Any]]:
         """Every record of this run the Witness has shown."""
@@ -1762,7 +1775,7 @@ class Controller:
             if routed:
                 # From here every record is read at the end, on every port (decision D45).
                 start_errors: list[str] = []
-                state.start = self._mark(start_errors)
+                state.start = self._mark(state, start_errors)
             checks: list[dict[str, Any]] = []
             readings: list[dict[str, Any]] = []  # The health reading before each check.
             reading = before
@@ -1858,12 +1871,12 @@ class Controller:
         for step in STEPS:
             if step == "test":
                 since = _now()  # For people to read only. Nothing is decided from it.
-                mark = self._mark(errors)
+                mark = self._mark(state, errors)
                 if mark is not None:
                     state.marks.append(mark)
             sends[step] = self._send(run_id, check_id, route, port, address, step, state, errors)
             if step == "test" and mark is not None:
-                records = self._look(mark, errors, trouble)
+                records = self._look(state, mark, errors, trouble)
                 state.looked.extend(records)
                 unrecognised = unrecognised_arrivals(records, witness_route(route), port, state.issued)
         # Health is read only now, after the second control has been seen at the Witness. The
@@ -1895,21 +1908,24 @@ class Controller:
             check["proxy_status"] = account.get("proxy_status") if account else None
         return check
 
-    def _mark(self, errors: list[str]) -> tuple[str, int] | None:
-        """The Witness's instance and last record number now, or None if it cannot be asked."""
+    def _mark(self, state: _RunState, errors: list[str]) -> tuple[str, int] | None:
+        """The Witness's instance and last record number now, or None if it cannot be asked
+        or the number is below one it showed earlier in the run."""
         try:
             reply = self._admin.records_after(0, limit=0)
+            state.keep_highest(reply["instance"], reply["last_seq"])
         except WitnessAdminError as error:
             errors.append(str(error))
             return None
         return reply["instance"], reply["last_seq"]
 
-    def _records_since(self, mark: tuple[str, int]) -> list[dict[str, Any]]:
+    def _records_since(self, state: _RunState, mark: tuple[str, int]) -> list[dict[str, Any]]:
         """Every record numbered after the mark, from the same Witness instance, page by page.
 
         Raises WitnessAdminError if the Witness restarted, its numbers went down
-        or have a gap, it pushed out a record not yet read (WitnessRecordsLost),
-        or it holds more than RECORDS_PAGES_LIMIT pages to read.
+        (below the mark, or below any it showed earlier in the run) or have a gap,
+        it pushed out a record not yet read (WitnessRecordsLost), or it holds more
+        than RECORDS_PAGES_LIMIT pages to read.
         """
         instance, cursor = mark
         found: list[dict[str, Any]] = []
@@ -1919,6 +1935,9 @@ class Controller:
                 raise WitnessRestarted("the Witness restarted, so its records could not be compared")
             if reply["last_seq"] < cursor:
                 raise WitnessAdminError("the Witness's record numbers went down")
+            # Nor below a number shown at an earlier mark or look. The end-of-run look starts
+            # from the start mark, so the check above alone let it fall back that far.
+            state.keep_highest(instance, reply["last_seq"])
             # Every record above last_evicted is still held, so one above the cursor has gone
             # unread. The gap check below would see it too; this names the cause.
             if reply.get("last_evicted", 0) > cursor:
@@ -1935,7 +1954,7 @@ class Controller:
         raise WitnessAdminError("the Witness holds too many records to look through")
 
     def _look(
-        self, mark: tuple[str, int], errors: list[str], trouble: list[str]
+        self, state: _RunState, mark: tuple[str, int], errors: list[str], trouble: list[str]
     ) -> list[dict[str, Any]]:
         """Every record after the mark. A restart or a record pushed out unread is trouble,
         any other failure an error.
@@ -1944,7 +1963,7 @@ class Controller:
         when the health replies show it.
         """
         try:
-            return self._records_since(mark)
+            return self._records_since(state, mark)
         except WitnessRestarted:
             trouble.append(TROUBLE_RESTARTED)
         except WitnessRecordsLost:
@@ -2086,7 +2105,7 @@ class Controller:
             # check's test is covered and no token is missed. A Witness that restarted since
             # then is trouble for every check.
             look_errors: list[str] = []
-            late = self._look(base, look_errors, run_trouble)
+            late = self._look(state, base, look_errors, run_trouble)
             run_errors += [f"at the end of the run: {error}" for error in look_errors]
         # Unrecognised arrivals count from the first test on, as before (decision D40).
         first_test = state.marks[0][1] if state.marks else None

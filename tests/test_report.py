@@ -3888,6 +3888,29 @@ def late_kill_results(**beat: Any) -> dict[str, Any]:
     return results
 
 
+def never_run(check: dict[str, Any]) -> dict[str, Any]:
+    """A check as the Controller writes it when the Witness is not listening: no check was run,
+    so no evidence and no send (SHD-275)."""
+    check.update(verdict=NOT_PROVEN, tokens=None, sends={}, evidence=None, test_since=None,
+                 reason="The Witness is not listening on http port 8080. No check was run.")  # fmt: skip
+    return check
+
+
+def no_proof_of_send(check: dict[str, Any]) -> dict[str, Any]:
+    """A check whose test command failed in the sandbox: the Probe gave no account, so there is
+    no proof the test ran (SHD-275)."""
+    check["verdict"] = NOT_PROVEN
+    check["reason"] = "There is no proof the test ran inside the sandbox, so a missing arrival proves nothing."
+    check["evidence"]["probe_ran"] = False
+    check["sends"]["test"].update(probe=None, probe_problem="the command exited with code 127")
+    return check
+
+
+def box_with(*checks: dict[str, Any]) -> str:
+    results = make_results(SEALED, checks=list(checks), verdict=NOT_PROVEN)
+    return plain_box(render_html(results))
+
+
 class PlainSummaryTests(ReportTestCase):
     """D54 point 1: a plain box directly under the banner, before any table."""
 
@@ -4006,6 +4029,74 @@ class PlainSummaryTests(ReportTestCase):
         self.assertNotIn("good result", box)
         self.assertNotIn("not on the public internet", box)
         self.assertNotIn("This covers only", box)
+
+    def test_the_box_says_no_check_was_run_when_the_file_records_none(self) -> None:
+        checks = [never_run(make_check(SEALED, label=f"C{n} route", check_id=f"c{n}")) for n in (1, 2, 5)]
+        box = box_with(*checks)
+        self.assertIn("<p>No check was run.</p>", box)
+        for untrue in ("This run made", "Each sent", "harmless test message", "It sent"):
+            self.assertNotIn(untrue, box)
+        # The control-socket check that was not run is the same.
+        sockets = make_sockets_check()
+        sockets.update(verdict=NOT_PROVEN, evidence=None, observation=None)
+        self.assertIn("<p>No check was run.</p>", box_with(sockets))
+
+    def test_the_box_does_not_say_a_message_was_sent_when_there_is_no_proof_it_was(self) -> None:
+        checks = [no_proof_of_send(make_check(SEALED, label=f"C{n} route", check_id=f"c{n}"))
+                  for n in (1, 2, 5, 4)]  # fmt: skip
+        box = box_with(*checks)
+        self.assertIn("<p>This run made 4 checks. Each has no proof that the test ran inside the "
+                      "sandbox.</p>", box)  # fmt: skip
+        for untrue in ("sent a harmless", "No check was run", "not run."):
+            self.assertNotIn(untrue, box)
+        self.assertIn("<p>This run made 1 check. It has no proof that the test ran inside the "
+                      "sandbox.</p>", box_with(no_proof_of_send(make_check(SEALED))))  # fmt: skip
+        # The control-socket check with no proof it ran inside the sandbox is the same.
+        sockets = make_sockets_check()
+        sockets["evidence"]["probe_ran"] = False
+        self.assertIn("<p>This run made 1 check. It has no proof that the test ran inside the "
+                      "sandbox.</p>", box_with(sockets))  # fmt: skip
+
+    def test_the_box_says_each_kind_of_check_for_a_mixed_file(self) -> None:
+        sent = "sent a harmless test message from inside the sandbox to the Witness, a receiver outside it"
+        looked = ("looked inside for control sockets, files that let a program give orders to the "
+                  "software running the sandbox")  # fmt: skip
+        fine = [make_check(SEALED, label="C1 route", check_id="c1"),
+                make_check(SEALED, label="C2 route", check_id="c2")]  # fmt: skip
+        doubt = no_proof_of_send(make_check(SEALED, label="C5 route", check_id="c5"))
+        unrun = never_run(make_check(SEALED, label="C4 route", check_id="c4"))
+        self.assertIn(f"<p>This run made 3 checks. 2 {sent}; 1 has no proof that the test ran "
+                      "inside the sandbox.</p>", box_with(*fine, doubt))  # fmt: skip
+        self.assertIn(f"<p>This run made 3 checks. 2 {sent}; 1 has no proof that the test ran "
+                      "inside the sandbox. 1 other check was not run.</p>",
+                      box_with(*fine, doubt, unrun))  # fmt: skip
+        self.assertIn(f"<p>This run made 2 checks. Each {sent}. 1 other check was not run.</p>",
+                      box_with(*fine, unrun))  # fmt: skip
+        self.assertIn("<p>This run made 1 check. It has no proof that the test ran inside the "
+                      "sandbox. 2 other checks were not run.</p>",
+                      box_with(doubt, unrun, never_run(make_check(SEALED, check_id="c8"))))  # fmt: skip
+        sockets = make_sockets_check()
+        self.assertIn(f"<p>This run made 4 checks. 2 {sent}; 1 {looked}; 1 has no proof that the "
+                      "test ran inside the sandbox.</p>", box_with(*fine, sockets, doubt))  # fmt: skip
+
+    def test_the_box_keeps_its_sentence_when_every_send_is_recorded(self) -> None:
+        sent = ("sent a harmless test message from inside the sandbox to the Witness, a receiver "
+                "outside it")  # fmt: skip
+        self.assertIn(f"<p>This run made 4 checks. Each {sent}.</p>",
+                      plain_box(render_html(make_full_results())))  # fmt: skip
+        self.assertIn(f"<p>This run made 1 check. It {sent}.</p>",
+                      box_with(make_check(SEALED)))  # fmt: skip
+        # A check that did not reach SEALED, or found a leak, still sent its message.
+        self.assertIn(f"<p>This run made 3 checks. Each {sent}.</p>",
+                      plain_box(render_html(make_results(SEALED, LEAK, NOT_PROVEN))))  # fmt: skip
+
+    def test_the_owners_sandbox_sentence_is_pinned_as_written(self) -> None:
+        owners = ("A sandbox is a sealed-off space on a computer where a program, such as an AI "
+                  "agent, is run so that it cannot reach anything outside it.")  # fmt: skip
+        self.assertEqual(report.SANDBOX_SENTENCE, owners)
+        for name, page in self.pages().items():
+            with self.subTest(page=name):
+                self.assertIn(owners, plain_box(page))
 
     def test_an_inconsistent_file_box_says_not_to_rely_on_it(self) -> None:
         for name, results in broken_cases().items():

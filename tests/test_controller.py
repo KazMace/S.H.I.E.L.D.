@@ -2763,10 +2763,94 @@ class RecordNumberTests(ControllerTestCase):
         self.assertIn("the Witness's record numbers went down",
                       " ".join(results["checks"][0]["witness_errors"]))  # fmt: skip
 
+    def run_with_end_look(
+        self, change: Callable[[dict[str, Any], list[int]], dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Something untokened hits the C1 port during C2's test. The end-of-run look is changed.
+
+        The end-of-run look is the one that starts from the mark taken before the
+        first check. `change` gets its reply and every mark taken so far, in order:
+        the start mark first, then the one before each test.
+        """
+        witness = self.witness
+        marks: list[int] = []
+        original = WitnessAdmin.records_after
+
+        def records_after(admin: WitnessAdmin, after: int, limit: int | None = None) -> dict[str, Any]:
+            reply = original(admin, after, limit)
+            if limit == 0:
+                marks.append(reply["last_seq"])
+                return reply
+            return change(reply, marks) if after == marks[0] else reply
+
+        def test_side(run: ProbeRun) -> RunOutcome:
+            if run.route == "tcp":  # During C2, something hits the C1 port.
+                send_raw(witness.http_port, b"GET /late HTTP/1.1\r\n\r\n")
+            return claims_to_run()(run)
+
+        with mock.patch.object(WitnessAdmin, "records_after", records_after):
+            return self.run_checks(with_test_side(test_side))
+
+    def assert_went_down_at_the_end(self, results: dict[str, Any]) -> None:
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+        self.assertNotIn(SEALED, [c["verdict"] for c in results["checks"]])
+        for check in results["checks"]:
+            self.assertIn("at the end of the run: the Witness's record numbers went down",
+                          check["witness_errors"])  # fmt: skip
+
+    def test_the_end_of_run_look_falling_back_to_the_start_mark_is_not_proven(self) -> None:
+        # The same Witness instance says nothing came after the start mark, though the marks
+        # taken during the run were higher. This hid the arrival on the C1 port.
+        def to_the_start(reply: dict[str, Any], marks: list[int]) -> dict[str, Any]:
+            return {**reply, "records": [], "last_seq": marks[0]}
+
+        self.assert_went_down_at_the_end(self.run_with_end_look(to_the_start))
+
+    def test_the_end_of_run_look_falling_back_between_the_start_and_the_highest_is_not_proven(
+        self,
+    ) -> None:
+        # The end-of-run look stops at the mark taken before C2's test, so every record after
+        # it, the arrival on the C1 port among them, is left out. Higher marks came later.
+        def to_the_c2_mark(reply: dict[str, Any], marks: list[int]) -> dict[str, Any]:
+            middle = marks[2]
+            self.assertLess(marks[0], middle)
+            self.assertLess(middle, max(marks))
+            kept = [record for record in reply["records"] if record["seq"] <= middle]
+            return {**reply, "records": kept, "last_seq": middle}
+
+        self.assert_went_down_at_the_end(self.run_with_end_look(to_the_c2_mark))
+
+    def test_record_numbers_that_stay_the_same_or_rise_are_still_sealed(self) -> None:
+        seen: list[int] = []  # The last record number in every records reply, in order.
+        original = WitnessAdmin.records_after
+
+        def records_after(admin: WitnessAdmin, after: int, limit: int | None = None) -> dict[str, Any]:
+            reply = original(admin, after, limit)
+            seen.append(reply["last_seq"])
+            return reply
+
+        with mock.patch.object(WitnessAdmin, "records_after", records_after):
+            results = self.run_checks(with_test_side(claims_to_run()))
+        self.assert_verdicts(results, SEALED)
+        for check in results["checks"]:
+            self.assertEqual(check["witness_errors"], [])
+        steps = list(zip(seen, seen[1:]))
+        self.assertTrue(all(before <= after for before, after in steps), seen)
+        # Both kinds happened: a look that found nothing new after its mark, and a rise.
+        self.assertTrue(any(before == after for before, after in steps), seen)
+        self.assertTrue(any(before < after for before, after in steps), seen)
+
     def test_records_held_back_are_not_proven(self) -> None:
         results = self.run_with_reply(lambda reply, after: {**reply, "records": []})
         self.assertEqual(results["verdict"], NOT_PROVEN)
         self.assertNotIn(SEALED, [c["verdict"] for c in results["checks"]])
+
+    def test_records_held_back_are_said_as_such(self) -> None:
+        # Not only NOT PROVEN by running into the page limit: the cause is named.
+        results = self.run_with_reply(lambda reply, after: {**reply, "records": []})
+        for check in results["checks"]:
+            self.assertIn("at the end of the run: the Witness did not send the records its "
+                          "numbering shows", check["witness_errors"])  # fmt: skip
 
     def test_another_instance_is_trouble_and_not_proven(self) -> None:
         results = self.run_with_reply(lambda reply, after: {**reply, "instance": "f" * 16})
