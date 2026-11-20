@@ -1,5 +1,9 @@
 # S.H.I.E.L.D
 
+New here and not technical? Start with [docs/start-here.html](docs/start-here.html).
+
+Want to run it? See [docs/quick-start.html](docs/quick-start.html).
+
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
 **Status: early prototype, still being built. Not for production use. Steps 1 to 8 of 10 are done, step 9, the security review, has been run and its findings fixed, except one that is kept as a stated limit, and step 10, the results page, is built but not published: the Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine, each run produces a plain-English report, and the watch during a run and the kill switch are built. Step 8, testing with planted faults and a blind check, is done. It found gaps in the tests, and new tests have closed them. The review found 38 problems in all. The six rated high were fixed first and recorded as decisions D39 to D44. A second round fixed the rest and recorded decisions D45 to D50, and a third round, after an independent blind check, recorded D51. One later decision, D52, narrowed what the kill switch acts on at its alarm level (see the limits below). Step 10, the results page, is built and not published (decision D53): it shows one demonstration run against the four-point demo pass mark, with points 1 to 3 met and point 4 not tested, and publication waits for the author's yes. One is not fixed (test traffic always holds the text "shield-", so a filter could block the tests alone), and one is fixed in part. They are listed in [docs/build-log.html](docs/build-log.html).**

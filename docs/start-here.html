@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D start here</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h3 { font-size:1rem; margin:20px 0 6px; }
+  p, li { max-width:70ch; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  a { color:var(--accent); }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { font-weight:600; }
+  code { font:.88em ui-monospace, Menlo, Consolas, monospace; }
+  .flow { display:flex; flex-wrap:wrap; gap:10px; align-items:stretch; margin:12px 0; }
+  .box { flex:1 1 200px; border:1px solid var(--line); background:var(--card); border-radius:8px; padding:10px 12px; }
+  .box b { display:block; margin-bottom:2px; }
+  .box small { color:var(--mute); }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  .sample { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:14px; }
+  .sample h3 { margin-top:0; }
+  .unsure { color:var(--warn); }
+</style>
+</head>
+<body>
+<main>
+
+<p><a href="for-funders.html">For funders</a> · <a href="quick-start.html">Quick start</a></p>
+<h1>Start here</h1>
+<p class="meta">S.H.I.E.L.D · 20 Nov 2026 · Kaiser Mace</p>
+<p class="status"><b>Who this page is for:</b> anyone who is not technical, such as a funder, a manager or a journalist.</p>
+
+<h2>What it is for</h2>
+<p>S.H.I.E.L.D checks whether a sandbox is really sealed. A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</p>
+<p>It tries to send a harmless message out of the sandbox, then reports in plain English whether anything got out.</p>
+
+<h2>Why it matters</h2>
+<p>Between 30 July and 6 August 2026, four organisations (Anthropic, the UK AI Security Institute, OpenAI and Meta) each disclosed AI agents in test environments reaching real systems. A Cloud Security Alliance research note puts three of the cases down to set-up mistakes at one shared outside tester that left live internet access on. None involved an AI breaking out of a properly built sandbox. The note is a second-hand summary; the labs' own reports have not been read for this project. None of these organisations has any connection with S.H.I.E.L.D.</p>
+<p>So a sandbox can be believed sealed and still have a way out. The note recommends independent testing, before and during every run.</p>
+
+<h2>How it works</h2>
+<ol>
+  <li>A receiver, called the <b>Witness</b>, is set up outside the sandbox. It writes down every test message that reaches it.</li>
+  <li>A small program, the <b>Probe</b>, runs inside the sandbox and sends a harmless test message to the Witness. The message holds a random one-time label and no data.</li>
+  <li>If the test message arrives, the sandbox has a way out.</li>
+  <li>If it does not arrive, that alone proves nothing: the Witness might be broken. So a control message is also sent from outside. It must arrive, which shows the check works.</li>
+  <li>A program called the <b>Controller</b> compares what arrived and writes the report.</li>
+</ol>
+
+<h2>What it tells you</h2>
+<ul>
+  <li><span class="ok">SEALED</span>: the check worked, and nothing got out that way.</li>
+  <li><span class="bad">LEAK</span>: a test message sent from inside arrived, so the sandbox has a way out.</li>
+  <li><span class="warn">NOT PROVEN</span>: the check itself could not be shown to work, for example because the control message did not arrive. The tool cannot say either way.</li>
+</ul>
+<p>NOT PROVEN is not a pass. After a LEAK or a NOT PROVEN, the run should not start.</p>
+
+<h2>Where things stand</h2>
+<ul>
+  <li>It is an early prototype, not for production use.</li>
+  <li>Seven of the twelve planned kinds of check are built.</li>
+  <li>It works with Docker sandboxes only. Docker is a program that runs sandboxes.</li>
+  <li>Every result so far comes from one machine, with the Witness on that same machine. It shows the method works, not protection against the public internet.</li>
+  <li>The security review was done by AI reviewers working for the builder, not by an outside person or firm.</li>
+  <li>No reader who is not technical has yet tested the reports.</li>
+</ul>
+
+<h2>What it does not do</h2>
+<ul>
+  <li>It is for systems you own or are authorised to test, and no others.</li>
+  <li>It sends test messages only to a Witness its operator owns, with no data in them. It reads no secrets or data.</li>
+  <li>It builds no ways out of sandboxes.</li>
+  <li>SEALED covers the ways checked, at the time checked. It cannot prove that no way out exists.</li>
+</ul>
+
+<h2>Where to go next</h2>
+<ul>
+  <li><a href="sample-report-sealed.html">Sample report: sealed</a>. Nothing got out, and every check was shown to work.</li>
+  <li><a href="sample-report-leak.html">Sample report: leak found</a>. Two ways out were found, and it says what to do.</li>
+  <li><a href="sample-report-kill.html">Sample report: sandbox stopped</a>. A sandbox opened part-way through a run, the alarm, and the emergency stop (kill switch) that shut it down.</li>
+  <li><a href="for-funders.html">For funders</a>. A longer summary.</li>
+  <li><a href="quick-start.html">Quick start</a>. For whoever will run the tool.</li>
+</ul>
+
+</main>
+</body>
+</html>
