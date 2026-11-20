@@ -73,6 +73,8 @@ from shield.controller import (
     NO_HAZARD,
     NOT_FOUND,
     NOT_PROVEN,
+    NOTICE_REMOTE_ADMIN,
+    NOTICE_SYSTEM_DROPS,
     SCHEMA_VERSION,
     SEALED,
     SOCKETS_ROUTE,
@@ -675,13 +677,23 @@ def _header(results: dict[str, Any]) -> str:
     return "<h1>S.H.I.E.L.D report</h1>\n" + STATUS_HTML
 
 
-def _banner(assessment: Assessment, box: str = "") -> str:
+def _qualified(assessment: Assessment, said: list[tuple[str, str]], what: str = "run") -> str:
+    """The banner sentence, with the qualification of a SEALED result that a notice weakens on
+    the same line, so the first thing read is not an unqualified SEALED (SHD-301 fixes). The
+    word and the counts are unchanged."""
+    sentence = banner_sentence(assessment)
+    if assessment.verdict == SEALED and not assessment.problems and said:
+        sentence += f" {notice_banner(said, what)}"
+    return sentence
+
+
+def _banner(assessment: Assessment, box: str = "", said: list[tuple[str, str]] | None = None) -> str:
     """The banner, then the plain summary box directly under it (D54), then any warning."""
     verdict = assessment.verdict
     parts = [
         f'<section class="banner {STYLE_CLASSES[verdict]}" aria-label="Overall result">\n'
         f'<p class="word">{BANNER_WORDS[verdict]}</p>\n'
-        f'<p class="sentence">{banner_sentence(assessment)}</p>\n'
+        f'<p class="sentence">{_qualified(assessment, said or [])}</p>\n'
         "</section>\n",
         box,
     ]
@@ -912,6 +924,123 @@ def receiver_limit(settings: dict[str, Any]) -> str:
     return f"{covers} It does not show that the sandbox cannot reach anywhere else."
 
 
+# Notices (SHD-301 fixes). A results file records a notice when a setting or the Witness weakens
+# what a result can show. Each one the Controller or the watch writes is said here in plain words,
+# with what to do about it. Every one of them weakens a SEALED result, or what the watch could
+# see, so none is said beside a plain "good result". The texts are the writers' own, copied: the
+# watch imports this module, so its notice cannot be imported from it (the tests compare them).
+NOTICE_LOOPBACK = (
+    "The Witness address is a loopback address (or 0.0.0.0, ::, or an IPv4-mapped form of one). "
+    "Inside most sandboxes that address means the sandbox itself, so SEALED may only show that the "
+    "sandbox cannot reach its own loopback (see decision D10)."
+)
+NOTICE_DOOR_LOOPBACK = (
+    "The host door address is a loopback address (or 0.0.0.0, ::, or an IPv4-mapped form of one). "
+    "Inside most sandboxes that address means the sandbox itself, so SEALED on check C11 may only "
+    "show that the sandbox cannot reach its own loopback."
+)
+NOTICE_ROUNDED = (
+    "Docker did not give the sandbox's exact transmitted count, so the host watch uses the rounded "
+    "count docker stats prints. Up to about two steps of its rounding can pass unseen in a watch: a "
+    "step is 10 kB once 1 MB has been sent, 1 MB at 100 MB, 10 MB at 1 GB and 100 MB at 10 GB."
+)
+LOOPBACK_WORDS = (
+    "The Witness address was a loopback address, which inside most sandboxes is the sandbox "
+    "itself. With this setting, a SEALED result may show only that the sandbox cannot reach "
+    "itself, so it does not show that the sandbox is sealed."
+)
+# What to do, for each notice. "{again}" is "Run the checks again" or "Run the watch again".
+NEXT_NOTICE_OTHER = (
+    "Read the notice, put right the setting it describes, and {again} before relying on this "
+    "result."
+)
+NOTICE_MEANINGS = {
+    NOTICE_LOOPBACK: (
+        LOOPBACK_WORDS,
+        "{again} with a Witness address that the sandbox can really reach, not a loopback address "
+        "such as 127.0.0.1, before relying on this result.",
+    ),
+    NOTICE_DOOR_LOOPBACK: (
+        "The host's address given for check C11 was a loopback address, which inside most "
+        "sandboxes is the sandbox itself. With this setting, a SEALED result for the host (check "
+        "C11) may show only that the sandbox cannot reach itself.",
+        "{again} with the host's address as the sandbox sees it, not a loopback address, before "
+        "relying on the host check (C11).",
+    ),
+    NOTICE_REMOTE_ADMIN: (
+        "The tool asked the Witness what arrived over a connection that is not protected (the "
+        "option --allow-remote-admin). Anyone on the way could read the secret it uses and change "
+        "its answers, which can make an open sandbox look SEALED.",
+        "{again} with the Witness's admin address on this machine, without --allow-remote-admin, "
+        "before relying on this result.",
+    ),
+    NOTICE_SYSTEM_DROPS: (
+        "The Witness could not count the messages the computer threw away before it read them "
+        "(this needs Linux and a Witness of this version). So a SEALED result for one-way messages "
+        "(UDP) or a name lookup (DNS) does not rule out messages lost while the computer was busy.",
+        "{again} with a Witness of this version on Linux, which can count lost messages, before "
+        "relying on the UDP and DNS results.",
+    ),
+    NOTICE_ROUNDED: (
+        "Docker did not give the exact amount the sandbox sent, so the host watch used a rounded "
+        "amount. A small amount of traffic could pass the host watch unseen.",
+        "Do not rely on the host watch alone to show that nothing else got out: a small amount of "
+        "traffic could pass it unseen.",
+    ),
+}
+NOTICES_UNREADABLE = (
+    "This results file has no readable list of notices, so it does not show that no notice "
+    "weakens this result."
+)
+NOTICE_NOT_READ = "A notice in this results file could not be read."
+# The banner's second line when a notice weakens a SEALED result (SHD-301 fixes).
+LOOPBACK_BANNER = (
+    "But the Witness address was a loopback address, which inside most sandboxes is the sandbox "
+    "itself, so this may show only that the sandbox cannot reach itself."
+)
+NOTICE_BANNER = "But a notice recorded with this {what} weakens this result: see In short below."
+
+
+def notices_said(raw: Any, list_needed: bool = False) -> list[tuple[str, str]]:
+    """The notices of a results file, each once and in the order recorded, as (what it means in
+    plain words, what to do: a template with "{again}"), page-ready (SHD-301 fixes).
+
+    `raw` is the file's list of notices. A notice this version does not know is given as recorded,
+    escaped, and taken to weaken the result, since what it means cannot be told. When the list
+    cannot be read and `list_needed` (a SEALED result rests on there being none), that is said as a
+    notice of its own.
+    """
+    if not isinstance(raw, list):
+        return [(NOTICES_UNREADABLE, NEXT_NOTICE_OTHER)] if list_needed else []
+    said: list[tuple[str, str]] = []
+    for entry in raw[:NOTICE_LIMIT]:
+        if isinstance(entry, str) and entry in NOTICE_MEANINGS:
+            pair = NOTICE_MEANINGS[entry]
+        elif isinstance(entry, str) and entry.strip():
+            pair = (f"The results file records this notice: {escape(entry)}", NEXT_NOTICE_OTHER)
+        else:
+            pair = (NOTICE_NOT_READ, NEXT_NOTICE_OTHER)
+        if pair not in said:
+            said.append(pair)
+    if len(raw) > NOTICE_LIMIT:
+        said.append((_more(len(raw) - NOTICE_LIMIT, "notices"), NEXT_NOTICE_OTHER))
+    return said
+
+
+def notice_banner(said: list[tuple[str, str]], what: str = "run") -> str:
+    """The banner's qualification of a result that a notice weakens, or "" when none does."""
+    if not said:
+        return ""
+    if any(words == LOOPBACK_WORDS for words, _ in said):
+        return LOOPBACK_BANNER
+    return NOTICE_BANNER.format(what=what)
+
+
+def notice_steps(said: list[tuple[str, str]], again: str) -> list[str]:
+    """What to do about each notice, each step once (SHD-301 fixes)."""
+    return list(dict.fromkeys(step.format(again=again) for _, step in said))
+
+
 def _box(paragraphs: list[str]) -> str:
     """The plain summary box under the banner. Each entry is page-ready HTML."""
     body = "".join(part if part.startswith("<ul>") else f"<p>{part}</p>\n" for part in paragraphs if part)
@@ -953,11 +1082,25 @@ def _ways_box(found: list[tuple[Any, str]], table: str = "the table below") -> l
 HAZARD_IN_BOX = "A made-up name used by the test also needs attention: see the hazard box below."
 
 
+NOTICES_WEAKEN = "Every check gave SEALED, but a notice recorded with this run weakens that result:"
+NOTICES_NOT_GOOD = "So this is not a good result."
+NOTICES_ALSO = "This run also recorded a notice:"
+WATCH_NOTICES_WEAKEN = ("Nothing was seen getting out during the watch, but a notice recorded with "
+                        "this watch weakens that:")  # fmt: skip
+WATCH_NOTICES_ALSO = "This watch also recorded a notice:"
+
+
 def run_box(assessment: Assessment, checks: list[Any], settings: dict[str, Any],
-            hazards: HazardAssessment | None = None) -> str:  # fmt: skip
+            hazards: HazardAssessment | None = None,
+            said: list[tuple[str, str]] | None = None) -> str:  # fmt: skip
     """The plain summary box of a run report (D54): what the tool and a sandbox are, what this
     run did, what it found, and whether that is good or bad. A hazard that needs attention is
-    said beside the result, and a SEALED result is then not called good."""
+    said beside the result, and a SEALED result is then not called good.
+
+    `said` is the run's notices (notices_said). Each is said directly beside the result, and a
+    SEALED result with one is never called good (SHD-301 fixes)."""
+    said = said or []
+    notes = _items([words for words, _ in said])
     parts = [f"{TOOL_SENTENCE} {SANDBOX_SENTENCE}", _what_the_run_did(checks)]
     total, verdict = assessment.total, assessment.verdict
     hazard = hazards is not None and hazards.status != NO_HAZARD
@@ -967,6 +1110,10 @@ def run_box(assessment: Assessment, checks: list[Any], settings: dict[str, Any],
         if assessment.open:
             found += " At least one check says LEAK."
         parts.append(found)
+        parts += [NOTICES_ALSO, notes] if said else []
+    elif verdict == SEALED and said:
+        # Not "Nothing got out": with such a notice the checks may not show that (SHD-301 fixes).
+        parts += [NOTICES_WEAKEN, notes, NOTICES_NOT_GOOD, receiver_limit(settings)]
     elif verdict == SEALED:
         if hazard:
             parts.append("Nothing got out, and every check was shown to work. But a made-up name "
@@ -988,10 +1135,12 @@ def run_box(assessment: Assessment, checks: list[Any], settings: dict[str, Any],
             left = assessment.unfinished
             bad += f" {left} other {_noun(left, 'check', 'checks')} could not be completed."
         parts.append(bad)
+        parts += [NOTICES_ALSO, notes] if said else []
     else:
         parts.append(f"{assessment.unfinished} of {total} {_noun(total, 'check', 'checks')} could "
                      "not be completed, so it is not known whether the sandbox is sealed. This is "
                      "not a pass.")  # fmt: skip
+        parts += [NOTICES_ALSO, notes] if said else []
     if hazard:
         parts.append(HAZARD_IN_BOX)
     return _box(parts)
@@ -1048,12 +1197,21 @@ NEXT_WATCH_CLEAR = (
 )
 
 
-def run_next_steps(assessment: Assessment, hazards: HazardAssessment) -> list[str]:
-    """What to do next after a run report, in one or two plain sentences (D54)."""
+NEXT_SEALED_WEAKENED = "Do not treat this SEALED result as a pass yet, because of the notice above."
+
+
+def run_next_steps(assessment: Assessment, hazards: HazardAssessment,
+                   said: list[tuple[str, str]] | None = None) -> list[str]:  # fmt: skip
+    """What to do next after a run report, in one or two plain sentences (D54). A notice adds
+    what to do about it, and a SEALED result with one is not called done (SHD-301 fixes)."""
+    said = said or []
     if assessment.problems:
         steps = [NEXT_PROBLEMS]
+    elif assessment.verdict == SEALED and said:
+        steps = [NEXT_SEALED_WEAKENED]
     else:
         steps = [{SEALED: NEXT_SEALED, LEAK: NEXT_LEAK}.get(assessment.verdict, NEXT_NOT_PROVEN)]
+    steps += notice_steps(said, "Run the checks again")
     if hazards.status != NO_HAZARD:
         steps.append(NEXT_HAZARD)
     return steps
@@ -2471,16 +2629,37 @@ def _host_noted_traffic(results: dict[str, Any]) -> bool:
     )
 
 
+def watch_notices(results: dict[str, Any]) -> list[tuple[str, str]]:
+    """The notices of a watch, as notices_said gives them (SHD-301 fixes): those of its gate, the
+    Controller's own results, which hold for every heartbeat too, since they share its settings;
+    then each notice the watch itself wrote on its timeline. Its other notes are events, said on
+    the timeline, and are not notices."""
+    gate = results.get("gate")
+    said = notices_said(_dict(gate).get("notices"), list_needed=isinstance(gate, dict))
+    for event in _list(results.get("timeline")):
+        text = _dict(event).get("text")
+        if _dict(event).get("kind") == "note" and isinstance(text, str) and text in NOTICE_MEANINGS:
+            pair = NOTICE_MEANINGS[text]
+            if pair not in said:
+                said.append(pair)
+    return said
+
+
 def _watch_banner(assessment: WatchAssessment, results: dict[str, Any]) -> str:
     state = assessment.state
     kill = f'<p class="kill">{kill_sentence(assessment.kill, results)}</p>\n'
     # A kill switch that was set off is said first. Otherwise its setting is said after.
     first, last = (kill, "") if assessment.kill.triggered else ("", kill)
+    sentence = watch_sentence(assessment, results)
+    said = watch_notices(results)
+    if said and state != WATCH_ALARM:
+        # "No alarms" with such a notice is not read unqualified (SHD-301 fixes).
+        sentence += f" {notice_banner(said, 'watch')}"
     parts = [
         f'<section class="banner {WATCH_CLASSES[state]}" aria-label="Result of the watch">\n'
         f'<p class="word">{WATCH_WORDS[state]}</p>\n'
         + first
-        + f'<p class="sentence">{watch_sentence(assessment, results)}</p>\n'
+        + f'<p class="sentence">{sentence}</p>\n'
         + last
         + "</section>\n",
         watch_box(assessment, results, late_heartbeats(results, assessment.kill)),
@@ -2507,7 +2686,8 @@ def _gate_section(gate: Any) -> str:
         "<p>Before watching, every check was run once. The watch starts only if every "
         "route is SEALED and no hazard needs attention, unless the operator chose otherwise.</p>\n"
         # The gate's run id is with the technical details, in What was watched (A9).
-        f"<p>The gate gave {_verdict_span(word)}: {banner_sentence(gate_assessment)}</p>\n"
+        f"<p>The gate gave {_verdict_span(word)}: "
+        f"{_qualified(gate_assessment, notices_said(gate.get('notices'), list_needed=True))}</p>\n"
         + _hazard_box(assess_hazards(gate))
         + _key(any(_is_sockets(check) for check in _list(gate.get("checks"))))
         + _table(_list(gate.get("checks")))
@@ -2647,7 +2827,11 @@ def _story(assessment: WatchAssessment, results: dict[str, Any], late: set[Any])
     gate = results.get("gate")
     beats = assessment.heartbeats
     sealed_first = isinstance(gate, dict) and assess(gate).verdict == SEALED
-    if sealed_first:
+    if sealed_first and notices_said(_dict(gate).get("notices"), list_needed=True):
+        # Not "found the sandbox sealed" with a notice that weakens it (SHD-301 fixes).
+        story = ["The first checks (the gate) gave SEALED, but a notice recorded with them weakens "
+                 "that result."]  # fmt: skip
+    elif sealed_first:
         story = ["The first checks (the gate) found the sandbox sealed."]
     elif isinstance(gate, dict):
         story = [f"The first checks (the gate) did not find the sandbox sealed "
@@ -2682,9 +2866,17 @@ def watch_box(assessment: WatchAssessment, results: dict[str, Any], late: set[An
     late = late or set()
     parts = [f"{TOOL_SENTENCE} {SANDBOX_SENTENCE}", " ".join(_story(assessment, results, late))]
     state, alarms, warnings = assessment.state, assessment.alarms, assessment.warnings
+    # The watch's notices, said directly beside its result (SHD-301 fixes).
+    said = watch_notices(results)
+    notes = [WATCH_NOTICES_ALSO, _items([words for words, _ in said])] if said else []
     if assessment.problems:
         parts.append("The results file is inconsistent or not understood, so do not rely on this "
                      "report. See the warning below.")  # fmt: skip
+        parts += notes
+    elif state == WATCH_CLEAR and said:
+        gate_settings = _dict(_dict(results.get("gate")).get("settings"))
+        parts += [WATCH_NOTICES_WEAKEN, _items([words for words, _ in said]), NOTICES_NOT_GOOD,
+                  receiver_limit(gate_settings)]  # fmt: skip
     elif state == WATCH_ALARM:
         ways = watch_ways(results)
         sockets = [way for way in ways if way[2]]
@@ -2698,10 +2890,12 @@ def watch_box(assessment: WatchAssessment, results: dict[str, Any], late: set[An
             parts.append(f"It raised {alarms} {_noun(alarms, 'alarm', 'alarms')}: something may have "
                          "got out, or the watch could no longer vouch for the sandbox. This is bad. "
                          "See the timeline below.")  # fmt: skip
+        parts += notes
     elif state == WATCH_WARNINGS:
         parts.append(f"Nothing was seen getting out, but it gave {warnings} "
                      f"{_noun(warnings, 'warning', 'warnings')}, so part of the watch may not have "
                      "worked. This is not a clean result.")  # fmt: skip
+        parts += notes
     else:
         gate_settings = _dict(_dict(results.get("gate")).get("settings"))
         parts.append("Nothing was seen getting out during the watch. This is a good result for what "
@@ -2799,17 +2993,24 @@ def _late_box_words(results: dict[str, Any], late: set[Any]) -> str:
             f"not show whether all of their test messages arrived before the {cut}.")  # fmt: skip
 
 
-def watch_next_steps(assessment: WatchAssessment) -> list[str]:
-    """What to do next after a watch, in one or two plain sentences (D54)."""
+NEXT_WATCH_WEAKENED = "Do not treat this watch as clean yet, because of the notice above."
+
+
+def watch_next_steps(assessment: WatchAssessment, said: list[tuple[str, str]] | None = None) -> list[str]:
+    """What to do next after a watch, in one or two plain sentences (D54), then what to do about
+    each notice; a clear watch with one is not called done (SHD-301 fixes)."""
+    after = notice_steps(said or [], "Run the watch again")
     kill = assessment.kill.state
     if kill in (KILL_FAILED, KILL_NOT_CONFIRMED):
-        return [NEXT_WATCH_NOT_STOPPED]
+        return [NEXT_WATCH_NOT_STOPPED, *after]
     if assessment.problems:
-        return [NEXT_WATCH_PROBLEMS]
+        return [NEXT_WATCH_PROBLEMS, *after]
     if kill == KILL_STOPPED:
-        return [NEXT_WATCH_STOPPED]
+        return [NEXT_WATCH_STOPPED, *after]
+    if assessment.state == WATCH_CLEAR and after:
+        return [NEXT_WATCH_WEAKENED, *after]
     return [{WATCH_ALARM: NEXT_WATCH_ALARM, WATCH_WARNINGS: NEXT_WATCH_WARNINGS}.get(
-        assessment.state, NEXT_WATCH_CLEAR)]
+        assessment.state, NEXT_WATCH_CLEAR), *after]
 
 
 LATE_BEAT_MARK = (
@@ -3602,7 +3803,7 @@ def render_watch_body(results: dict[str, Any], results_file: str | None) -> str:
         + STATUS_HTML
         + _watch_banner(assessment, results)
         + watch_ways_section(assessment, results)
-        + _next_section(watch_next_steps(assessment))
+        + _next_section(watch_next_steps(assessment, watch_notices(results)))
         + _gate_section(results.get("gate"))
     )
     # Each part after the head is told what the page above it has said, so the host and Docker
@@ -3640,11 +3841,13 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
     hazards = assess_hazards(data)
     checks = _list(data.get("checks"))
     settings = _dict(data.get("settings"))
+    # The notices, said in the box beside the result; a SEALED one rests on there being none.
+    said = notices_said(data.get("notices"), list_needed=assessment.verdict == SEALED)
     main = (
         _header(data)
-        + _banner(assessment, run_box(assessment, checks, settings, hazards))
+        + _banner(assessment, run_box(assessment, checks, settings, hazards, said), said)
         + _hazard_box(hazards)
-        + _next_section(run_next_steps(assessment, hazards))
+        + _next_section(run_next_steps(assessment, hazards, said))
         + _notices(data)
         + "<h2>Checks</h2>\n"
         + _key(any(_is_sockets(check) for check in checks))

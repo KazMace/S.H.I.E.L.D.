@@ -25,6 +25,8 @@ from unittest import mock
 
 from shield import report, watch
 from shield.controller import (
+    NOTICE_REMOTE_ADMIN,
+    NOTICE_SYSTEM_DROPS,
     REASON_CONTROL_REPLACED,
     REASON_CONTROL_UNCLEAR,
     TROUBLE_EVICTED,
@@ -5652,3 +5654,222 @@ class ToolVersionTests(ReportTestCase):
             main(["--version"])
         self.assertEqual(raised.exception.code, 0)
         self.assertEqual(out.getvalue(), "S.H.I.E.L.D 0.1.0\n")
+
+
+# ---------------------------------------------------------------------------
+# The SHD-301 fixes: a notice recorded with a run or a watch is said beside its result, and a
+# SEALED result with one is never called good. Each test was seen to fail with its fault planted.
+# ---------------------------------------------------------------------------
+
+LOOPBACK_BOX = (
+    "<p>Every check gave SEALED, but a notice recorded with this run weakens that result:</p>\n"
+    "<ul><li>The Witness address was a loopback address, which inside most sandboxes is the sandbox "
+    "itself. With this setting, a SEALED result may show only that the sandbox cannot reach itself, "
+    "so it does not show that the sandbox is sealed.</li></ul><p>So this is not a good result.</p>"
+)
+LOOPBACK_BANNER_LINE = (
+    "But the Witness address was a loopback address, which inside most sandboxes is the sandbox "
+    "itself, so this may show only that the sandbox cannot reach itself."
+)
+LOOPBACK_STEP = (
+    "Run the checks again with a Witness address that the sandbox can really reach, not a loopback "
+    "address such as 127.0.0.1, before relying on this result."
+)
+OTHER_BANNER_LINE = "But a notice recorded with this run weakens this result: see In short below."
+
+
+def next_steps(page: str) -> list[str]:
+    return re.findall(r"<p>(.*?)</p>", section(page, "What to do next"))
+
+
+class NoticeTests(ReportTestCase):
+    """A notice recorded with a run or a watch is said beside its result (SHD-301 fixes)."""
+
+    def test_a_sealed_run_with_the_loopback_notice_is_not_called_good(self) -> None:
+        # The walk-through: a container on an open network, checked against 127.0.0.1 with
+        # --allow-loopback, gives SEALED on every check; the Controller records the notice (D10).
+        results = make_full_results(notices=[report.NOTICE_LOOPBACK])
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "SEALED")  # The verdict is unchanged.
+        self.assertEqual(banner_text(page), f"4 of 4 checks found no way out. {LOOPBACK_BANNER_LINE}")
+        box = plain_box(page)
+        # Said directly beside the result, and the result is not called good.
+        self.assertIn(LOOPBACK_BOX, box)
+        self.assertNotIn("good result for", box)
+        self.assertNotIn("Nothing got out", box)
+        self.assertEqual(next_steps(page), [
+            "Do not treat this SEALED result as a pass yet, because of the notice above.",
+            LOOPBACK_STEP])  # fmt: skip
+        self.assertNotIn(report.NEXT_SEALED, page)
+        # The recorded text is still in the Notices section, as before.
+        self.assertIn(html.escape(report.NOTICE_LOOPBACK, quote=True), section(page, "Notices"))
+
+    def test_each_notice_kind_is_said_beside_the_result_and_stops_good(self) -> None:
+        door = ("The host's address given for check C11 was a loopback address, which inside most "
+                "sandboxes is the sandbox itself. With this setting, a SEALED result for the host "
+                "(check C11) may show only that the sandbox cannot reach itself.",
+                "Run the checks again with the host's address as the sandbox sees it, not a loopback "
+                "address, before relying on the host check (C11).")  # fmt: skip
+        admin = ("The tool asked the Witness what arrived over a connection that is not protected "
+                 "(the option --allow-remote-admin). Anyone on the way could read the secret it uses "
+                 "and change its answers, which can make an open sandbox look SEALED.",
+                 "Run the checks again with the Witness's admin address on this machine, "
+                 "without --allow-remote-admin, before relying on this result.")  # fmt: skip
+        drops = ("The Witness could not count the messages the computer threw away before it read "
+                 "them (this needs Linux and a Witness of this version). So a SEALED result for "
+                 "one-way messages (UDP) or a name lookup (DNS) does not rule out messages lost while "
+                 "the computer was busy.",
+                 "Run the checks again with a Witness of this version on Linux, which can count lost "
+                 "messages, before relying on the UDP and DNS results.")  # fmt: skip
+        other_step = ("Read the notice, put right the setting it describes, and Run the checks again "
+                      "before relying on this result.")  # fmt: skip
+        cases = {
+            "host door loopback": ([report.NOTICE_DOOR_LOOPBACK], door),
+            "remote admin": ([NOTICE_REMOTE_ADMIN], admin),
+            "datagram counts": ([NOTICE_SYSTEM_DROPS], drops),
+            "a notice this version does not know": (["Something odd happened."],
+                                                    ("The results file records this notice: Something "
+                                                     "odd happened.", other_step)),
+            "a hostile notice": ([HOSTILE[0]], (f"The results file records this notice: "
+                                                f"{html.escape(HOSTILE[0], quote=True)}", other_step)),
+            "a notice that is not text": ([5], ("A notice in this results file could not be read.",
+                                                other_step)),
+            "no list of notices": (MISSING, ("This results file has no readable list of notices, so "
+                                             "it does not show that no notice weakens this result.",
+                                             other_step)),
+            "a list that is not a list": ("none", ("This results file has no readable list of "
+                                                   "notices, so it does not show that no notice "
+                                                   "weakens this result.", other_step)),
+        }  # fmt: skip
+        for name, (notices, (words, step)) in cases.items():
+            with self.subTest(case=name):
+                results = make_full_results()
+                set_field(results, "notices", notices)
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "SEALED")
+                self.assertEqual(banner_text(page), f"4 of 4 checks found no way out. {OTHER_BANNER_LINE}")
+                box = plain_box(page)
+                self.assertIn("<p>Every check gave SEALED, but a notice recorded with this run weakens "
+                              f"that result:</p>\n<ul><li>{words}</li></ul><p>So this is not a good "
+                              "result.</p>", box)  # fmt: skip
+                self.assertNotIn("good result for", box)
+                self.assertIn(step, next_steps(page))
+                self.assertNotIn(report.NEXT_SEALED, page)
+                self.assert_safe_page(page)
+                self.assertNotIn(HOSTILE[0], page)
+        # Several notices: each said once, in the order recorded; the loopback one leads the banner.
+        both = render_html(make_full_results(notices=[NOTICE_SYSTEM_DROPS, report.NOTICE_LOOPBACK,
+                                                      NOTICE_SYSTEM_DROPS]))  # fmt: skip
+        self.assertEqual(plain_box(both).count("<li>"), 2)
+        self.assertLess(plain_box(both).index("could not count"), plain_box(both).index("loopback"))
+        self.assertTrue(banner_text(both).endswith(LOOPBACK_BANNER_LINE))
+        # A notice beside another result: said too, and the banner is as before.
+        for results, said in ((make_results(LEAK, notices=[report.NOTICE_LOOPBACK]), report.NEXT_LEAK),
+                              (make_results(NOT_PROVEN, notices=[report.NOTICE_LOOPBACK]),
+                               report.NEXT_NOT_PROVEN)):  # fmt: skip
+            with self.subTest(verdict=results["verdict"]):
+                page = render_html(results)
+                box = plain_box(page)
+                self.assertIn("<p>This run also recorded a notice:</p>\n<ul><li>The Witness address was "
+                              "a loopback address", box)  # fmt: skip
+                self.assertNotIn("But the Witness", banner_text(page))
+                self.assertEqual(next_steps(page), [said, LOOPBACK_STEP])
+        # A hazard as well: both are said, and nothing is called good.
+        found = with_hazards(hazard("b.example", "FOUND"))
+        found["notices"] = [report.NOTICE_LOOPBACK]
+        box = plain_box(render_html(found))
+        self.assertIn(LOOPBACK_BOX, box)
+        self.assertIn(report.HAZARD_IN_BOX, box)
+        self.assertNotIn("This is a good result", box)
+
+    def test_the_notice_texts_are_the_writers_own(self) -> None:
+        from shield.controller import Controller, ControllerConfig
+
+        with tempfile.TemporaryDirectory() as folder:
+            secret = Path(folder) / "admin.secret"
+            secret.write_text("a" * 32, encoding="utf-8")
+            config = ControllerConfig(witness_host="127.0.0.1", sandbox_exec=["x"],
+                                      allow_loopback=True, host_door_address="127.0.0.1",
+                                      allow_remote_admin=True, admin_url="http://192.0.2.9:9000",
+                                      admin_secret_file=secret)  # fmt: skip
+            notices = Controller(config).notices()
+        self.assertEqual(notices, [report.NOTICE_LOOPBACK,
+                                                        report.NOTICE_DOOR_LOOPBACK,
+                                                        NOTICE_REMOTE_ADMIN])  # fmt: skip
+        self.assertEqual(report.NOTICE_ROUNDED, watch.NOTICE_ROUNDED)
+        for notice in (report.NOTICE_LOOPBACK, report.NOTICE_DOOR_LOOPBACK, NOTICE_REMOTE_ADMIN,
+                       NOTICE_SYSTEM_DROPS, watch.NOTICE_ROUNDED):  # fmt: skip
+            self.assertIn(notice, report.NOTICE_MEANINGS)
+
+    def test_a_watch_with_a_notice_is_not_told_as_sealed_or_good(self) -> None:
+        results = watch_results()
+        results["gate"]["notices"] = [report.NOTICE_LOOPBACK]
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "NO ALARMS DURING THE WATCH")  # Unchanged.
+        self.assertEqual(banner_text(page), "It watched for 3 minutes 20 seconds, ran 2 heartbeats and "
+                         f"raised 0 alarms. {LOOPBACK_BANNER_LINE}")  # fmt: skip
+        box = plain_box(page)
+        self.assertIn("The first checks (the gate) gave SEALED, but a notice recorded with them "
+                      "weakens that result.", box)  # fmt: skip
+        self.assertNotIn("found the sandbox sealed", box)
+        self.assertIn("<p>Nothing was seen getting out during the watch, but a notice recorded with "
+                      "this watch weakens that:</p>\n<ul><li>The Witness address was a loopback "
+                      "address", box)  # fmt: skip
+        self.assertIn("<p>So this is not a good result.</p>", box)
+        self.assertNotIn("good result for what was watched", box)
+        self.assertIn(f"4 of 4 checks found no way out. {LOOPBACK_BANNER_LINE}",
+                      section(page, "Before the run: the gate"))  # fmt: skip
+        self.assertEqual(next_steps(page), [
+            "Do not treat this watch as clean yet, because of the notice above.",
+            LOOPBACK_STEP.replace("the checks", "the watch")])  # fmt: skip
+        # A notice the watch wrote on its own timeline counts too, and one in both is said once.
+        rounded = watch_results()
+        rounded["timeline"].insert(1, {"time": "2026-11-17T10:00:30.000Z", "kind": "note",
+                                       "text": watch.NOTICE_ROUNDED})  # fmt: skip
+        page = render_html(rounded)
+        self.assertIn("<li>Docker did not give the exact amount the sandbox sent, so the host watch "
+                      "used a rounded amount. A small amount of traffic could pass the host watch "
+                      "unseen.</li>", plain_box(page))  # fmt: skip
+        self.assertIn("found the sandbox sealed", plain_box(page))  # The gate itself had no notice.
+        self.assertTrue(banner_text(page).endswith("But a notice recorded with this watch weakens this "
+                                                   "result: see In short below."))  # fmt: skip
+        self.assertIn("Do not rely on the host watch alone to show that nothing else got out: a small "
+                      "amount of traffic could pass it unseen.", next_steps(page))  # fmt: skip
+        twice = watch_results()
+        twice["gate"]["notices"] = [NOTICE_REMOTE_ADMIN]
+        twice["timeline"].insert(1, {"time": "2026-11-17T10:00:00.000Z", "kind": "note",
+                                     "text": NOTICE_REMOTE_ADMIN})  # fmt: skip
+        self.assertEqual(plain_box(render_html(twice)).count("--allow-remote-admin"), 1)
+        # A note that is not a notice changes nothing.
+        event = watch_results()
+        event["timeline"].insert(1, {"time": "2026-11-17T10:00:30.000Z", "kind": "note",
+                                     "text": "The Witness answers again."})  # fmt: skip
+        self.assertIn("This is a good result for what was watched.", plain_box(render_html(event)))
+        # With an alarm, the notice is said beside it, and the banner is as before.
+        alarm = watch_results([watch_alert()])
+        alarm["gate"]["notices"] = [report.NOTICE_LOOPBACK]
+        page = render_html(alarm)
+        self.assertIn("<p>This watch also recorded a notice:</p>\n<ul><li>The Witness address was a "
+                      "loopback address", plain_box(page))  # fmt: skip
+        self.assertNotIn("But the Witness", banner_text(page))
+        self.assertEqual(next_steps(page), [report.NEXT_WATCH_ALARM,
+                                            LOOPBACK_STEP.replace("the checks", "the watch")])  # fmt: skip
+
+    def test_a_sealed_run_with_no_notice_says_what_it_says_today(self) -> None:
+        page = render_html(make_full_results())
+        self.assertEqual(banner_text(page), "4 of 4 checks found no way out.")
+        self.assertIn("<p>Nothing got out, and every check was shown to work. This is a good result for "
+                      "what was checked.</p>", plain_box(page))  # fmt: skip
+        self.assertNotIn("notice", plain_box(page))
+        self.assertEqual(next_steps(page), [report.NEXT_SEALED])
+        watched = render_html(watch_results())
+        self.assertEqual(banner_text(watched), "It watched for 3 minutes 20 seconds, ran 2 heartbeats "
+                         "and raised 0 alarms.")  # fmt: skip
+        box = plain_box(watched)
+        self.assertIn("The first checks (the gate) found the sandbox sealed.", box)
+        self.assertIn("Nothing was seen getting out during the watch. This is a good result for what "
+                      "was watched.", box)  # fmt: skip
+        self.assertNotIn("notice", box)
+        self.assertEqual(next_steps(watched), [report.NEXT_WATCH_CLEAR])
+        self.assertIn("<p>The gate gave <span class=\"ok\">SEALED</span>: 4 of 4 checks found no way "
+                      "out.</p>", section(watched, "Before the run: the gate"))  # fmt: skip
