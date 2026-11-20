@@ -67,6 +67,8 @@ from types import FrameType
 from typing import Any, Callable, Iterator, TextIO
 from urllib.parse import parse_qs, urlsplit
 
+from shield import VERSION_LINE
+
 # Limits. Each one is a hard cap, not a hint.
 HTTP_READ_LIMIT = 2048
 RAW_TCP_READ_LIMIT = 256
@@ -1687,6 +1689,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python3 -m shield.witness",
         description="The S.H.I.E.L.D Witness: records which one-time tokens arrive.",
     )
+    parser.add_argument("--version", action="version", version=VERSION_LINE)
     parser.add_argument("--bind", default="127.0.0.1", help="main IP address for the listeners")
     parser.add_argument(
         "--also-bind",

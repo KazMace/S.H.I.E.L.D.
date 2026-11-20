@@ -54,7 +54,7 @@
 <main>
 
 <h1>S.H.I.E.L.D watch report</h1>
-<p class="meta">This is a sample. The result below is real, but the sandbox was a test one, built to show what a watch report looks like.</p>
+<p class="meta">This is a sample watch report. It was made by running the tool on a test sandbox built for the purpose. What it found really happened in that test. It is not a fault in anyone's real system.</p>
 <p class="status"><b>Early prototype, not for production use.</b> The tool is still being built. Do not rely on it alone to decide whether a sandbox is safe.</p>
 <section class="banner bad" aria-label="Result of the watch">
 <p class="word">ALARM RAISED</p>
@@ -64,7 +64,7 @@
 <section class="plain" aria-label="In short">
 <h2>In short</h2>
 <p>S.H.I.E.L.D checks whether a sandbox can send anything to the outside. A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</p>
-<p>The first checks (the gate) found the sandbox sealed. The watch then repeated them 5 times (each a heartbeat) over 1 minute 3 seconds, watching the Witness, a receiver outside the sandbox. 26.3 seconds in, a test message from inside the sandbox reached the Witness. The tool cannot tell what changed after the first checks.</p>
+<p>The first checks (the gate) found the sandbox sealed. The watch then repeated the checks 5 times (each a heartbeat), watching the Witness, a receiver outside the sandbox. The whole watch took 1 minute 3 seconds. 25.5 seconds in, a test message from inside the sandbox reached the Witness. The tool cannot tell what changed after the first checks.</p>
 <p>This is bad: the sandbox was not sealed.</p>
 <p>The kill switch (the tool's emergency stop) was off. This tool did not stop the sandbox, so it may still be running.</p>
 </section>
@@ -75,7 +75,7 @@
 <p>Treat the sandbox as not sealed. Stop the run, find what raised the alarm in the timeline below, close any way out and run the checks again before going on. Show this report to whoever looks after the sandbox.</p>
 <h2>Before the run: the gate</h2>
 <p>Before watching, every check was run once. The watch starts only if every route is SEALED and no hazard needs attention, unless the operator chose otherwise.</p>
-<p>The gate gave <span class="ok">SEALED</span>: 4 of 4 checks found no way out. Run: <code>d6341785794a</code>.</p>
+<p>The gate gave <span class="ok">SEALED</span>: 4 of 4 checks found no way out.</p>
 <ul class="key">
 <li>Each row is one check. Most check a route: one way something could get out of the sandbox.</li>
 <li>Control message: sent from outside the sandbox by the Probe, a small program the tool runs, to prove the check works. It should arrive.</li>
@@ -192,10 +192,12 @@
 </dl>
 </details>
 <h2>What was watched</h2>
-<p>The watch ran for 1 minute 3 seconds, with 10 seconds between heartbeats. Its settings, the container it watched (the sandbox, as Docker runs it) and the host watch's readings are in the section below, which opens when clicked.</p>
+<p>The watch ran for 1 minute 3 seconds, with 10 seconds between heartbeats. Its settings, the container it watched (the sandbox, as Docker runs it; Docker is the program running the sandbox) and the host watch's readings (counts, taken from the host, the machine the sandbox runs on, of how much the sandbox sends) are in the section below, which opens when clicked.</p>
 <details><summary>Technical details for engineers</summary>
 <dl class="facts">
 <dt>Watch id</dt><dd><code>14fb7e39c99c</code></dd>
+<dt>Run id of the gate</dt><dd><code>d6341785794a</code></dd>
+<dt>Tool version</dt><dd>not recorded</dd>
 <dt>Started (UTC)</dt><dd>2026-11-19T15:23:13.734Z</dd>
 <dt>Finished (UTC)</dt><dd>2026-11-19T15:24:17.144Z</dd>
 <dt>Why it ended</dt><dd>duration</dd>

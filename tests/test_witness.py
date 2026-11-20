@@ -2074,6 +2074,17 @@ class HttpsTests(WitnessTestCase):
 
 
 class CommandLineTests(unittest.TestCase):
+    def test_the_version_flag(self) -> None:
+        # Decision D55: the tool's name and version, and no listener started.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(witness_module, "Witness") as made, \
+                self.assertRaises(SystemExit) as raised:  # fmt: skip
+            witness_module.main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertEqual(out.getvalue(), "S.H.I.E.L.D 0.1.0\n")
+        made.assert_not_called()
+
     def test_every_default_is_the_documented_one(self) -> None:
         args = witness_module._build_parser().parse_args([])
         self.assertEqual(

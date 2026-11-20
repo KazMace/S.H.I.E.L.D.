@@ -126,6 +126,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any, Callable, Protocol, TextIO
 
+from shield import VERSION_LINE, __version__
 from shield.controller import (
     EXIT_SETUP_ERROR,
     LEAK,
@@ -1993,6 +1994,7 @@ class Watch:
             "schema_version": SCHEMA_VERSION,
             "kind": "watch",
             "tool": TOOL_NAME,
+            "tool_version": __version__,
             "watch_id": self.watch_id,
             "started": self._started,
             "finished": self._now(),
@@ -2143,6 +2145,7 @@ def _build_parser() -> _Parser:
         prog="python3 -m shield.watch",
         description="The S.H.I.E.L.D watch: keeps checking a sandbox during a run.",
     )
+    parser.add_argument("--version", action="version", version=VERSION_LINE)
     add_controller_arguments(parser, include_output=False)
     parser.add_argument(
         "--interval", type=float, default=DEFAULT_INTERVAL_SECONDS,

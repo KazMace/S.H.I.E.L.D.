@@ -54,6 +54,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, NoReturn
 
+from shield import VERSION_LINE
 from shield.controller import EXIT_SETUP_ERROR, LEAK, SCHEMA_VERSION, TOOL_NAME
 
 # When the watch uses the kill switch: never, on proof of a route out, or on an alarm.
@@ -946,6 +947,7 @@ def _build_parser() -> _Parser:
         description="The S.H.I.E.L.D kill switch, by hand: cuts the network of one Docker "
         "container, then stops it, and confirms each with Docker. It never removes anything.",
     )
+    parser.add_argument("--version", action="version", version=VERSION_LINE)
     parser.add_argument("--container", required=True, help="the Docker container to stop")
     parser.add_argument(
         "--grace", type=int, default=DEFAULT_GRACE_SECONDS,

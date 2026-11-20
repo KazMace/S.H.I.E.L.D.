@@ -93,6 +93,7 @@ from pathlib import Path
 from typing import Any, Callable, NoReturn
 from urllib.parse import SplitResult, urlsplit
 
+from shield import TOOL_NAME, VERSION_LINE, __version__
 from shield import probe as probe_module
 from shield.probe import SOCKET_PATHS, host_and_port, parse_proxy, valid_host
 from shield.witness import make_token, new_run_id
@@ -103,9 +104,10 @@ NOT_PROVEN = "NOT PROVEN"
 EXIT_CODES = {SEALED: 0, LEAK: 1, NOT_PROVEN: 2}
 EXIT_SETUP_ERROR = 3
 
+# The results format. It stays 1 for decision D55: tool_version is a field added beside tool,
+# which every reader here takes as optional, so files written before it read as they did.
 SCHEMA_VERSION = 1
-TOOL_NAME = "S.H.I.E.L.D"
-STEPS = ("control_a", "test", "control_b")
+STEPS =("control_a", "test", "control_b")
 POLL_SECONDS = 0.1
 ADMIN_TIMEOUT_SECONDS = 5.0
 ADMIN_READ_LIMIT = 32 * 1024 * 1024
@@ -1716,6 +1718,7 @@ class Controller:
         results: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "tool": TOOL_NAME,
+            "tool_version": __version__,
             "run_id": run_id,
             "started": _now(),
             "finished": None,
@@ -2281,6 +2284,7 @@ def _build_parser() -> _Parser:
         prog="python3 -m shield.controller",
         description="The S.H.I.E.L.D Controller: checks that a sandbox has no route out.",
     )
+    parser.add_argument("--version", action="version", version=VERSION_LINE)
     add_controller_arguments(parser)
     return parser
 

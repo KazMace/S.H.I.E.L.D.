@@ -34,6 +34,14 @@ in closed <details> elements, never removed; and a list near the end explains
 the words the page uses. Everything said in plain words is fixed text, or a
 count, or text from the results file escaped like any other.
 
+The fixes to proof-list row SHD-288 (the second D54 blind check) keep every
+sentence to what the file records: the kill switch section follows the
+record's own word for each stage; a missing kill switch record is said as
+missing, either way; a heartbeat's LEAK results are said to come before the
+network cut only from the arrival times recorded; the first alarm is timed by
+its arrival when that is recorded; and a NOT PROVEN row says why it proves
+nothing. Decision D55 adds the tool version, shown with the technical details.
+
 Run it with: python3 -m shield.report RESULTS.json [--output FILE.html]
 
 Exit codes: 0 the report was written, 3 the file could not be read, is not a
@@ -56,6 +64,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
+from shield import VERSION_LINE
 from shield.controller import (
     EXIT_SETUP_ERROR,
     FOUND,
@@ -264,6 +273,26 @@ def _text(value: Any) -> str | None:
     if isinstance(value, float):
         return f"{value:g}"
     return None
+
+
+TOOL_VERSION_KEY = "tool_version"
+# The tool version as a results file records it (decision D55): a short plain string. Anything
+# else is read as no version, as other fields of the wrong type are read as not recorded.
+TOOL_VERSION_FORM = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}")
+
+
+def tool_version(results: Any) -> str | None:
+    """The tool version a results file records, or None when it records none that can be read."""
+    value = _dict(results).get(TOOL_VERSION_KEY)
+    if isinstance(value, str) and TOOL_VERSION_FORM.fullmatch(value):
+        return value
+    return None
+
+
+def version_words(results: Any) -> str:
+    """The tool version for the page, escaped, or "not recorded" (D55)."""
+    version = tool_version(results)
+    return NOT_RECORDED if version is None else escape(version)
 
 
 def _say(value: Any) -> str:
@@ -770,8 +799,66 @@ TEST_PLAIN = {
 }
 TEST_SEALED_PLAIN = {"Did not arrive": "Nothing got out", "None found": "None can be seen"}
 # On a row that is not SEALED, what "did not arrive" or "none found" literally shows.
-TEST_UNPROVEN_WORDS = "this check did not work, so that proves nothing"
 TEST_LEAK_WORDS = "the check found a way out for another reason: see what it means"
+# On a NOT PROVEN row, why a test that did not arrive proves nothing, from what the file records.
+# "The check did not work" is said only where a control did not arrive or the root folder could
+# not be examined; every other reason is said as it is recorded (SHD-288 fixes, A7).
+UNPROVEN_END = "so that proves nothing"
+WHY_NOT_ASKABLE = "the Witness could not be asked what arrived"
+WHY_NO_CONTROL = "the check did not work (a control message did not arrive)"
+WHY_UNRECOGNISED = "something the run did not recognise reached the Witness during the test"
+WHY_NOT_SENT = "the tool has no proof the test was sent"
+WHY_TROUBLE = "the Witness had trouble"
+WHY_OLDER = "this results file is of an older format"
+WHY_UNKNOWN_WORD = "the results file gives this check no result this report recognises"
+WHY_NOT_SHOWN = "this check was not shown to work"
+WHY_SOCKETS_NOT_RUN = "the tool has no proof the check ran inside the sandbox"
+WHY_ROOT = "the check did not work (the root folder could not be examined)"
+WHY_PATHS = "some of the paths it looks at could not be examined"
+
+
+def _witness_had_trouble(data: dict[str, Any]) -> bool:
+    """The file records Witness trouble or errors for this check: a list there and not empty."""
+    return bool(_list(data.get("witness_errors")) or _list(data.get("witness_trouble")))
+
+
+def unproven_why(check: Any) -> str:
+    """Why a NOT PROVEN row's missing test arrival proves nothing, in plain words (A7).
+
+    The first reason the file records, in the order the Controller decides (decide), then the
+    doubts this report adds. Each is a fact the file records, so whichever is said is true.
+    """
+    data = _dict(check)
+    evidence = _dict(data.get("evidence"))
+    if _is_sockets(data):
+        errors = evidence.get("errors")
+        if evidence.get("probe_ran") is not True:
+            return WHY_SOCKETS_NOT_RUN
+        if evidence.get("control_ok") is False:
+            return WHY_ROOT
+        if type(errors) is int and errors > 0:
+            return WHY_PATHS
+        if _witness_had_trouble(data):
+            return WHY_TROUBLE
+    else:
+        if evidence.get("witness_askable") is False:
+            return WHY_NOT_ASKABLE
+        if evidence.get("control_a_arrived") is False or evidence.get("control_b_arrived") is False:
+            return WHY_NO_CONTROL
+        if evidence.get("unrecognised_arrival") is True or _list(data.get("unrecognised_arrivals")):
+            return WHY_UNRECOGNISED
+        if evidence.get("probe_ran") is False:
+            return WHY_NOT_SENT
+        if evidence.get("witness_trouble") is True or _witness_had_trouble(data):
+            return WHY_TROUBLE
+        if _lacks_control_fields(data):
+            return WHY_OLDER
+        sends = data.get("sends")
+        if not isinstance(sends, dict) or not isinstance(sends.get("test"), dict):
+            return WHY_NOT_SENT
+    if not check_verdict(data)[1]:
+        return WHY_UNKNOWN_WORD
+    return WHY_NOT_SHOWN
 
 
 def _with_plain(plain: dict[str, str], technical: str) -> str:
@@ -790,12 +877,17 @@ def control_cell(technical: str, word: str) -> str:
     return _with_plain(plain, technical)
 
 
-def test_cell(technical: str, word: str) -> str:
-    """The Test column for a row shown as `word`. Only a SEALED row says nothing got out (D54)."""
+def test_cell(technical: str, word: str, check: Any = None) -> str:
+    """The Test column for a row shown as `word`. Only a SEALED row says nothing got out (D54).
+
+    On a NOT PROVEN row a test that did not arrive proves nothing, and the cell says why, from
+    what the file records for `check` (A7)."""
     if word == SEALED:
         return _with_plain({**TEST_PLAIN, **TEST_SEALED_PLAIN}, technical)
     if technical in TEST_SEALED_PLAIN:
-        return f"{technical}, but {TEST_LEAK_WORDS if word == LEAK else TEST_UNPROVEN_WORDS}"
+        if word == LEAK:
+            return f"{technical}, but {TEST_LEAK_WORDS}"
+        return f"{technical}, but {unproven_why(check)}, {UNPROVEN_END}"
     return _with_plain(TEST_PLAIN, technical)
 
 
@@ -1286,7 +1378,7 @@ def _table(checks: list[Any]) -> str:
             meaning += f'<br><small>Note: {_say(data.get("note"))}</small>'
         rows.append(
             f"<tr><td>{label}</td><td>{control_cell(control_text, word)}</td>"
-            f"<td>{test_cell(test_text, word)}</td><td>{result}</td>"
+            f"<td>{test_cell(test_text, word, check)}</td><td>{result}</td>"
             f"<td>{meaning}</td></tr>\n"
         )
     if not rows:
@@ -1334,6 +1426,7 @@ def _tested(results: dict[str, Any]) -> str:
     settings = _dict(results.get("settings"))
     rows = [
         ("Run id", f'<code>{_say(results.get("run_id"))}</code>'),
+        ("Tool version", version_words(results)),
         ("Started (UTC)", _say(results.get("started"))),
         ("Finished (UTC)", _say(results.get("finished"))),
         ("Witness address", _say(settings.get("witness_host"))),
@@ -2124,12 +2217,18 @@ def _kill_used(results: dict[str, Any]) -> bool:
     return state not in (KILL_ABSENT, KILL_OFF)
 
 
+# Docker, where a page where the kill switch acted first names it: the banner (SHD-288 fixes, A9).
+DOCKER_BANNER = "Docker, the program running the sandbox,"
+# Said when the file does not record what the kill switch did: neither way is claimed (A3).
+CANNOT_SAY_STOPPED = "this report cannot say whether the sandbox was stopped"
+
+
 def kill_sentence(kill: KillAssessment, results: dict[str, Any]) -> str:
     """One plain sentence on the kill switch, for the banner. Built from numbers and fixed words."""
     after = "after it was triggered by hand" if kill.by_hand else "after the alarm"
     if kill.state == KILL_STOPPED and kill.seconds_to_stop is not None:
         sentence = (f"The kill switch stopped the sandbox {kill.seconds_to_stop:.1f} seconds "
-                    f"{after}. Docker confirmed it.")  # fmt: skip
+                    f"{after}. {DOCKER_BANNER} confirmed it.")  # fmt: skip
         cut = _cut_words(results)
         if cut is None and kill.seconds_to_cut is not None:
             sentence += f" Its network was cut {kill.seconds_to_cut:.1f} seconds {after}."
@@ -2137,21 +2236,19 @@ def kill_sentence(kill: KillAssessment, results: dict[str, Any]) -> str:
             sentence += f" {cut}"
         return sentence
     if kill.state == KILL_FAILED:
-        return ("The kill switch FAILED to stop the sandbox: Docker says the container is still "
-                "running, or it started again.")  # fmt: skip
+        return (f"The kill switch FAILED to stop the sandbox: {DOCKER_BANNER} says the sandbox is "
+                "still running, or that it started again.")  # fmt: skip
     if kill.state == KILL_NOT_CONFIRMED:
-        return ("The stop of the sandbox was NOT CONFIRMED: Docker did not confirm that the "
-                "container is stopped.")  # fmt: skip
+        return (f"The stop of the sandbox was NOT CONFIRMED: {DOCKER_BANNER} did not confirm that "
+                "the sandbox is stopped.")  # fmt: skip
     if kill.state == KILL_OFF:
         return "Kill switch: off. The watch did not try to stop the sandbox."
     if kill.state == KILL_ARMED:
         mode = _say(_dict(results.get("kill")).get("mode"))
         return f"Kill switch: on ({mode}). It was not triggered."
     if kill.state == KILL_UNREADABLE:
-        return ("Kill switch: its record could not be read, so nothing here shows that the "
-                "sandbox was stopped.")  # fmt: skip
-    return ("Kill switch: not recorded in this results file, so nothing here shows that the "
-            "sandbox was stopped.")  # fmt: skip
+        return f"Kill switch: its record could not be read, so {CANNOT_SAY_STOPPED}."
+    return f"Kill switch: not recorded in this results file, so {CANNOT_SAY_STOPPED}."
 
 
 def _cut_words(results: dict[str, Any]) -> str | None:
@@ -2342,13 +2439,20 @@ def watch_sentence(assessment: WatchAssessment, results: dict[str, Any]) -> str:
         warnings = assessment.warnings
         sentence += f" It gave {warnings} {_noun(warnings, 'warning', 'warnings')}."
     if _host_noted_traffic(results):
-        sentence += " " + HOST_NOTED_SENTENCE
+        # The first place the page names the host watch, so it is explained here (A9).
+        sentence += f" {HOST_NOTED_SENTENCE} {HOST_EXPLAINED}"
     return sentence
 
 
 HOST_NOTED_SENTENCE = (
     "The host watch noted outbound traffic outside the checks; it was set to report, not to alarm."
 )
+# The host and the host watch in plain words, said once on a watch page, where they are first met
+# (SHD-288 fixes, A9). HOST_MEANS is how the page says what the host is, wherever it says it.
+HOST_MEANS = "the machine the sandbox runs on"
+HOST_EXPLAINED = f"The host is {HOST_MEANS}; the host watch counts from there how much the sandbox sends."
+# Docker in plain words. A control-socket check explains it as an example ("such as Docker").
+DOCKER_MEANS = ("the program running the sandbox", "such as Docker")
 
 
 def _host_noted_traffic(results: dict[str, Any]) -> bool:
@@ -2402,8 +2506,8 @@ def _gate_section(gate: Any) -> str:
         "<h2>Before the run: the gate</h2>\n"
         "<p>Before watching, every check was run once. The watch starts only if every "
         "route is SEALED and no hazard needs attention, unless the operator chose otherwise.</p>\n"
-        f"<p>The gate gave {_verdict_span(word)}: {banner_sentence(gate_assessment)} "
-        f"Run: <code>{_say(gate.get('run_id'))}</code>.</p>\n"
+        # The gate's run id is with the technical details, in What was watched (A9).
+        f"<p>The gate gave {_verdict_span(word)}: {banner_sentence(gate_assessment)}</p>\n"
         + _hazard_box(assess_hazards(gate))
         + _key(any(_is_sockets(check) for check in _list(gate.get("checks"))))
         + _table(_list(gate.get("checks")))
@@ -2492,14 +2596,50 @@ FIRST_ALARM_WORDS = {
     "heartbeat-leak": "a heartbeat found a way out",
     "control-stray": "a copy of a control message got through, which shows a way out",
 }
+# For the kinds that are an arrival at the Witness, when the file does not record that arrival:
+# the time is when the alarm was raised, and the words say so (SHD-288 fixes, A5).
+RAISED_ALARM_WORDS = {
+    "test-token": "the watch raised an alarm: a test message from inside the sandbox had reached "
+    "the Witness",
+    "control-stray": "the watch raised an alarm: a copy of a control message had got through, "
+    "which shows a way out",
+}
 
 
-def _first_alarm(results: dict[str, Any]) -> dict[str, Any] | None:
-    """The earliest alarm on the timeline whose time can be read, or None."""
-    alarms = [_dict(e) for e in _list(results.get("timeline"))
+def _first_alarm(results: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    """The earliest alarm on the timeline whose time can be read, with its place there, or None."""
+    alarms = [(index, _dict(e)) for index, e in enumerate(_list(results.get("timeline")))
               if _dict(e).get("kind") == "alert" and _dict(e).get("severity") == "alarm"
               and _moment(_dict(e).get("time")) is not None]  # fmt: skip
-    return min(alarms, key=lambda e: _moment(e.get("time"))) if alarms else None
+    return min(alarms, key=lambda pair: _moment(pair[1].get("time"))) if alarms else None
+
+
+def _first_alarm_sentence(results: dict[str, Any]) -> str | None:
+    """When the first alarm came and what it was, in one sentence, or None if its time cannot be
+    said. For an arrival at the Witness, the time is that of the arrival when the file records it
+    (its timeline line paired with its alert, alert_sources), else when the alarm was raised (A5)."""
+    found = _first_alarm(results)
+    if found is None:
+        return None
+    index, first = found
+    started, kind = results.get("started"), str(first.get("alert_kind"))
+    when = _plain_since(started, first.get("time"))
+    what = FIRST_ALARM_WORDS.get(kind)
+    if kind in RAISED_ALARM_WORDS:
+        source = alert_sources(results).get(index)
+        arrived = _dict(_dict(source).get("details")).get("arrived")
+        at_arrival = _plain_since(started, arrived)
+        if source is not None and at_arrival.endswith(" after the start"):
+            when = at_arrival
+        else:
+            what = RAISED_ALARM_WORDS[kind]
+    if what is None:
+        what = f"the first alarm was raised: {_say(first.get('message'))}"
+    if when == NOT_RECORDED:
+        return None
+    sentence = f"{when.replace(' after the start', ' in').capitalize()}, {what}"
+    # The message is the file's own, and may end a sentence already: one full stop, never two (A6).
+    return sentence if sentence.endswith((".", "!", "?")) else sentence + "."
 
 
 def _story(assessment: WatchAssessment, results: dict[str, Any], late: set[Any]) -> list[str]:
@@ -2514,16 +2654,18 @@ def _story(assessment: WatchAssessment, results: dict[str, Any], late: set[Any])
                  f"({BANNER_WORDS[assess(gate).verdict]})."]  # fmt: skip
     else:
         story = ["The first checks (the gate) are not recorded."]
-    story.append(f"The watch then repeated them {beats} {_noun(beats, 'time', 'times')} (each a "
-                 f"heartbeat) {_duration_words(results).replace('for ', 'over ', 1)}, watching "
-                 f"{WITNESS_WORDS}.")  # fmt: skip
-    first = _first_alarm(results)
+    story.append(f"The watch then repeated the checks {beats} {_noun(beats, 'time', 'times')} "
+                 f"(each a heartbeat), watching {WITNESS_WORDS}.")  # fmt: skip
+    # The start and finish of the watch include the first checks, so the time is said of the
+    # whole watch, never of the heartbeats alone (A8).
+    duration = _duration_words(results)
+    if duration.startswith("for a time that is not recorded"):
+        story.append("How long the whole watch took is not recorded.")
+    else:
+        story.append(f"The whole watch took {duration.removeprefix('for ')}.")
+    first = _first_alarm_sentence(results)
     if first is not None:
-        when = _plain_since(results.get("started"), first.get("time"))
-        what = FIRST_ALARM_WORDS.get(str(first.get("alert_kind")),
-                                     f"the first alarm was raised: {_say(first.get('message'))}")  # fmt: skip
-        if when != NOT_RECORDED:
-            story.append(f"{when.replace(' after the start', ' in').capitalize()}, {what}.")
+        story.append(first)
     changed = any(_dict(e).get("kind") == "heartbeat" and _dict(e).get("verdict") == LEAK
                   for e in _list(results.get("timeline")))  # fmt: skip
     changed = changed or any(_dict(a).get("kind") == "test-token" for a in _list(results.get("alerts")))
@@ -2535,7 +2677,8 @@ def _story(assessment: WatchAssessment, results: dict[str, Any], late: set[Any])
 def watch_box(assessment: WatchAssessment, results: dict[str, Any], late: set[Any] | None = None) -> str:
     """The plain summary box of a watch report (D54): what the tool and a sandbox are, then the
     watch told in order, what it found, whether that is good or bad, and what the kill switch
-    did. The gate, a heartbeat, the Witness, the kill switch and Docker are each explained here."""
+    did. The gate, a heartbeat, the Witness and the kill switch are each explained here; Docker is
+    explained in the banner above, where a page where the kill switch acted first names it."""
     late = late or set()
     parts = [f"{TOOL_SENTENCE} {SANDBOX_SENTENCE}", " ".join(_story(assessment, results, late))]
     state, alarms, warnings = assessment.state, assessment.alarms, assessment.warnings
@@ -2598,12 +2741,12 @@ def _grouped_words(results: dict[str, Any], assessment: WatchAssessment) -> str:
 
 
 KILL_SWITCH_WORDS = "The kill switch (the tool's emergency stop)"
-DOCKER_WORDS = "Docker, the program running the sandbox,"
 
 
 def _kill_box_words(kill: KillAssessment, state: str, results: dict[str, Any] | None = None) -> str:
     """What the kill switch did, for the summary box, from the kill assessment and the record's
-    own word for the network cut (D54)."""
+    own word for the network cut (D54). Docker is explained in the banner, which comes first
+    on every page where the kill switch acted (A9)."""
     data = _dict(results)
     after = "after it was triggered by hand" if kill.by_hand else "after the alarm"
     if kill.state == KILL_STOPPED and kill.seconds_to_stop is not None:
@@ -2614,12 +2757,12 @@ def _kill_box_words(kill: KillAssessment, state: str, results: dict[str, Any] | 
                    f"stopped it {kill.seconds_to_stop:.1f} seconds {after}.")  # fmt: skip
         else:
             did = f"then {stopped}. {cut or ''}".strip()
-        return f"{KILL_SWITCH_WORDS} {did} {DOCKER_WORDS} confirmed the stop."
+        return f"{KILL_SWITCH_WORDS} {did} Docker confirmed the stop."
     if kill.state == KILL_FAILED:
         return f"{KILL_SWITCH_WORDS} could not stop the sandbox. Treat it as still running."
     if kill.state == KILL_NOT_CONFIRMED:
-        return (f"{KILL_SWITCH_WORDS} acted, but {DOCKER_WORDS} did not confirm that the sandbox "
-                "stopped. Treat it as still running.")  # fmt: skip
+        return (f"{KILL_SWITCH_WORDS} acted, but Docker did not confirm that the sandbox stopped. "
+                "Treat it as still running.")  # fmt: skip
     if state != WATCH_ALARM:
         return ""
     not_stopped = "This tool did not stop the sandbox, so it may still be running."
@@ -2627,17 +2770,33 @@ def _kill_box_words(kill: KillAssessment, state: str, results: dict[str, Any] | 
         return f"{KILL_SWITCH_WORDS} was off. {not_stopped}"
     if kill.state == KILL_ARMED:
         return f"{KILL_SWITCH_WORDS} was on, and the record says it was not set off. {not_stopped}"
-    return f"Nothing here shows that the sandbox was stopped. {not_stopped}"
+    # No record, or one that cannot be read: the timeline may show a stop, so neither way is
+    # said (A3).
+    if kill.state == KILL_UNREADABLE:
+        return (f"The record of the kill switch (the tool's emergency stop) could not be read, so "
+                f"{CANNOT_SAY_STOPPED}.")  # fmt: skip
+    return (f"This results file does not record what the kill switch (the tool's emergency stop) "
+            f"did, so {CANNOT_SAY_STOPPED}.")  # fmt: skip
 
 
 def _late_box_words(results: dict[str, Any], late: set[Any]) -> str:
-    """One line for the box when a heartbeat was under way at the stop (D54)."""
-    leaks = any(_beat_counts(e)[0] for e in _late_beats(results, late))
-    if leaks:
-        return ("Later LEAK lines come from a heartbeat already running at the stop; they are not "
-                "new leaks.")  # fmt: skip
-    return ("Later warnings come from a heartbeat already running at the stop; they do not show "
-            "that the stop failed.")  # fmt: skip
+    """One line for the box when a heartbeat was under way at the stop (D54). What it says of the
+    LEAK lines follows their recorded arrival times, as the note above the timeline does (A4)."""
+    beats = _late_beats(results, late)
+    if not any(_beat_counts(e)[0] for e in beats):
+        return ("Later warnings come from a heartbeat already running at the stop; they do not show "
+                "that the stop failed.")  # fmt: skip
+    cut = _cut_moment(results)[1]
+    timed = [late_leak_times(results, event) for event in beats]
+    before, after, unknown = (sum(t[i] for t in timed) for i in range(3))
+    if after:
+        return (f"By the times recorded, at least one test message behind the later LEAK lines "
+                f"arrived after the {cut}. That needs looking into.")  # fmt: skip
+    if before and not unknown:
+        return (f"Later LEAK lines are not new leaks: by the times recorded, their test messages "
+                f"arrived before the {cut}.")  # fmt: skip
+    return ("Later LEAK lines come from a heartbeat that had started before the stop; the file does "
+            f"not show whether all of their test messages arrived before the {cut}.")  # fmt: skip
 
 
 def watch_next_steps(assessment: WatchAssessment) -> list[str]:
@@ -2670,18 +2829,105 @@ def _late_beats(results: dict[str, Any], late: set[Any]) -> list[dict[str, Any]]
             if _dict(e).get("kind") == "heartbeat" and _dict(e).get("number") in late]  # fmt: skip
 
 
+# The alerts that record when a message of one check reached the Witness: a test token, or a
+# copy of a control message that the host did not send. Each names its run, its check's label and
+# the Witness's time of arrival (shield/watch.py, _classify and _say_control).
+ARRIVAL_ALERT_KINDS = ("test-token", "control-stray")
+
+
+def _stop_moment(results: dict[str, Any]) -> datetime | None:
+    """The time of the kill switch's confirmed stop: the record's own, or else the last confirmed
+    stop step in the timeline. None if neither can be read."""
+    stop = _moment(_dict(results.get("kill")).get("stop_confirmed_at"))
+    if stop is None:
+        steps = [_dict(e) for e in _list(results.get("timeline")) if _dict(e).get("kind") == "kill"
+                 and _dict(e).get("step") == "stage2" and _dict(e).get("result") == "confirmed"]  # fmt: skip
+        stop = _moment(steps[-1].get("time")) if steps else None
+    return stop
+
+
+def _cut_moment(results: dict[str, Any]) -> tuple[datetime | None, str]:
+    """(the recorded time arrivals are compared with, what it is in words). The network cut when
+    the record gives it as confirmed, else the confirmed stop (A4)."""
+    record = _dict(results.get("kill"))
+    if record.get("network_cut") == "confirmed":
+        return _moment(record.get("network_cut_at")), "network was cut"
+    return _stop_moment(results), "sandbox was stopped"
+
+
+def late_leak_times(results: dict[str, Any], event: dict[str, Any]) -> tuple[int, int, int]:
+    """For the LEAK checks of one heartbeat under way at the stop: (how many reached the Witness
+    before the cut, how many after it, how many the file does not time), by the times recorded (A4).
+
+    A check counts as before only when every arrival of it is recorded and each is before the cut:
+    the alerts list is not cut, and each alert of its run and check stands for one arrival. One
+    arrival recorded after the cut makes it after. Anything else is not timed.
+    """
+    cut, _words = _cut_moment(results)
+    alerts = results.get("alerts")
+    whole = isinstance(alerts, list) and _count(results.get("alerts_not_listed")) == 0
+    run = event.get("run_id")
+    before = after = unknown = 0
+    for check in _list(event.get("checks")):
+        if _beat_doubted(check) or check_verdict(check)[0] != LEAK:
+            continue
+        label = _dict(check).get("label")
+        matched = [_dict(alert) for alert in _list(alerts)
+                   if _dict(alert).get("kind") in ARRIVAL_ALERT_KINDS
+                   and _dict(_dict(alert).get("details")).get("run") == run
+                   and _dict(_dict(alert).get("details")).get("check") == label]  # fmt: skip
+        times = [_moment(_dict(alert.get("details")).get("arrived")) for alert in matched]
+        if cut is None or not isinstance(run, str) or not run or not isinstance(label, str):
+            unknown += 1
+        elif any(moment is not None and moment > cut for moment in times):
+            after += 1
+        elif whole and matched and all(_count(alert.get("count")) == 1 for alert in matched) and all(
+            moment is not None and moment < cut for moment in times
+        ):
+            before += 1
+        else:
+            unknown += 1
+    return before, after, unknown
+
+
+def _behind(count: int, total: int) -> str:
+    """The test messages behind `count` of `total` LEAK results, in words."""
+    if total == 1:
+        return "the test message behind it"
+    if count == total:
+        return "the test messages behind all of them"
+    return f"the test {_noun(count, 'message', 'messages')} behind {count} of them"
+
+
 def late_sentence(results: dict[str, Any], late: set[Any]) -> str:
     """What a heartbeat under way at the stop means, from what it found (D54). Its LEAK results
-    are real findings, made before the network was cut (or, if the cut was not confirmed, before
-    the stop); its checks that could not be completed are what a stop part-way through gives."""
-    cut = "network was cut" if _cut_words(results) is None else "sandbox was stopped"
+    are real findings. Whether they reached the Witness before the network was cut (or, if the cut
+    was not confirmed, before the stop) is said only from the arrival times the file records (A4).
+    Its checks that could not be completed are what a stop part-way through gives."""
+    cut = _cut_moment(results)[1]
     parts = []
     for event in _late_beats(results, late):
         leaks, unproven, _total = _beat_counts(event)
         text = f"Heartbeat {_say(event.get('number'))} was already under way when the sandbox was stopped."
         if leaks:
-            text += (f" Its LEAK results are real: they come from checks made before the {cut}, and "
-                     "are not new leaks after the stop.")  # fmt: skip
+            before, after, unknown = late_leak_times(results, event)
+            text += f" Its LEAK {'result is' if leaks == 1 else 'results are'} real."
+            if after:
+                text += (f" By the times recorded, {_behind(after, leaks)} reached the Witness after "
+                         f"the {cut}. That needs looking into.")  # fmt: skip
+            if before:
+                those = "that is not a new leak" if before == 1 else "those are not new leaks"
+                text += (f" By the times recorded, {_behind(before, leaks)} reached the Witness "
+                         f"before the {cut}, so {those} after the stop.")  # fmt: skip
+            if unknown:
+                if unknown == leaks:
+                    which = "its test message" if leaks == 1 else "their test messages"
+                elif unknown == 1:
+                    which = "the test message behind the other one"
+                else:
+                    which = f"the test messages behind the other {unknown}"
+                text += (f" The file does not record when {which} reached the Witness, so this page "
+                         "can say only that the heartbeat had started before the stop.")  # fmt: skip
         if unproven:
             text += (" Its results that say a check could not be completed, and the warnings that "
                      "the watch itself may be failing, are expected when the sandbox is stopped "
@@ -2703,11 +2949,7 @@ def late_heartbeats(results: dict[str, Any], kill: KillAssessment) -> set[Any]:
     if kill.state != KILL_STOPPED:
         return set()
     timeline = _list(results.get("timeline"))
-    stop = _moment(_dict(results.get("kill")).get("stop_confirmed_at"))
-    if stop is None:
-        steps = [_dict(e) for e in timeline if _dict(e).get("kind") == "kill"
-                 and _dict(e).get("step") == "stage2" and _dict(e).get("result") == "confirmed"]  # fmt: skip
-        stop = _moment(steps[-1].get("time")) if steps else None
+    stop = _stop_moment(results)
     if stop is None:
         return set()
     late = set()
@@ -2847,8 +3089,25 @@ def _late_lines(timeline: list[Any], late: set[Any], sources: dict[int, dict[str
     return lines
 
 
+DOCKER_NOTE = "Docker is the program running the sandbox."
+
+
+def unexplained(before: str, part: str) -> tuple[bool, bool]:
+    """(host, Docker): whether the words of `part` name each while the page so far, `before`, has
+    not said what it is. So each is explained once, where a reader first meets it (A9)."""
+    # Only what a reader sees counts as said: a closed section explains nothing until it is opened.
+    seen = page_text(re.sub(r"<details>.*?</details>", " ", before, flags=re.S))
+    shown = page_text(part)
+    host = re.search(r"(?i)\bhost\b", shown) is not None and HOST_MEANS not in seen
+    docker = re.search(r"\bDocker\b", shown) is not None and not any(
+        means in seen for means in DOCKER_MEANS)  # fmt: skip
+    return host, docker
+
+
 def _timeline_section(results: dict[str, Any], late: set[Any] | None = None,
-                      grouped: str = "") -> str:  # fmt: skip
+                      grouped: str = "", before: str = "") -> str:  # fmt: skip
+    """The timeline. `before` is the page above it: a line that names the host or Docker before
+    the page has said what they are gets a short line above the table that does (A9)."""
     timeline = results.get("timeline")
     if not isinstance(timeline, list) or not timeline:
         return "<h2>During the run</h2>\n<p>No events are recorded in the results file.</p>\n"
@@ -2876,6 +3135,9 @@ def _timeline_section(results: dict[str, Any], late: set[Any] | None = None,
     )
     note = (f'<p class="notice">{late_sentence(results, late or set())} Their lines are marked '
             "below.</p>\n" if marks else "")  # fmt: skip
+    host, docker = unexplained(before, "".join(rows))
+    note += f"<p>{HOST_EXPLAINED}</p>\n" if host else ""
+    note += f"<p>{DOCKER_NOTE}</p>\n" if docker else ""
     if any(_dict(e).get("kind") == "kill" for e in timeline):
         note += ("<p>The kill switch lines name the container: that is the sandbox, as Docker runs "
                  "it.</p>\n")  # fmt: skip
@@ -3018,23 +3280,85 @@ def _kill_answer(entry: dict[str, Any]) -> str:
     return "; ".join(pairs) if pairs else "empty"
 
 
+# The kill section's opening for a stop Docker confirmed, by the record's own word for the
+# network cut. Only a confirmed cut is said to have happened (SHD-288 fixes, A1).
+STOPPED_AFTER_CUT = {
+    "confirmed": "The kill switch cut the container's network, then stopped it.",
+    "failed": "The kill switch tried to cut the container's network, but the record gives the "
+    "network cut as FAILED. It then stopped the container.",
+    "not confirmed": "The record gives the network cut as NOT CONFIRMED, so it is not known "
+    "whether the container's network was cut. The kill switch then stopped the container.",
+    "not possible": "The record gives the network cut as not possible: the container's network "
+    "is of a kind that cannot be cut. The kill switch then stopped the container.",
+    "not needed": "The record gives the network cut as not needed: Docker showed no network to "
+    "cut. The kill switch then stopped the container.",
+}
+STOPPED_NO_CUT_WORD = (
+    "The record does not say whether the container's network was cut. The kill switch stopped "
+    "the container."
+)
+STOPPED_UNKNOWN_CUT = (
+    "The record gives the network cut as {word}, a word this report does not recognise, so it is "
+    "not known whether the container's network was cut. The kill switch then stopped the "
+    "container."
+)
+STOPPED_METHOD = (
+    "Each stage counts only when Docker confirmed it, never from a command's exit code alone. The "
+    "container, its networks and its files were kept as evidence."
+)
+# The kill section's "Network cut" row, by the record's own word. A time is given only for a
+# confirmed cut, so a cut that failed or was not confirmed is never shown as done (A1).
+CUT_ROW = {
+    "confirmed": "confirmed",
+    "failed": '<span class="bad">FAILED</span>: Docker still showed a network attached',
+    "not confirmed": '<span class="bad">NOT CONFIRMED</span>: it is not known whether the '
+    "network was cut",
+    "not possible": "not possible: the container's network is of a kind that cannot be cut",
+    "not needed": "not needed: Docker showed no network to cut",
+}
+
+
+def stopped_intro(record: dict[str, Any]) -> str:
+    """The kill section's opening when the kill switch stopped the sandbox, following the
+    record's own word for the network cut (A1). Fixed words, and that word escaped."""
+    cut = record.get("network_cut")
+    if not isinstance(cut, str) or not cut:
+        first = STOPPED_NO_CUT_WORD
+    elif cut in STOPPED_AFTER_CUT:
+        first = STOPPED_AFTER_CUT[cut]
+    else:
+        first = STOPPED_UNKNOWN_CUT.format(word=escape(cut))
+    return f"{first} {STOPPED_METHOD}"
+
+
+def cut_row(record: dict[str, Any], by_hand: bool) -> str:
+    """The "Network cut" row: the record's word, and a time only when the cut is confirmed (A1)."""
+    cut = record.get("network_cut")
+    if not isinstance(cut, str) or not cut:
+        return NOT_RECORDED
+    if cut == "confirmed":
+        return CUT_ROW[cut] + _seconds_after(record.get("seconds_to_network_cut"), by_hand)
+    if cut in CUT_ROW:
+        return CUT_ROW[cut]
+    return f"{escape(cut)}: it is not known whether the network was cut"
+
+
 def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
     head = "<h2>Kill switch</h2>\n"
     if kill.state == KILL_ABSENT:
         return head + (
             "<p>Kill switch: not recorded. This results file has no record of the kill switch, "
-            "so nothing in it shows that the sandbox was stopped.</p>\n"
+            "so this report cannot say what it did.</p>\n"
         )
     data = _dict(results.get("kill"))
     intro = {
         KILL_OFF: "Kill switch: off. The watch raised alarms only. It did not try to stop the "
         "sandbox, whatever it found.",
-        KILL_ARMED: "The kill switch was on, and no alert met its trigger, so it did not act.",
-        KILL_UNREADABLE: "The kill switch record could not be read, so nothing here shows that "
-        "the sandbox was stopped.",
-        KILL_STOPPED: "The kill switch cut the container's network, then stopped it. Each stage "
-        "counts only when Docker confirmed it, never from a command's exit code alone. The "
-        "container, its networks and its files were kept as evidence.",
+        # What the record says, not a fact about events (A2).
+        KILL_ARMED: "The kill switch was on, and its record says it was not set off.",
+        KILL_UNREADABLE: "The kill switch record could not be read, so this report cannot say "
+        "what the kill switch did.",
+        KILL_STOPPED: stopped_intro(data),
         KILL_FAILED: "The kill switch could not stop the sandbox: Docker says the container is "
         "still running, or it started again. Check it now.",
         KILL_NOT_CONFIRMED: "Docker did not confirm that the sandbox container is stopped. Treat "
@@ -3060,8 +3384,6 @@ def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
         ("Grace time before docker kill", _seconds(data.get("grace_seconds"))),
     ]
     if kill.triggered:
-        cut = data.get("network_cut")
-        cut_words = KILL_STAGE_WORDS.get(cut, _say(cut)) if isinstance(cut, str) else NOT_RECORDED
         arrival = _number(data.get("seconds_from_arrival_to_stop"))
         folded += [
             ("Triggered at (UTC)", _say(trigger.get("time"))),
@@ -3070,8 +3392,7 @@ def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
             ("Time between attempts while not confirmed", _seconds(data.get("retry_seconds"))),
         ]  # fmt: skip
         rows += [
-            ("Network cut", cut_words + _seconds_after(
-                data.get("seconds_to_network_cut") if cut == "confirmed" else None, kill.by_hand)),
+            ("Network cut", cut_row(data, kill.by_hand)),
             ("Stop", outcome_words[kill.state] + (
                 _seconds_after(kill.seconds_to_stop, kill.by_hand)
                 if kill.state == KILL_STOPPED else "")),
@@ -3198,13 +3519,18 @@ def _allowance_words(host: dict[str, Any]) -> str:
             f"test Probe may send, in bytes, by route: {routes or 'none'}")  # fmt: skip
 
 
-def _watched(results: dict[str, Any]) -> str:
+def _watched(results: dict[str, Any], before: str = "") -> str:
+    """What was watched. `before` is the page above it: the host, the host watch and Docker are
+    explained here unless the page has said what they are already (A9)."""
     settings = _dict(results.get("settings"))
     controller = _dict(settings.get("controller"))
     host = _dict(results.get("host_watch"))
     duration = settings.get("duration")
     rows = [
         ("Watch id", f'<code>{_say(results.get("watch_id"))}</code>'),
+        # The gate's run id, which the gate section no longer shows (A9).
+        ("Run id of the gate", f'<code>{_say(_dict(results.get("gate")).get("run_id"))}</code>'),
+        ("Tool version", version_words(results)),
         ("Started (UTC)", _say(results.get("started"))),
         ("Finished (UTC)", _say(results.get("finished"))),
         ("Why it ended", _say(results.get("end_reason"))),
@@ -3236,11 +3562,15 @@ def _watched(results: dict[str, Any]) -> str:
     body = "".join(f"<dt>{name}</dt><dd>{value}</dd>\n" for name, value in rows)
     interval = _seconds(settings.get("interval"))
     between = f", with {interval} between heartbeats" if interval != NOT_RECORDED else ""
+    explain_host, explain_docker = unexplained(before, "host Docker")
+    docker = "; Docker is the program running the sandbox" if explain_docker else ""
+    readings = (f" (counts, taken from the host, {HOST_MEANS}, of how much the sandbox sends)"
+                if explain_host else "")  # fmt: skip
     return (
         "<h2>What was watched</h2>\n"
         f"<p>The watch ran {_duration_words(results)}{between}. Its settings, the container it "
-        "watched (the sandbox, as Docker runs it) and the host watch's readings are "
-        f"{IN_SECTION}.</p>\n"
+        f"watched (the sandbox, as Docker runs it{docker}) and the host watch's readings{readings} "
+        f"are {IN_SECTION}.</p>\n"
         + _fold(FOLD_HEADING, f'<dl class="facts">\n{body}</dl>\n')
     )
 
@@ -3267,17 +3597,21 @@ def render_watch_body(results: dict[str, Any], results_file: str | None) -> str:
     gate = _dict(results.get("gate"))
     gate_checks = _list(gate.get("checks"))
     late = late_heartbeats(results, assessment.kill)
-    main = (
+    head = (
         "<h1>S.H.I.E.L.D watch report</h1>\n"
         + STATUS_HTML
         + _watch_banner(assessment, results)
         + watch_ways_section(assessment, results)
         + _next_section(watch_next_steps(assessment))
         + _gate_section(results.get("gate"))
-        + _timeline_section(results, late, _grouped_words(results, assessment))
-        + _alerts_section(results, late)
-        + _kill_section(results, assessment.kill)
-        + _watched(results)
+    )
+    # Each part after the head is told what the page above it has said, so the host and Docker
+    # are explained once, where a reader first meets them (A9).
+    before = head + _timeline_section(results, late, _grouped_words(results, assessment), head)
+    before += _alerts_section(results, late) + _kill_section(results, assessment.kill)
+    main = (
+        before
+        + _watched(results, before)
         + _does_not_prove(gate_checks, _dict(gate.get("settings")), gate, watch=True,
                           kill_used=_kill_used(results))  # fmt: skip
         + _evidence(gate_checks)
@@ -3431,6 +3765,7 @@ def _build_parser() -> _Parser:
         prog="python3 -m shield.report",
         description="The S.H.I.E.L.D report writer: turns a results file into one .html page.",
     )
+    parser.add_argument("--version", action="version", version=VERSION_LINE)
     parser.add_argument("results", help="the results .json file written by the Controller")
     parser.add_argument(
         "--output", default=None, help="report file to write (default: same name, .html)"

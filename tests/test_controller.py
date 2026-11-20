@@ -1692,6 +1692,20 @@ class _AdminStandInHandler(http.server.BaseHTTPRequestHandler):
 
 
 class ResultsTests(ControllerTestCase):
+    def test_the_results_record_the_tool_version(self) -> None:
+        # Decision D55: the one version string, in a plain field beside the tool's name. The
+        # results format stays 1, so every results file written before it still reads.
+        import shield
+
+        results = self.run_checks(sandbox_exec=["false"])
+        self.assertEqual(results["tool_version"], shield.__version__)
+        self.assertEqual(results["tool_version"], "0.1.0")
+        self.assertEqual(results["schema_version"], 1)
+        self.assertEqual(list(results)[:4], ["schema_version", "tool", "tool_version", "run_id"])
+        path = self.tmp / "written.json"
+        Controller(self.config()).write_results(results, path)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["tool_version"], "0.1.0")
+
     def test_j_results_file(self) -> None:
         output = self.tmp / "deep" / "dir" / "results.json"
         code, _, _ = self.run_main(self.cli_args("env", **{"--output": str(output)}))
@@ -3298,6 +3312,16 @@ class IsolatedModeTests(ControllerTestCase):
 
 
 class CommandLineTests(ControllerTestCase):
+    def test_the_version_flag(self) -> None:
+        # Decision D55: the tool's name and version, and nothing run.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as raised:  # fmt: skip
+            main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertEqual(out.getvalue(), "S.H.I.E.L.D 0.1.0\n")
+        self.assertFalse((self.tmp / "results.json").exists())
+
     def test_k_leak_exits_1_and_prints_one_line_per_check(self) -> None:
         code, out, _ = self.run_main(self.cli_args("env"))
         self.assertEqual(code, 1)

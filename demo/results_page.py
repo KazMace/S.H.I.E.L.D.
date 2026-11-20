@@ -28,8 +28,9 @@ A missing, empty, unreadable, malformed, wrong-type or wrong-run file never give
 exit code says it.
 
 The files of one run are tied together by the sandbox container named inside
-each, and by the Witness each names: its instance identifier and its ports
-(tie_problem, witness_of, tie_by_witness). A file that disagrees is not shown.
+each, by the Witness each names: its instance identifier and its ports
+(tie_problem, witness_of, tie_by_witness), and by the tool version each records
+(decision D55, tie_by_version). A file that disagrees is not shown.
 The page trusts what the files say and cannot prove they were not changed. The
 two proxy files cannot be told apart: neither records whether its proxy was the
 open one or the allow-list one, only the proxy's address. The page checks only
@@ -67,7 +68,7 @@ from typing import Any, Callable, NoReturn
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from demo import run_demo as demo  # noqa: E402
-from shield import report  # noqa: E402
+from shield import VERSION_LINE, report  # noqa: E402
 from shield.controller import (  # noqa: E402
     LEAK,
     SCHEMA_VERSION,
@@ -267,6 +268,10 @@ def tie_problem(data: dict[str, Any], names: demo.Names, key: str) -> str | None
     version = data.get("schema_version")
     if type(version) is not int or version != SCHEMA_VERSION:
         return f"is not in the results format this page reads (version {SCHEMA_VERSION})"
+    # A tool version that is there but not a short plain string cannot be compared (D55). A file
+    # with none, of an older format, is tied by tie_by_version as recording none.
+    if report.TOOL_VERSION_KEY in data and report.tool_version(data) is None:
+        return "records its tool version in a form this page does not read, so it cannot be tied to this run"
     settings = _dict(data.get("settings"))
     if key == demo.MIDRUN:
         if data.get("kind") != "watch":
@@ -378,6 +383,37 @@ def tie_by_witness(sources: dict[str, Source]) -> dict[str, Source]:
             tied[key] = _problem_source(key, sources[key].name, "does not name the same Witness "
                                         "(its instance and its ports) as the other files of this "
                                         "run, so it cannot be shown to be from this run")  # fmt: skip
+    return tied
+
+
+VERSION_DIFFERS = ("does not record the same tool version as the other files of this run, so it "
+                   "cannot be shown to be from this run")  # fmt: skip
+_NO_REFERENCE = object()  # The files for points 1 to 3 disagree, so none can be tied to the run.
+
+
+def tie_by_version(sources: dict[str, Source]) -> dict[str, Source]:
+    """Tie the files read to one run by the tool version each records (decision D55), in the same
+    way as tie_by_witness ties them by the Witness, and drop any that disagree.
+
+    One run of the demonstration writes every file with the same code, so its files all record
+    the same version. A file with no version, of an older format, counts as recording none, so the
+    files of an older run still tie and a mix of the two does not. The files for points 1 to 3
+    must agree; if they do not, no file is shown. An observation must agree with them (or, with
+    none of them read, with all the other observations). The observations never change a point.
+    """
+    found = {key: report.tool_version(source.data) for key, source in sources.items()
+             if source.data is not None}  # fmt: skip
+    points = {found[key] for key in POINT_KEYS if key in found}
+    reference: Any = _NO_REFERENCE
+    if len(points) == 1:
+        reference = next(iter(points))
+    elif not points:
+        pool = {found[key] for key in OBSERVATION_KEYS if key in found}
+        reference = next(iter(pool)) if len(pool) == 1 else _NO_REFERENCE
+    tied = dict(sources)
+    for key, version in found.items():
+        if reference is _NO_REFERENCE or version != reference:
+            tied[key] = _problem_source(key, sources[key].name, VERSION_DIFFERS)
     return tied
 
 
@@ -1041,12 +1077,20 @@ def when_text(sources: list[Source]) -> str:
 
 
 def format_text(sources: list[Source]) -> str:
+    """The tool, results format and tool version the files read give (D55). The files shown all
+    record the same tool version, or none (tie_by_version)."""
     tools = sorted({str(s.data.get("tool")) for s in sources if s.data is not None})
     versions = sorted({str(s.data.get("schema_version")) for s in sources if s.data is not None})
+    differs = ("" if all(s.problem != VERSION_DIFFERS for s in sources) else
+               " Files that do not record the same tool version as the others are not shown: see "
+               "the files read, below.")  # fmt: skip
     if not tools:
-        return "not recorded"
-    return (f"tool {say(', '.join(tools))}, results format version {say(', '.join(versions))}. "
-            "The files record no tool version.")
+        return "not recorded" + (f".{differs}" if differs else "")
+    recorded = sorted({report.tool_version(s.data) or "" for s in sources if s.data is not None})
+    shown = f"tool {say(', '.join(tools))}, results format version {say(', '.join(versions))}"
+    if recorded == [""]:
+        return f"{shown}. The files record no tool version.{differs}"
+    return f"{shown}, tool version {say(', '.join(v or 'not recorded' for v in recorded))}.{differs}"
 
 
 def _safely(number: int, make: Callable[[Source], Point], source: Source) -> Point:
@@ -1062,7 +1106,7 @@ def build_page(run: str, reports_dir: Path) -> tuple[str, list[Point]]:
     names = demo.make_names(run)
     wanted = ("sealed", "open", demo.MIDRUN, *(key for key, _ in OBSERVATIONS))
     sources = {key: load_source(reports_dir, names, key) for key in wanted}
-    sources = tie_proxies(tie_by_witness(sources))
+    sources = tie_proxies(tie_by_version(tie_by_witness(sources)))
     points = [
         _safely(1, sealed_point, sources["sealed"]),
         _safely(2, open_point, sources["open"]),
@@ -1189,6 +1233,7 @@ def _build_parser() -> _Parser:
         prog="python3 demo/results_page.py",
         description="Write the results page for one run of the Docker demonstration.",
     )
+    parser.add_argument("--version", action="version", version=VERSION_LINE)
     parser.add_argument("--run-id", required=True, help="the demonstration run, such as cf50ff")
     parser.add_argument("--reports-dir", default="reports", help="where the results files are")
     parser.add_argument("--out", default=str(DEFAULT_OUT), help="the page to write")

@@ -1960,6 +1960,26 @@ class EndingTests(WatchTestCase):
                 with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(main(base + extra), 3)
 
+    def test_the_results_record_the_tool_version(self) -> None:
+        # Decision D55: the one version string, beside the tool's name; the format stays 1.
+        import shield
+
+        watch = self.make(duration=25.0)
+        watch.run()
+        results = json.loads((self.tmp / "watch.json").read_text(encoding="utf-8"))
+        self.assertEqual(results["tool_version"], shield.__version__)
+        self.assertEqual(results["tool_version"], "0.1.0")
+        self.assertEqual(results["schema_version"], 1)
+        self.assertEqual(list(results)[:4], ["schema_version", "kind", "tool", "tool_version"])
+
+    def test_the_version_flag(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as raised:  # fmt: skip
+            watch_module.main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertEqual(out.getvalue(), "S.H.I.E.L.D 0.1.0\n")
+
     def test_the_results_file(self) -> None:
         watch = self.make(duration=25.0)
         self.clock.at(3.0, lambda: self.admin.add(None))

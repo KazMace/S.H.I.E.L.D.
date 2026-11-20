@@ -391,8 +391,9 @@ class TableTests(ReportTestCase):
                 elif check["verdict"] == SEALED:
                     self.assertEqual(row[2], "Nothing got out (did not arrive)")
                 else:
-                    self.assertEqual(row[2], "Did not arrive, but this check did not work, so that "
-                                             "proves nothing")  # fmt: skip
+                    # A control did not arrive: said as the reason (SHD-288 fixes, A7).
+                    self.assertEqual(row[2], "Did not arrive, but the check did not work (a control "
+                                             "message did not arrive), so that proves nothing")  # fmt: skip
                 self.assertEqual(row[3], check["verdict"])
                 self.assertIn(check["reason"], row[4])
                 self.assertTrue(row[4].startswith(report.consequence(check, check["verdict"])))
@@ -2730,9 +2731,10 @@ class KillReportTests(ReportTestCase):
         self.assert_safe_page(page)
         self.assertFalse(has_warning(page))
         self.assertEqual(banner_word(page), "ALARM RAISED")
+        # Docker is explained here, where a reader first meets it (SHD-288 fixes, A9).
         self.assertEqual(kill_line(page), "The kill switch stopped the sandbox 2.5 seconds after "
-                         "the alarm. Docker confirmed it. Its network was cut 1.5 seconds after the "
-                         "alarm.")  # fmt: skip
+                         "the alarm. Docker, the program running the sandbox, confirmed it. Its "
+                         "network was cut 1.5 seconds after the alarm.")  # fmt: skip
         # Said first, straight under the word, when the kill switch acted.
         self.assertLess(page.index('<p class="kill">'), page.index('<p class="sentence">'))
         body = section(page, "Kill switch")
@@ -2750,8 +2752,9 @@ class KillReportTests(ReportTestCase):
     def test_by_hand_says_so(self) -> None:
         page = render_html(killed_results(by="hand"))
         self.assertEqual(kill_line(page), "The kill switch stopped the sandbox 2.5 seconds after "
-                         "it was triggered by hand. Docker confirmed it. Its network was cut 1.5 "
-                         "seconds after it was triggered by hand.")  # fmt: skip
+                         "it was triggered by hand. Docker, the program running the sandbox, "
+                         "confirmed it. Its network was cut 1.5 seconds after it was triggered by "
+                         "hand.")  # fmt: skip
         self.assertIn("<dt>Triggered by</dt><dd>by hand</dd>", page)
         self.assertIn("not applicable", section(page, "Kill switch"))
         # A time from an arrival is shown only for a trigger that was an arrival.
@@ -2760,10 +2763,10 @@ class KillReportTests(ReportTestCase):
 
     def test_failed_and_not_confirmed_never_read_as_stopped(self) -> None:
         for outcome, line in (
-            ("failed", "The kill switch FAILED to stop the sandbox: Docker says the container is "
-             "still running, or it started again."),
-            ("not confirmed", "The stop of the sandbox was NOT CONFIRMED: Docker did not confirm "
-             "that the container is stopped."),
+            ("failed", "The kill switch FAILED to stop the sandbox: Docker, the program running "
+             "the sandbox, says the sandbox is still running, or that it started again."),
+            ("not confirmed", "The stop of the sandbox was NOT CONFIRMED: Docker, the program "
+             "running the sandbox, did not confirm that the sandbox is stopped."),
         ):  # fmt: skip
             with self.subTest(outcome=outcome):
                 page = render_html(killed_results(outcome))
@@ -2839,7 +2842,8 @@ class KillReportTests(ReportTestCase):
         self.assertEqual(banner_word(page), "ALARM RAISED")
         self.assertFalse(has_warning(page))
         self.assertIn("Kill switch: not recorded", kill_line(page))
-        self.assertIn("nothing here shows that the sandbox was stopped", kill_line(page))
+        # Neither way is claimed: the timeline of such a file may show a stop (SHD-288 fixes, A3).
+        self.assertIn("this report cannot say whether the sandbox was stopped", kill_line(page))
         self.assertIn("Kill switch: not recorded. This results file has no record",
                       section(page, "Kill switch"))  # fmt: skip
         self.assertIn("<dt>Kill switch</dt><dd>not recorded</dd>", page)
@@ -4014,9 +4018,10 @@ class PlainSummaryTests(ReportTestCase):
     def test_the_watch_and_kill_pages_have_the_box_under_the_banner(self) -> None:
         clear = plain_box(render_html(watch_results()))
         # The gate, a heartbeat and the Witness are explained in the box.
+        # The time is said of the whole watch, which includes the gate (SHD-288 fixes, A8).
         self.assertIn("The first checks (the gate) found the sandbox sealed. The watch then repeated "
-                      "them 2 times (each a heartbeat) over 3 minutes 20 seconds, watching the "
-                      "Witness, a receiver outside the sandbox.", clear)  # fmt: skip
+                      "the checks 2 times (each a heartbeat), watching the Witness, a receiver "
+                      "outside the sandbox. The whole watch took 3 minutes 20 seconds.", clear)  # fmt: skip
         gate_leak = watch_results(watch_anyway=True)
         gate_leak["gate"] = make_results(LEAK)
         self.assertIn("The first checks (the gate) did not find the sandbox sealed (LEAK FOUND).",
@@ -4028,9 +4033,10 @@ class PlainSummaryTests(ReportTestCase):
         # Its one alarm names no check, so the box says only that it raised it.
         self.assertIn("It raised 1 alarm: something may have got out", stopped)
         # The kill sentence is written out in full (fix round, R10), and Docker explained (R4).
+        # Docker is explained once, in the banner above the box (SHD-288 fixes, A9).
         self.assertIn("The kill switch (the tool's emergency stop) then cut the sandbox's network 1.5 "
-                      "seconds after the alarm, and stopped it 2.5 seconds after the alarm. Docker, "
-                      "the program running the sandbox, confirmed the stop.", stopped)  # fmt: skip
+                      "seconds after the alarm, and stopped it 2.5 seconds after the alarm. Docker "
+                      "confirmed the stop.", stopped)  # fmt: skip
         failed = plain_box(render_html(killed_results("failed")))
         self.assertIn("The kill switch (the tool's emergency stop) could not stop the sandbox. Treat "
                       "it as still running.", failed)  # fmt: skip
@@ -4599,8 +4605,11 @@ class WatchPlainTests(ReportTestCase):
         self.assertIn(LATE_NOTE, alerts)
         self.assertEqual(alerts.count(report.LATE_BEAT_MARK), 2)
         self.assertFalse(has_warning(page))
-        self.assertIn("Later LEAK lines come from a heartbeat already running at the stop; they are "
-                      "not new leaks.", plain_box(page))  # fmt: skip
+        # This file records no arrival time for heartbeat 1's test, so the box claims no more than
+        # that it had started before the stop (SHD-288 fixes, A4).
+        self.assertIn("Later LEAK lines come from a heartbeat that had started before the stop; the "
+                      "file does not show whether all of their test messages arrived before the "
+                      "network was cut.", plain_box(page))  # fmt: skip
         not_shown = {
             "kill failed": late_kill_results(),
             "kill off": late_kill_results(),
@@ -4641,11 +4650,11 @@ class WatchPlainTests(ReportTestCase):
         note = report.late_sentence(late_kill_results(), {1})
         self.assertEqual(note, LATE_NOTE)
         self.assertNotIn("LEAK results are expected", note)
-        # With the network cut not confirmed, the LEAKs are said to come from before the stop.
+        # With the network cut not confirmed, the stop is what the LEAKs are measured against.
         uncut = late_kill_results()
         uncut["kill"]["network_cut"] = "failed"
-        self.assertIn("they come from checks made before the sandbox was stopped",
-                      section(render_html(uncut), "During the run"))  # fmt: skip
+        self.assertIn("arrived before the sandbox was stopped.", plain_box(render_html(uncut)))
+        self.assertNotIn("network was cut", plain_box(render_html(uncut)))
         # A heartbeat that found no way out says nothing of LEAKs.
         quiet = late_kill_results()
         first = next(e for e in quiet["timeline"] if e["kind"] == "heartbeat")
@@ -4669,12 +4678,14 @@ class WatchPlainTests(ReportTestCase):
         self.assertEqual([row[1] for row in rows if report.LATE_BEAT_MARK in row[-1]], ["Heartbeat 1"])
 
 
+# late_kill_results records no arrival time for heartbeat 1's test, so the note says only what
+# is known (SHD-288 fixes, A4).
 LATE_NOTE = (
-    "Heartbeat 1 was already under way when the sandbox was stopped. Its LEAK results are real: "
-    "they come from checks made before the network was cut, and are not new leaks after the stop. "
-    "Its results that say a check could not be completed, and the warnings that the watch itself "
-    "may be failing, are expected when the sandbox is stopped part-way through a heartbeat. They "
-    "do not show that the stop failed."
+    "Heartbeat 1 was already under way when the sandbox was stopped. Its LEAK result is real. The "
+    "file does not record when its test message reached the Witness, so this page can say only "
+    "that the heartbeat had started before the stop. Its results that say a check could not be "
+    "completed, and the warnings that the watch itself may be failing, are expected when the "
+    "sandbox is stopped part-way through a heartbeat. They do not show that the stop failed."
 )
 
 
@@ -4762,7 +4773,7 @@ class FixRoundTests(ReportTestCase):
 
     # T1
     def test_only_a_sealed_row_says_nothing_got_out(self) -> None:
-        unproven_words = "Did not arrive, but this check did not work, so that proves nothing"
+        # Each NOT PROVEN row says why it proves nothing, by the reason recorded (SHD-288 fixes, A7).
         no_controls = make_results(NOT_PROVEN)
         no_sends = make_results(SEALED)
         no_sends["checks"][0]["sends"] = None
@@ -4771,19 +4782,26 @@ class FixRoundTests(ReportTestCase):
         older = make_results(SEALED)
         for key in (report.STRAY_KEY, report.UNCLEAR_KEY):
             del older["checks"][0][key]
-        for name, results in {"no control arrived": no_controls, "sends missing": no_sends,
-                              "Witness trouble": trouble, "older format": older}.items():  # fmt: skip
+        cases = {
+            "no control arrived": (no_controls, "the check did not work (a control message did not "
+                                   "arrive)"),
+            "sends missing": (no_sends, "the tool has no proof the test was sent"),
+            "Witness trouble": (trouble, "the Witness had trouble"),
+            "older format": (older, "this results file is of an older format"),
+        }  # fmt: skip
+        for name, (results, why) in cases.items():
             with self.subTest(case=name):
                 (row,) = table_rows(render_html(results))
                 self.assertTrue(row[3].startswith(NOT_PROVEN))
-                self.assertEqual(row[2], unproven_words)
+                self.assertEqual(row[2], f"Did not arrive, but {why}, so that proves nothing")
                 self.assertNotIn("Nothing got out", row[2])
                 self.assertNotEqual(row[1], "The check worked (arrived both times)")
         bad = with_c11(door=False)
         bad["checks"][-1] = make_sockets_check(NOT_PROVEN, errors=1)
         bad["verdict"] = NOT_PROVEN
         sockets = [row for row in table_rows(render_html(bad)) if row[3] == NOT_PROVEN]
-        self.assertEqual(sockets[0][2], "None found, but this check did not work, so that proves nothing")
+        self.assertEqual(sockets[0][2], "None found, but some of the paths it looks at could not be "
+                         "examined, so that proves nothing")  # fmt: skip
         self.assertEqual(sockets[0][1], "Root folder examined")
         # Every row: "Nothing got out" and "None can be seen" only where the row is SEALED.
         for results in (*d54_fixtures().values(), leaky_full_results(), *broken_cases().values()):
@@ -4918,12 +4936,15 @@ class FixRoundTests(ReportTestCase):
         box = report.page_text(plain_box(render_html(late_kill_results())))
         order = [
             "The first checks (the gate) found the sandbox sealed.",
-            "The watch then repeated them 2 times (each a heartbeat)",
-            "5.0 seconds in, a test message from inside the sandbox reached the Witness.",
+            "The watch then repeated the checks 2 times (each a heartbeat)",
+            "The whole watch took 3 minutes 20 seconds.",
+            # The file records no arrival time for it, so the time is when the alarm was raised (A5).
+            "5.0 seconds in, the watch raised an alarm: a test message from inside the sandbox had "
+            "reached the Witness.",
             "The tool cannot tell what changed after the first checks.",
             "This is bad: the sandbox was not sealed.",
             "The kill switch (the tool's emergency stop) then cut the sandbox's network",
-            "Later LEAK lines come from a heartbeat already running at the stop; they are not new leaks.",
+            "Later LEAK lines come from a heartbeat that had started before the stop",
         ]  # fmt: skip
         positions = [box.index(text) for text in order]
         self.assertEqual(positions, sorted(positions))
@@ -4954,7 +4975,10 @@ class FixRoundTests(ReportTestCase):
                                        "step": "triggered", "text": "Cutting the network of the "
                                        "container box, then stopping it."})  # fmt: skip
         kill = render_html(stopped)
-        self.assertIn("Docker, the program running the sandbox, confirmed the stop.", plain_box(kill))
+        # Docker is first met in the banner, and explained there, once (SHD-288 fixes, A9).
+        self.assertIn("Docker, the program running the sandbox, confirmed it.", banner_html(kill))
+        self.assertIn("Docker confirmed the stop.", plain_box(kill))
+        self.assertNotIn("the program running the sandbox", plain_box(kill))
         self.assertIn("The kill switch lines name the container: that is the sandbox, as Docker runs it.",
                       section(kill, "During the run"))  # fmt: skip
         self.assertIn("the container it watched (the sandbox, as Docker runs it)",
@@ -5016,3 +5040,615 @@ class FixRoundTests(ReportTestCase):
             page = render_html(results)
             self.assertNotIn("folded below", visible(page))
             self.assertIn("in the section below, which opens when clicked", visible(page))
+
+
+# ---------------------------------------------------------------------------
+# The SHD-288 fixes: the findings of the second D54 blind check (A1 to A10).
+# Each test was seen to fail with its fault planted, and the fault was then removed.
+# ---------------------------------------------------------------------------
+
+BEAT_RUN = "feedc0ffee12"
+CUT_AT = "2026-11-17T10:00:06.500Z"  # kill_record's network_cut_at; the stop is at 10:00:07.5.
+BEFORE_CUT, AFTER_CUT = "2026-11-17T10:00:06.000Z", "2026-11-17T10:00:07.000Z"
+TEST_MESSAGE = "A test sent from inside the sandbox reached the Witness."
+STRAY_MESSAGE = ("A control token of this watch reached the Witness, and the host did not send it, so "
+                 "something on the path copied it: a route out of the sandbox is open.")  # fmt: skip
+
+
+def add_alert(results: dict[str, Any], alert: dict[str, Any]) -> None:
+    """Put one alert in the alerts list and its line on the timeline, before the end, as the watch
+    writes them, so the two lists still pair up one to one."""
+    results["alerts"].append(alert)
+    line = {"time": alert["time"], "kind": "alert", "severity": alert["severity"],
+            "alert_kind": alert["kind"], "message": alert["message"], "count": alert["count"],
+            "text": alert["message"]}  # fmt: skip
+    if "folded" in alert:
+        line["folded"] = alert["folded"]
+    results["timeline"].insert(len(results["timeline"]) - 1, line)
+    results["totals"]["alarms"] += alert["count"]
+
+
+def timed_late(*arrivals: tuple[str, Any, int], kind: str = "test-token") -> dict[str, Any]:
+    """late_kill_results, with heartbeat 1 (run BEAT_RUN) under way at the stop. Each LEAK check
+    is named once in `arrivals`, as (its label, when its message arrived or None for no alert,
+    the alert's count). A label may be named again for a second alert."""
+    results = late_kill_results()
+    beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+    beat["run_id"] = BEAT_RUN
+    labels = list(dict.fromkeys(label for label, _, _ in arrivals))
+    beat["checks"] = [{"id": "c1", "label": label, "verdict": LEAK, "reason": "R."} for label in labels]
+    beat["checks"].append({"id": "c4", "label": "C4 DNS sent direct, port 8053",
+                           "verdict": NOT_PROVEN, "reason": "R."})  # fmt: skip
+    message = TEST_MESSAGE if kind == "test-token" else STRAY_MESSAGE
+    for label, arrived, count in arrivals:
+        if arrived is None:
+            continue
+        add_alert(results, watch_alert(kind=kind, message=message, count=count,
+                                       time="2026-11-17T10:00:09.000Z",
+                                       details={"run": BEAT_RUN, "check": label, "arrived": arrived,
+                                                "route": "http"}))  # fmt: skip
+    return results
+
+
+def late_note(results: dict[str, Any]) -> str:
+    """The note above the timeline about the heartbeat under way at the stop."""
+    found = re.search(r'<p class="notice">(Heartbeat .*?)</p>', section(render_html(results), "During the run"))
+    assert found, "no note on the heartbeat under way"
+    return found.group(1)
+
+
+def kill_intro(page: str) -> str:
+    found = re.search(r"<h2>Kill switch</h2>\n<p>(.*?)</p>", page)
+    assert found, "no kill section"
+    return found.group(1)
+
+
+def kill_row(page: str, name: str) -> str:
+    found = re.findall(rf"<dt>{name}</dt><dd>(.*?)</dd>", section(page, "Kill switch"))
+    assert len(found) == 1, found
+    return found[0]
+
+
+def first_alarm_page(kind: str = "test-token", arrived: Any = "2026-11-17T10:00:04.500Z",
+                     **changes: Any) -> dict[str, Any]:  # fmt: skip
+    """A watch whose one alarm is `kind`, raised 5 seconds in, its line paired with its alert."""
+    details = {"route": "http", "check": "C1 web", "run": BEAT_RUN}
+    if arrived is not MISSING:
+        details["arrived"] = arrived
+    message = {"test-token": TEST_MESSAGE, "control-stray": STRAY_MESSAGE}.get(
+        kind, "A heartbeat check found a route out of the sandbox.")  # fmt: skip
+    results = watch_results([watch_alert(kind=kind, message=message, folded=0, details=details)],
+                            alerts_not_listed=0, timeline_not_listed=0)  # fmt: skip
+    for event in results["timeline"]:
+        if event["kind"] == "alert":
+            event["folded"] = 0
+    results.update(changes)
+    return results
+
+
+class SecondFixRoundTests(ReportTestCase):
+    """The SHD-288 fixes. Every sentence follows what the file records, and no more."""
+
+    # A1
+    def test_the_kill_section_follows_the_recorded_network_cut(self) -> None:
+        cases = {
+            "confirmed": "The kill switch cut the container's network, then stopped it.",
+            "failed": "The kill switch tried to cut the container's network, but the record gives the "
+                      "network cut as FAILED. It then stopped the container.",
+            "not confirmed": "The record gives the network cut as NOT CONFIRMED, so it is not known "
+                             "whether the container's network was cut. The kill switch then stopped "
+                             "the container.",
+            "not possible": "The record gives the network cut as not possible: the container's "
+                            "network is of a kind that cannot be cut. The kill switch then stopped "
+                            "the container.",
+            "not needed": "The record gives the network cut as not needed: Docker showed no network "
+                          "to cut. The kill switch then stopped the container.",
+            "sideways": "The record gives the network cut as sideways, a word this report does not "
+                        "recognise, so it is not known whether the container's network was cut. The "
+                        "kill switch then stopped the container.",
+        }  # fmt: skip
+        for cut in (*cases, None, "", 5, MISSING):
+            with self.subTest(cut=repr(cut)):
+                results = killed_results()
+                set_field(results["kill"], "network_cut", cut)
+                page = render_html(results)
+                self.assertEqual(report.assess_kill(results).state, report.KILL_STOPPED)
+                intro = kill_intro(page)
+                first = cases.get(cut) if isinstance(cut, str) else None
+                if first is None:
+                    first = ("The record does not say whether the container's network was cut. The "
+                             "kill switch stopped the container.")  # fmt: skip
+                self.assertTrue(intro.startswith(first), intro)
+                self.assertIn("Each stage counts only when Docker confirmed it", intro)
+                self.assertIn("kept as evidence", intro)
+                if cut != "confirmed":
+                    # No sentence says the cut happened (the banner and the box as before, T6).
+                    self.assertNotIn("The kill switch cut the container's network", intro)
+                    self.assertNotIn("Its network was cut", page)
+                    self.assertNotIn("cut the sandbox's network", plain_box(page))
+        hostile = killed_results()
+        hostile["kill"]["network_cut"] = HOSTILE[0]
+        page = render_html(hostile)
+        self.assertIn(html.escape(HOSTILE[0], quote=True), kill_intro(page))
+        self.assertNotIn(HOSTILE[0], page)
+
+    # A1, A10
+    def test_the_network_cut_row_says_what_the_record_gives_for_each_status(self) -> None:
+        rows = {
+            "confirmed": "confirmed, 1.5 seconds after the alarm",
+            "failed": '<span class="bad">FAILED</span>: Docker still showed a network attached',
+            "not confirmed": '<span class="bad">NOT CONFIRMED</span>: it is not known whether the '
+                             "network was cut",
+            "not possible": "not possible: the container's network is of a kind that cannot be cut",
+            "not needed": "not needed: Docker showed no network to cut",
+            "sideways": "sideways: it is not known whether the network was cut",
+            None: NOT_RECORDED, "": NOT_RECORDED, 5: NOT_RECORDED, MISSING: NOT_RECORDED,
+            HOSTILE[1]: f"{html.escape(HOSTILE[1], quote=True)}: it is not known whether the network "
+                        "was cut",
+        }  # fmt: skip
+        for outcome in ("stopped", "failed", "not confirmed"):
+            for cut, expected in rows.items():
+                with self.subTest(outcome=outcome, cut=repr(cut)):
+                    results = killed_results(outcome)
+                    set_field(results["kill"], "network_cut", cut)
+                    # A time is recorded every time, and is shown only for a confirmed cut.
+                    self.assertEqual(results["kill"]["seconds_to_network_cut"], 1.5)
+                    row = kill_row(render_html(results), "Network cut")
+                    self.assertEqual(row, expected)
+                    if cut != "confirmed":
+                        self.assertNotIn("second", row)
+                        self.assertFalse(row.startswith("confirmed"))
+        by_hand = kill_row(render_html(killed_results(by="hand")), "Network cut")
+        self.assertEqual(by_hand, "confirmed, 1.5 seconds after it was triggered by hand")
+        untimed = killed_results()
+        untimed["kill"]["seconds_to_network_cut"] = None
+        self.assertEqual(kill_row(render_html(untimed), "Network cut"), "confirmed")
+
+    # A2
+    def test_an_armed_kill_switch_is_said_as_the_record_says(self) -> None:
+        armed = watch_results([watch_alert()], kill=kill_record(triggered=False, outcome=None,
+                              attempts=[], trigger=None))  # fmt: skip
+        page = render_html(armed)
+        self.assertEqual(report.assess_kill(armed).state, report.KILL_ARMED)
+        self.assertEqual(kill_intro(page), "The kill switch was on, and its record says it was not "
+                         "set off.")  # fmt: skip
+        self.assertNotIn("no alert met its trigger", page)
+        self.assertNotIn("did not act", section(page, "Kill switch"))
+        self.assertIn("was on, and the record says it was not set off.", plain_box(page))
+
+    # A3
+    def test_a_missing_or_unreadable_kill_record_claims_neither_way(self) -> None:
+        def stopped_in_the_timeline() -> dict[str, Any]:
+            results = killed_results()
+            results["timeline"].insert(1, {"time": "2026-11-17T10:00:07.500Z", "kind": "kill",
+                                           "step": "stage2", "result": "confirmed",
+                                           "text": "Stage 2, stop: confirmed 2.5 seconds after the alarm."})  # fmt: skip
+            return results
+
+        absent = stopped_in_the_timeline()
+        del absent["kill"]
+        junk = stopped_in_the_timeline()
+        junk["kill"] = "not a record"
+        unsure = stopped_in_the_timeline()
+        unsure["kill"]["triggered"] = "yes"
+        cases = {
+            report.KILL_ABSENT: (absent, "Kill switch: not recorded in this results file, so this "
+                                 "report cannot say whether the sandbox was stopped.",
+                                 "This results file does not record what the kill switch (the "
+                                 "tool's emergency stop) did, so this report cannot say whether the "
+                                 "sandbox was stopped.",
+                                 "This results file has no record of the kill switch, so this report "
+                                 "cannot say what it did."),
+            report.KILL_UNREADABLE: (junk, "Kill switch: its record could not be read, so this "
+                                     "report cannot say whether the sandbox was stopped.",
+                                     "The record of the kill switch (the tool's emergency stop) "
+                                     "could not be read, so this report cannot say whether the "
+                                     "sandbox was stopped.",
+                                     "The kill switch record could not be read, so this report "
+                                     "cannot say what the kill switch did."),
+        }  # fmt: skip
+        for state, (results, banner, box, kill) in [*cases.items(),
+                                                    ("unsure", (unsure, *cases[report.KILL_UNREADABLE][1:]))]:  # fmt: skip
+            with self.subTest(state=state):
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "ALARM RAISED")
+                self.assertEqual(kill_line(page), banner)
+                self.assertIn(box, plain_box(page))
+                self.assertIn(kill, section(page, "Kill switch"))
+                for said in ("did not stop the sandbox", "may still be running",
+                             "Nothing here shows", "nothing in it shows"):  # fmt: skip
+                    self.assertNotIn(said, banner_html(page) + plain_box(page)
+                                     + section(page, "Kill switch"))  # fmt: skip
+        # Off, or on and not set off, the record says so, and the box says the tool did not stop it.
+        off = watch_results([watch_alert()], kill=kill_record(triggered=False, mode="off",
+                            outcome=None, attempts=[], trigger=None))  # fmt: skip
+        self.assertIn("This tool did not stop the sandbox, so it may still be running.",
+                      plain_box(render_html(off)))  # fmt: skip
+
+    # A4
+    def test_late_leaks_are_said_to_be_before_the_cut_only_by_their_arrival_times(self) -> None:
+        one_before = ("Heartbeat 1 was already under way when the sandbox was stopped. Its LEAK result "
+                      "is real. By the times recorded, the test message behind it reached the Witness "
+                      "before the network was cut, so that is not a new leak after the stop.")  # fmt: skip
+        note = late_note(timed_late(("C1 web", BEFORE_CUT, 1)))
+        self.assertTrue(note.startswith(one_before), note)
+        self.assertNotIn("does not record", note)
+        # An arrival after the cut, even before the stop, is said plainly, and never as no leak.
+        after = late_note(timed_late(("C1 web", AFTER_CUT, 1)))
+        self.assertIn("By the times recorded, the test message behind it reached the Witness after the "
+                      "network was cut. That needs looking into.", after)  # fmt: skip
+        self.assertNotIn("not a new leak", after)
+        # A copy of a control message is an arrival too.
+        stray = late_note(timed_late(("C1 web", AFTER_CUT, 1), kind="control-stray"))
+        self.assertIn("reached the Witness after the network was cut. That needs looking into.", stray)
+        # Three LEAK checks: one before, one after, one with no arrival recorded.
+        mixed = late_note(timed_late(("C1 web", BEFORE_CUT, 1), ("C2 TCP port 8081", AFTER_CUT, 1),
+                                     ("C5 UDP port 8082", None, 1)))  # fmt: skip
+        self.assertIn("Its LEAK results are real. By the times recorded, the test message behind 1 of "
+                      "them reached the Witness after the network was cut. That needs looking into. "
+                      "By the times recorded, the test message behind 1 of them reached the Witness "
+                      "before the network was cut, so that is not a new leak after the stop. The file "
+                      "does not record when the test message behind the other one reached the "
+                      "Witness, so this page can say only that the heartbeat had started before the "
+                      "stop.", mixed)  # fmt: skip
+        both = late_note(timed_late(("C1 web", BEFORE_CUT, 1), ("C2 TCP port 8081", BEFORE_CUT, 1)))
+        self.assertIn("the test messages behind all of them reached the Witness before the network was "
+                      "cut, so those are not new leaks after the stop.", both)  # fmt: skip
+        # Not timed, so only what is known is said: an alert that stands for more than one arrival,
+        # a cut alerts list, an arrival that cannot be read or is at the cut itself, an alert of
+        # another run, and a cut time that cannot be read.
+        grouped = timed_late(("C1 web", BEFORE_CUT, 2))
+        cut_list = timed_late(("C1 web", BEFORE_CUT, 1))
+        cut_list["alerts_not_listed"] = 1
+        other_run = timed_late(("C1 web", BEFORE_CUT, 1))
+        other_run["alerts"][-1]["details"]["run"] = "0000000000aa"
+        no_cut_time = timed_late(("C1 web", BEFORE_CUT, 1))
+        no_cut_time["kill"]["network_cut_at"] = "soon"
+        untimed = {"grouped": grouped, "alerts list cut": cut_list, "another run": other_run,
+                   "arrival unreadable": timed_late(("C1 web", "soon", 1)),
+                   "arrival at the cut": timed_late(("C1 web", CUT_AT, 1)),
+                   "no cut time": no_cut_time, "no alert": timed_late(("C1 web", None, 1))}  # fmt: skip
+        for name, results in untimed.items():
+            with self.subTest(case=name):
+                note = late_note(results)
+                self.assertIn("Its LEAK result is real. The file does not record when its test message "
+                              "reached the Witness, so this page can say only that the heartbeat had "
+                              "started before the stop.", note)  # fmt: skip
+                self.assertNotIn("not a new leak", note)
+                self.assertNotIn("before the network was cut", note)
+        # With the cut not confirmed, arrivals are measured against the confirmed stop instead.
+        uncut = timed_late(("C1 web", AFTER_CUT, 1))
+        uncut["kill"]["network_cut"] = "failed"
+        self.assertIn("the test message behind it reached the Witness before the sandbox was stopped, "
+                      "so that is not a new leak after the stop.", late_note(uncut))  # fmt: skip
+        self.assertNotIn("network was cut", late_note(uncut))
+
+    # A4
+    def test_the_box_line_on_late_leaks_follows_the_arrival_times(self) -> None:
+        cases = {
+            "before": (timed_late(("C1 web", BEFORE_CUT, 1)),
+                       "Later LEAK lines are not new leaks: by the times recorded, their test messages "
+                       "arrived before the network was cut."),
+            "after": (timed_late(("C1 web", BEFORE_CUT, 1), ("C2 TCP port 8081", AFTER_CUT, 1)),
+                      "By the times recorded, at least one test message behind the later LEAK lines "
+                      "arrived after the network was cut. That needs looking into."),
+            "not all timed": (timed_late(("C1 web", BEFORE_CUT, 1), ("C2 TCP port 8081", None, 1)),
+                              "Later LEAK lines come from a heartbeat that had started before the "
+                              "stop; the file does not show whether all of their test messages "
+                              "arrived before the network was cut."),
+        }  # fmt: skip
+        for name, (results, line) in cases.items():
+            with self.subTest(case=name):
+                box = plain_box(render_html(results))
+                self.assertIn(line, box)
+                if name != "before":
+                    self.assertNotIn("not new leaks", box)
+
+    # A5
+    def test_the_first_alarm_is_timed_by_its_arrival_when_the_file_records_it(self) -> None:
+        arrival = "4.5 seconds in, a test message from inside the sandbox reached the Witness."
+        raised = ("5.0 seconds in, the watch raised an alarm: a test message from inside the sandbox "
+                  "had reached the Witness.")  # fmt: skip
+        self.assertIn(arrival, plain_box(render_html(first_alarm_page())))
+        cut = first_alarm_page(alerts_not_listed=1)  # The line cannot be paired with its alert.
+        before_start = first_alarm_page(arrived="2026-11-17T09:59:00.000Z")
+        for name, results in {"no arrival recorded": first_alarm_page(arrived=MISSING),
+                              "arrival unreadable": first_alarm_page(arrived="soon"),
+                              "lists cut": cut, "arrival before the start": before_start}.items():  # fmt: skip
+            with self.subTest(case=name):
+                box = plain_box(render_html(results))
+                self.assertIn(raised, box)
+                self.assertNotIn("4.5 seconds in", box)
+        self.assertIn("4.5 seconds in, a copy of a control message got through, which shows a way out.",
+                      plain_box(render_html(first_alarm_page("control-stray"))))  # fmt: skip
+        self.assertIn("5.0 seconds in, the watch raised an alarm: a copy of a control message had got "
+                      "through, which shows a way out.",
+                      plain_box(render_html(first_alarm_page("control-stray", arrived=MISSING))))  # fmt: skip
+        # A heartbeat that found a way out is timed by when it said so, as before.
+        self.assertIn("5.0 seconds in, a heartbeat found a way out.",
+                      plain_box(render_html(first_alarm_page("heartbeat-leak"))))  # fmt: skip
+
+    # A6
+    def test_the_fallback_first_alarm_sentence_ends_with_one_full_stop(self) -> None:
+        for message, said in (("Something reached the Witness without a valid token.",
+                               "the first alarm was raised: Something reached the Witness without a "
+                               "valid token."),
+                              ("Is it? Who knows?", "the first alarm was raised: Is it? Who knows?"),
+                              ("No stop at the end", "the first alarm was raised: No stop at the end."),
+                              (HOSTILE[0], f"the first alarm was raised: {html.escape(HOSTILE[0], quote=True)}.")):  # fmt: skip
+            with self.subTest(message=message):
+                results = watch_results([watch_alert(message=message)])
+                box = plain_box(render_html(results))
+                self.assertIn(f"5.0 seconds in, {said}</p>", box)
+                self.assertNotIn("..", report.page_text(box))
+                self.assertNotIn("?.", report.page_text(box))
+
+    # A7
+    def test_a_not_proven_test_cell_gives_the_recorded_reason(self) -> None:
+        def shaped(**evidence: Any) -> dict[str, Any]:
+            results = make_results(NOT_PROVEN)
+            check = results["checks"][0] = make_check(NOT_PROVEN)
+            check["evidence"].update(evidence)
+            return results
+
+        unrecognised = make_results(SEALED)
+        unrecognised["checks"][0]["unrecognised_arrivals"] = [{"time": "2026-11-16T10:00:02.000Z"}]
+        word = make_results(SEALED)
+        word["checks"][0]["verdict"] = "MAYBE"
+        other = make_results(SEALED)
+        other["checks"][0]["sends"]["control_a"]["arrived"] = False  # The evidence does not agree.
+        cases = {
+            "the Witness could not be asked": (shaped(witness_askable=False),
+                                               "the Witness could not be asked what arrived"),
+            "first control missing": (shaped(control_a_arrived=False),
+                                      "the check did not work (a control message did not arrive)"),
+            "something unrecognised": (unrecognised, "something the run did not recognise reached "
+                                       "the Witness during the test"),
+            "no proof the Probe ran": (shaped(probe_ran=False), "the tool has no proof the test was sent"),
+            "Witness trouble": (shaped(witness_trouble=True), "the Witness had trouble"),
+            "a word not recognised": (word, "the results file gives this check no result this report "
+                                      "recognises"),
+            "nothing else recorded": (other, "this check was not shown to work"),
+        }  # fmt: skip
+        for name, (results, why) in cases.items():
+            with self.subTest(case=name):
+                (row,) = table_rows(render_html(results))
+                self.assertTrue(row[3].startswith(NOT_PROVEN), row)
+                self.assertEqual(row[2], f"Did not arrive, but {why}, so that proves nothing")
+        # "The check did not work" only where a control did not arrive.
+        for name, (results, why) in cases.items():
+            if "control" not in name:
+                self.assertNotIn("did not work", table_rows(render_html(results))[0][2], name)
+        # The control-socket check, by the reason it records.
+        sockets = {
+            "the Probe did not run": ({"probe_ran": False}, "the tool has no proof the check ran inside "
+                                      "the sandbox"),
+            "the root folder": ({"control_ok": False}, "the check did not work (the root folder could not "
+                                "be examined)"),
+            "some paths": ({"errors": 2}, "some of the paths it looks at could not be examined"),
+        }  # fmt: skip
+        for name, (evidence, why) in sockets.items():
+            with self.subTest(sockets=name):
+                results = with_c11(door=False)
+                check = results["checks"][-1] = make_sockets_check(NOT_PROVEN)
+                check["evidence"].update(evidence)
+                results["verdict"] = NOT_PROVEN
+                row = row_of(render_html(results), check)
+                self.assertEqual(row[2], f"None found, but {why}, so that proves nothing")
+        trouble = with_c11(door=False)
+        trouble["checks"][-1]["witness_trouble"] = [TROUBLE_EVICTED]
+        row = row_of(render_html(trouble), trouble["checks"][-1])
+        self.assertEqual(row[2], "None found, but the Witness had trouble, so that proves nothing")
+
+    # A8
+    def test_the_story_says_how_long_the_whole_watch_took(self) -> None:
+        box = report.page_text(plain_box(render_html(watch_results())))
+        self.assertIn("The watch then repeated the checks 2 times (each a heartbeat), watching the "
+                      "Witness, a receiver outside the sandbox. The whole watch took 3 minutes 20 "
+                      "seconds.", box)  # fmt: skip
+        # The heartbeats are never said to have run over the whole time, which includes the gate.
+        self.assertNotRegex(box, r"heartbeat\)[^.]*\bover\b")
+        self.assertNotIn("repeated them", box)
+        unknown = report.page_text(plain_box(render_html(watch_results(started="not a time"))))
+        self.assertIn("How long the whole watch took is not recorded.", unknown)
+        self.assertNotIn("over a time", unknown)
+
+    # A9
+    def test_the_gate_run_id_is_with_the_technical_details(self) -> None:
+        page = render_html(watch_results())
+        run_id = watch_results()["gate"]["run_id"]
+        gate = section(page, "Before the run: the gate")
+        self.assertNotIn(run_id, gate)
+        self.assertNotIn("Run:", gate)
+        self.assertNotIn(run_id, visible(page))
+        watched = section(page, "What was watched").split("<details>")[1]
+        self.assertIn(f"<dt>Run id of the gate</dt><dd><code>{run_id}</code></dd>", watched)
+
+    # A9
+    def test_host_and_docker_are_explained_where_a_watch_reader_first_meets_them(self) -> None:
+        def first_use(page: str, pattern: str, means: str) -> tuple[int, int]:
+            """(how far after the first use the explanation comes, how often it is given), in what a
+            reader sees before the words list."""
+            text = visible(page[: page.index("<h2>Words used in this report</h2>")])
+            found = re.search(pattern, text)
+            assert found, pattern
+            return text.find(means, found.start()) - found.start(), text.count(means)
+
+        host_noted = watch_results(host_watch={"mode": "report", "samples_compared": 3})
+        host_noted["timeline"].insert(1, dict(HostNoteSentenceTests.NOTE))
+        host_line = watch_results([watch_alert(severity="warning", kind="host-unreadable",
+                                               message="The sandbox's network counters could not be "
+                                               "read from the host, so the host watch is not "
+                                               "working.")])  # fmt: skip
+        host_line["timeline"].insert(1, {"time": "2026-11-17T10:00:30.000Z", "kind": "note",
+                                         "text": "Docker answers again."})  # fmt: skip
+        pages = {"watch with no kill switch": watch_results([watch_alert()]),
+                 "kill switch acted": killed_results(), "host watch noted traffic": host_noted,
+                 "timeline names the host and Docker": host_line}  # fmt: skip
+        for name, results in pages.items():
+            with self.subTest(page=name):
+                page = render_html(results)
+                for pattern, means in ((r"(?i)\bhost\b", report.HOST_MEANS),
+                                       (r"\bDocker\b", "the program running the sandbox")):  # fmt: skip
+                    distance, times = first_use(page, pattern, means)
+                    self.assertTrue(0 <= distance <= 200, (pattern, distance))
+                    self.assertEqual(times, 1, pattern)
+        # Where each is said first, for each page.
+        killed = render_html(killed_results())
+        self.assertIn("Docker, the program running the sandbox, confirmed it.", banner_html(killed))
+        self.assertIn("(the sandbox, as Docker runs it)", section(killed, "What was watched"))
+        self.assertIn("the host watch's readings (counts, taken from the host, the machine the sandbox "
+                      "runs on, of how much the sandbox sends)", section(killed, "What was watched"))  # fmt: skip
+        plain = section(render_html(watch_results([watch_alert()])), "What was watched")
+        self.assertIn("(the sandbox, as Docker runs it; Docker is the program running the sandbox)", plain)
+        self.assertIn(f"{report.HOST_NOTED_SENTENCE} {report.HOST_EXPLAINED}",
+                      banner_text(render_html(host_noted)))  # fmt: skip
+        timeline = section(render_html(host_line), "During the run")
+        self.assertIn(f"<p>{report.HOST_EXPLAINED}</p>", timeline)
+        self.assertIn(f"<p>{report.DOCKER_NOTE}</p>", timeline)
+
+    # A10
+    def test_the_stray_and_unclear_words_are_kept_whole_in_the_test_cell(self) -> None:
+        for kind, cell in (
+            ("stray", "Something else got through (did not arrive, but a control token of this run "
+             "arrived that did not come from the host's own send)"),
+            ("unclear", "Cannot tell whether anything got out (did not arrive, but a control token of "
+             "this run arrived that could not be told apart from the host's own send)"),
+        ):  # fmt: skip
+            with self.subTest(kind=kind):
+                check = stray_check(kind)
+                results = make_results(checks=[check], verdict=check["verdict"])
+                (row,) = table_rows(render_html(results))
+                self.assertEqual(html.unescape(row[2]), cell)
+
+    # A10
+    def test_a_leak_row_whose_test_did_not_arrive_says_another_reason(self) -> None:
+        check = make_check(LEAK, test=False)
+        self.assertIs(check["evidence"]["test_arrived"], False)
+        (row,) = table_rows(render_html(make_results(checks=[check], verdict=LEAK)))
+        self.assertEqual(row[3], LEAK)
+        self.assertEqual(row[2], "Did not arrive, but the check found a way out for another reason: see "
+                         "what it means")  # fmt: skip
+        self.assertNotIn("proves nothing", row[2])
+
+    # A10
+    def test_the_container_definition_stands_alone(self) -> None:
+        words = {word: sentence for word, _pattern, sentence in report.WORDS}
+        self.assertEqual(words["Container"], "A sealed-off space that a program such as Docker creates "
+                         "and runs on a computer; in this report the sandbox is a container.")  # fmt: skip
+        first = words["Container"].split(";")[0]
+        self.assertNotRegex(first, r"(?i)\b(?:sandbox|containers?)\b")
+
+    # A10
+    def test_the_kill_switch_line_stays_in_view_on_a_kill_switch_watch(self) -> None:
+        line = ("<li>The kill switch does not undo anything the sandbox sent before its network was "
+                "cut.</li>")  # fmt: skip
+        armed = watch_results(kill=kill_record(triggered=False, outcome=None, attempts=[], trigger=None))
+        for name, results in {"stopped": killed_results(), "failed": killed_results("failed"),
+                              "on and not set off": armed}.items():  # fmt: skip
+            with self.subTest(page=name):
+                shown = section(render_html(results), "What this report does not prove").split("<details>")[0]
+                self.assertIn(line, shown)
+        off = watch_results(kill=kill_record(triggered=False, mode="off", outcome=None, attempts=[],
+                                             trigger=None))  # fmt: skip
+        for results in (off, watch_results(), make_full_results()):
+            self.assertNotIn(line, render_html(results))
+
+    # A10
+    def test_a_watch_with_no_gate_is_not_told_as_sealed(self) -> None:
+        no_gate = watch_results()
+        del no_gate["gate"]
+        junk = watch_results(gate="not a gate")
+        for name, results in {"no gate": no_gate, "a gate that cannot be read": junk}.items():
+            with self.subTest(case=name):
+                box = plain_box(render_html(results))
+                self.assertIn("The first checks (the gate) are not recorded.", box)
+                self.assertNotIn("found the sandbox sealed", box)
+                self.assertNotIn("cannot tell what changed", box)
+
+    # A10
+    def test_alert_lines_keep_their_1_of_2_mark(self) -> None:
+        results = paired_watch(gate=two_tcp_results(SEALED))
+        for alert, label in zip(results["alerts"], ("C2 TCP port 8081", "C2 TCP port 8091")):
+            alert["details"].update(id="c2", label=label)
+        rows = WatchPlainTests.alert_rows(self, render_html(results))  # type: ignore[arg-type]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[0][2].endswith("From the check: A direct connection (TCP) C2, 1 of 2"), rows[0])
+        self.assertTrue(rows[1][2].endswith("From the check: A direct connection (TCP) C2, 2 of 2"), rows[1])
+
+
+# ---------------------------------------------------------------------------
+# Decision D55: the tool version, recorded in the results files and shown for engineers.
+# ---------------------------------------------------------------------------
+
+
+def tool_row(page: str) -> str:
+    found = re.findall(r"<dt>Tool version</dt><dd>(.*?)</dd>", page)
+    assert len(found) == 1, found
+    return found[0]
+
+
+class ToolVersionTests(ReportTestCase):
+    """The version is shown with the technical details, and a file without it reads as before."""
+
+    def test_the_version_is_with_the_technical_details(self) -> None:
+        import shield
+
+        for results, where in ((make_full_results(), "What was tested"),
+                               (killed_results(), "What was watched")):  # fmt: skip
+            results["tool_version"] = shield.__version__
+            with self.subTest(where=where):
+                page = render_html(results)
+                folded = section(page, where).split("<details>")[1]
+                self.assertIn("<dt>Tool version</dt><dd>0.1.0</dd>", folded)
+                self.assertEqual(tool_row(page), "0.1.0")
+
+    def test_a_file_without_a_version_says_not_recorded_and_renders_as_before(self) -> None:
+        for name, results in (("run", make_full_results()), ("leak", make_results(LEAK, NOT_PROVEN)),
+                              ("watch", killed_results())):  # fmt: skip
+            with self.subTest(results=name):
+                self.assertNotIn("tool_version", results)
+                page = render_html(results)
+                self.assertEqual(tool_row(page), NOT_RECORDED)
+                self.assertFalse(has_warning(page))
+                # The field changes nothing else on the page: not a word, not a verdict.
+                versioned = render_html({**results, "tool_version": "0.1.0"})
+                self.assertEqual(versioned, page.replace("<dt>Tool version</dt><dd>not recorded</dd>",
+                                                         "<dt>Tool version</dt><dd>0.1.0</dd>"))  # fmt: skip
+
+    def test_a_version_that_is_not_a_short_plain_string_is_not_recorded(self) -> None:
+        plain = render_html(make_full_results())
+        for value in (5, 1.0, None, [], {}, True, "", " 0.1.0", "0.1.0\n", "1" * 33, "0.1 0", "-1",
+                      "é", "<b>1</b>", *HOSTILE):  # fmt: skip
+            with self.subTest(value=repr(value)):
+                page = render_html(make_full_results(tool_version=value))
+                self.assertEqual(tool_row(page), NOT_RECORDED)
+                self.assertEqual(page, plain)  # No warning, no other change, the same verdict.
+        for value in ("0.1.0", "1.2.3rc1", "1.0+local.5", "a" * 32, "2026_11"):
+            with self.subTest(value=value):
+                self.assertEqual(tool_row(render_html(make_full_results(tool_version=value))), value)
+        # Escaped where shown, even if a value with markup were ever read as a version.
+        with mock.patch.object(report, "TOOL_VERSION_FORM", re.compile(r".{1,64}", re.S)):
+            for value in HOSTILE:
+                page = render_html(make_full_results(tool_version=value))
+                self.assertEqual(tool_row(page), html.escape(value, quote=True))
+                self.assertNotIn(value, page)
+
+    def test_the_version_is_defined_once(self) -> None:
+        import shield
+
+        self.assertEqual(shield.__version__, "0.1.0")
+        self.assertEqual(shield.VERSION_LINE, f"S.H.I.E.L.D {shield.__version__}")
+        for path in [*(ROOT / "shield").glob("*.py"), *(ROOT / "demo").glob("*.py")]:
+            if path.name != "__init__.py":
+                text = path.read_text(encoding="utf-8")
+                self.assertNotRegex(text, r"(?<![\d.])0\.1\.0(?![\d.])", path.name)
+                self.assertNotIn("__version__ =", text, path.name)
+
+    def test_the_version_flag(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as raised:  # fmt: skip
+            main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertEqual(out.getvalue(), "S.H.I.E.L.D 0.1.0\n")

@@ -926,6 +926,17 @@ class ByHandTests(KillTestCase):
                         self.assertEqual(main(argv, docker=docker), 3)
                     self.assertEqual(len(docker.calls), calls)  # Nothing was run.
 
+    def test_the_version_flag(self) -> None:
+        # Decision D55: the tool's name and version, and no Docker command run.
+        docker = FakeDocker(self.clock)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as raised:  # fmt: skip
+            main(["--version"], docker=docker)
+        self.assertEqual(raised.exception.code, 0)
+        self.assertEqual(out.getvalue(), "S.H.I.E.L.D 0.1.0\n")
+        self.assertEqual(docker.calls, [])
+
     def test_the_command_runs_as_a_module(self) -> None:
         root = Path(__file__).resolve().parent.parent
         completed = subprocess.run(

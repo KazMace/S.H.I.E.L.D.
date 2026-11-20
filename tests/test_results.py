@@ -1676,5 +1676,105 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(imported & forbidden, set())
 
 
+# ---------------------------------------------------------------------------
+# Decision D55: the tool version on the results page, and the run tied by it
+# ---------------------------------------------------------------------------
+
+
+def versioned(version: Any = "0.1.0", **others: Any) -> Callable[[dict[str, Any]], None]:
+    """Every file records `version`, except those named in `others` (MISSING for no field)."""
+
+    def change(files: dict[str, Any]) -> None:
+        for key, data in files.items():
+            value = others.get(key.replace("-", "_"), version)
+            data.pop("tool_version", None)
+            if value is not MISSING:
+                data["tool_version"] = value
+
+    return change
+
+
+MISSING = object()
+
+
+def results_line(page: str) -> str:
+    found = re.search(r"<li>Results files: (.*?)</li>", page)
+    assert found, "no results files line"
+    return found.group(1)
+
+
+class ToolVersionPageTests(PageTestCase):
+    def test_the_version_is_shown_in_the_results_files_line(self) -> None:
+        code, page = self.page_for(mutate=versioned())
+        self.assertEqual(code, 0)
+        self.assertEqual(statuses(page), {1: "met", 2: "met", 3: "met", 4: "not tested"})
+        self.assertEqual(results_line(page), "tool S.H.I.E.L.D, results format version 1, tool "
+                         "version 0.1.0.")  # fmt: skip
+        self.assertNotIn("record no tool version", page)
+
+    def test_files_that_record_no_version_say_so(self) -> None:
+        # Every run before D55: no file records one, and they still tie together.
+        code, page = self.page_for()
+        self.assertEqual(code, 0)
+        self.assertEqual(results_line(page), "tool S.H.I.E.L.D, results format version 1. The files "
+                         "record no tool version.")  # fmt: skip
+        self.assertNotIn("Not shown</span>: the file", page)
+
+    def test_files_that_disagree_on_the_version_are_not_shown(self) -> None:
+        cases = {
+            "sealed has another version": versioned(sealed="0.2.0"),
+            "open records none": versioned(open=MISSING),
+            "the mid-run file has another version": versioned(midrun="0.2.0"),
+        }
+        for name, change in cases.items():
+            with self.subTest(case=name):
+                code, page = self.page_for(mutate=change)
+                self.assertEqual(code, 1)
+                # The page cannot tell which file is from the run, so none of them is shown.
+                self.assertEqual(statuses(page), {1: "not shown", 2: "not shown", 3: "not shown",
+                                                  4: "not tested"})  # fmt: skip
+                # Each of the 7 files says so in the files read; the 3 points and 4 observations too.
+                self.assertEqual(page.count("does not record the same tool version as the other files "
+                                            "of this run"), 7 + 3 + 4)  # fmt: skip
+                self.assertIn("Files that do not record the same tool version as the others are not "
+                              "shown", results_line(page))  # fmt: skip
+
+    def test_an_observation_with_another_version_is_not_shown_and_changes_no_point(self) -> None:
+        # Another version, or none beside files that record one (an older file copied in).
+        for key, other in [(key, other) for key in OBSERVATION_KEYS for other in ("0.2.0", MISSING)]:
+            with self.subTest(key=key, other=repr(other)):
+                code, page = self.page_for(mutate=versioned(**{key.replace("-", "_"): other}))
+                self.assertEqual(code, 0)
+                self.assertEqual(statuses(page), {1: "met", 2: "met", 3: "met", 4: "not tested"})
+                self.assertEqual(page.count("Not shown</span>: the file does not record the same tool "
+                                            "version"), 1)  # fmt: skip
+                self.assertTrue(results_line(page).startswith("tool S.H.I.E.L.D, results format "
+                                                              "version 1, tool version 0.1.0."))  # fmt: skip
+        # With no file for points 1 to 3, the observations must agree with each other.
+        no_points = {key: None for key in ("sealed", "open", "midrun")}
+        _code, page = self.page_for(no_points, mutate=versioned(socket="0.2.0"))
+        self.assertEqual(page.count("Not shown</span>: the file does not record the same tool version"), 4)
+
+    def test_a_version_in_a_form_the_page_does_not_read_is_not_shown(self) -> None:
+        for value in (5, None, [], "", "<b>1</b>", "1" * 33, "0.1.0 "):
+            with self.subTest(value=repr(value)):
+                code, page = self.page_for(mutate=versioned(sealed=value))
+                self.assertEqual(code, 1)
+                self.assertEqual(statuses(page)[1], "not shown")
+                self.assertEqual(statuses(page)[2], "met")
+                self.assertIn("The sealed results file records its tool version in a form this page "
+                              "does not read, so it cannot be tied to this run.", page)  # fmt: skip
+                self.assertNotIn("<b>1</b>", page)
+
+    def test_the_version_flag(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as raised:  # fmt: skip
+            rp.main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertEqual(out.getvalue(), "S.H.I.E.L.D 0.1.0\n")
+        self.assertFalse(self.out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
