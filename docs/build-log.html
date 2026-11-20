@@ -1138,6 +1138,60 @@
 </table>
 </div>
 
+<h2>20 November 2026 (later): two fixes from the blind check, and the blind check finished</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>20 November 2026, after the entry above</td></tr>
+  <tr><td>Step</td><td>After step 10. Two local commits (489100f and 4098531) on top of 4377b63, then two more blind-check batches (batch 4 and batch 5)</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>SHD-152 fixed, commit 489100f, <code>shield/controller.py</code> only. Cause: the &quot;numbers went down&quot; check compared the Witness's last record number only with the cursor of the look in hand. The end-of-run look starts from the run's start mark, so a fall back to the start mark was accepted and could give SEALED. Now the run state keeps the highest last record number each Witness instance has shown, and both places that read the Witness's records check against it. A lower number raises the existing error, &quot;the Witness's record numbers went down&quot;, so the checks are NOT PROVEN. There is no new verdict and no new wording. Four tests were added in <code>tests.test_controller.RecordNumberTests</code>: <code>test_the_end_of_run_look_falling_back_to_the_start_mark_is_not_proven</code>, <code>test_the_end_of_run_look_falling_back_between_the_start_and_the_highest_is_not_proven</code>, <code>test_record_numbers_that_stay_the_same_or_rise_are_still_sealed</code> and <code>test_records_held_back_are_said_as_such</code>. The last one pins the records-held-back guard, which the earlier checker found no test pinned.</li>
+      <li>SHD-275 fixed, commit 489100f, <code>shield/report.py</code> only (the function <code>_what_the_run_did</code> and a new helper <code>_ran_state</code>). Cause: the summary box counted the checks and assumed each one sent a test message. It now uses the same fields as the per-check rows. When no check was run it says &quot;No check was run.&quot; When checks were run and none has proof, it says, for example, &quot;This run made 4 checks. Each has no proof that the test ran inside the sandbox.&quot; When some have proof and some do not, it names each count. When every send is recorded, the old sentence is unchanged. Five tests were added in <code>tests.test_report.PlainSummaryTests</code>: <code>test_the_box_says_no_check_was_run_when_the_file_records_none</code>, <code>test_the_box_does_not_say_a_message_was_sent_when_there_is_no_proof_it_was</code>, <code>test_the_box_says_each_kind_of_check_for_a_mixed_file</code>, <code>test_the_box_keeps_its_sentence_when_every_send_is_recorded</code> and <code>test_the_owners_sandbox_sentence_is_pinned_as_written</code>. The last one pins the owner's sandbox sentence as a literal.</li>
+      <li>SHD-141 rewritten, commit 4098531. The row now names run 94bfdb and the sentence that <code>make_samples.py</code> adds. The samples were not changed.</li>
+      <li>Commit 4098531 also holds the blind-check marks of 20 November for the 121 older rows, decision D55 and the earlier build log entry above.</li>
+      <li>Two more tests after batch 4, tests only, with <code>shield/controller.py</code> byte for byte unchanged: <code>tests.test_controller.RecordNumberTests.test_the_end_of_run_look_falling_back_by_exactly_one_is_not_proven</code> and <code>test_a_mark_that_falls_below_a_number_shown_earlier_is_not_proven</code>. Each fails with its fault planted and passes without it.</li>
+      <li>Blind check batch 4 and batch 5, run by an independent checker on commit 4098531. Batch 4 is 11 rows: SHD-152, SHD-275, SHD-141, the seven Demonstration rows (SHD-124, SHD-127 and SHD-228 to SHD-232) and SHD-233. Batch 5 is the 32 Watch rows. The marks from both were applied to <code>TESTING.html</code> on 20 November 2026 and are committed with this entry.</li>
+      <li>Documents updated: this entry; the proof list (<code>TESTING.html</code>, batch 4 and batch 5 marks applied); the private handover.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The builder's runs for the two fixes: <code>tests.test_controller</code> ran 248 tests, OK. <code>tests.test_report</code> ran 319, <code>tests.test_watch</code> 172 and <code>tests.test_results</code> 98, all OK. For SHD-275 the builder compared the writer before and after on 143 results files. Exactly the 8 files named by the checker render differently, and the six sample reports are byte for byte the same as before. For the two tests added after batch 4, the builder's run of <code>tests.test_controller</code> was 250 tests, OK.</li>
+      <li>Batch 4, checker's runs on the real tree: <code>tests.test_controller</code> 248 tests, OK; <code>tests.test_report</code> 319, OK; <code>tests.test_demo</code> 162, OK with 1 skipped. The skipped test is the real-Docker end-to-end test. The checker skipped it on purpose because it looks up a real name on the network. The checker planted 62 faults and 57 were caught.</li>
+      <li>Batch 4 results: 6 pass, 4 partly, 1 FAIL. SHD-124, SHD-127, SHD-228, SHD-230, SHD-231 and SHD-232 pass. SHD-152 is partly: the checker's own run gave NOT PROVEN in every case, and SEALED with the new guard switched off, but a fall of exactly one below the highest number was pinned by no test. SHD-275 FAIL: the untrue sentence is gone on all 8 pages and all 17 report faults were caught, but the row's word limit is broken on real pages. 38 of 130 run boxes are over 120 words, and one of them, run-e6f388ed1b7c, has 158. 9 of 13 watch boxes have 154 to 159 words. The tests allow 140 and 160, and no page with a notice is in the length test. SHD-141 is partly: every fact is true by comparison, no test pins it, and the row cites the roadmap, which says nothing about the samples. SHD-229 is partly: &quot;one already gone is not a problem&quot; is pinned by no test, because the fake Docker never makes anything gone. SHD-233 is partly: true by reading <code>.gitignore</code> and by <code>git check-ignore</code>, with no test.</li>
+      <li>Batch 5, checker's runs: <code>tests.test_watch</code> 172 tests, OK; <code>tests.test_kill</code> 55, OK; 0 skipped. The checker planted 127 distinct faults and 124 were caught. The checker threw away its first fault pass because stale compiled files were reused, and ran every fault again with the cache deleted.</li>
+      <li>Batch 5 results: 30 pass, 1 partly, 1 FAIL. SHD-093 FAIL: a step back in the Witness's last record number raises an alarm only when it falls below the watch's cursor. In the checker's run a paged reply said the last record was 5, and the next said 2 (the highest record read) with no records. Nothing was raised and records 3 to 5 were never read. It needs a Witness that contradicts itself, by a bug or by tampering on the admin channel. The other signs in the row are caught and pinned. SHD-213 is partly: &quot;said once&quot; is not pinned where a run's results arrive after a stray copy. With the guard <code>before == STRAY</code> in <code>_judge_control</code> removed, the copy is said twice and no test fails.</li>
+      <li>Smaller notes from batch 5, on rows that still pass: SHD-223 (removing <code>_begin_ending()</code> from <code>_end_early</code> is caught by no test) and SHD-089 (&quot;about once a second&quot; is pinned loosely: a 3-second look is caught only by other timing tests).</li>
+      <li>Together, batch 4 and batch 5 are 43 rows: 36 pass, 5 partly, 2 FAIL. Every proof row has now had a blind check at least once.</li>
+      <li>The proof list now stands at 306 rows: 270 pass, 24 partly, 2 FAIL (SHD-093 and SHD-275), 10 not proven and 0 not checked. That is the count of the last column of each row in <code>TESTING.html</code> with the marks applied. The entry above gave 234 pass, 19 partly, 3 FAIL, 10 not proven and 40 not checked or not checked again, before batches 4 and 5.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>SHD-152 and SHD-275 were two of the three FAILs of the entry above. After the fixes and batch 4, SHD-152 is partly and SHD-275 is still FAIL, for a different reason (the length of the boxes). SHD-141 is partly.</li>
+      <li>The blind check found a new FAIL, SHD-093, in the Watch rows.</li>
+      <li>The planted faults show that the tests fail when the code is broken in those ways. They show nothing about faults nobody planted.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>These wait for Kaiser Mace. None is decided.</li>
+      <li>1. SHD-093: the fix is in <code>shield/watch.py</code>. It is not started.</li>
+      <li>2. SHD-275: either shorten the boxes, or change the promised lengths and tighten the tests. Kaiser Mace is to choose.</li>
+      <li>3. SHD-152 stays partly until a blind checker marks it again.</li>
+      <li>4. The D55 entry in the decision record has no &quot;Decided by&quot; line.</li>
+      <li>5. The 24 partly rows, mostly limits or cases that no test pins.</li>
+      <li>6. Out-of-date mentions of run 16c38c: <code>docs/roadmap.html</code>, <code>docs/decisions.html</code> (the D53 area) and <code>CHANGELOG.md</code> still describe <code>docs/results.html</code> as made from 16c38c, though it is now made from 94bfdb, and <code>CHANGELOG.md</code> says the samples are from 16c38c. To be handled in the full review of the documents.</li>
+      <li>7. The &quot;start here&quot; page and the operator quick-start have no proof row.</li>
+      <li>8. A real non-technical reader is still needed for demo pass mark point 4.</li>
+      <li>9. Nothing is pushed. <code>origin/main</code> is at 02789c6. The marks of batch 4 and batch 5 in <code>TESTING.html</code>, the two tests added after batch 4 and this entry are committed locally together. The full review of the documents still comes before anything is made public.</li>
+      <li>The limits of the earlier rounds stand.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

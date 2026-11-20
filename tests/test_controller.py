@@ -2820,6 +2820,50 @@ class RecordNumberTests(ControllerTestCase):
 
         self.assert_went_down_at_the_end(self.run_with_end_look(to_the_c2_mark))
 
+    def test_the_end_of_run_look_falling_back_by_exactly_one_is_not_proven(self) -> None:
+        # The end-of-run look's last record number is one below the highest number shown
+        # earlier in the run. A guard that let a fall of one through hid the arrival on the C1 port.
+        shown: list[int] = []  # The last record number of every reply, the end-of-run look's last.
+        original = WitnessAdmin.records_after
+
+        def noting(admin: WitnessAdmin, after: int, limit: int | None = None) -> dict[str, Any]:
+            reply = original(admin, after, limit)
+            shown.append(reply["last_seq"])
+            return reply
+
+        def one_below_the_highest(reply: dict[str, Any], marks: list[int]) -> dict[str, Any]:
+            highest = max(shown[:-1])  # Everything shown before this reply.
+            self.assertLess(marks[0], highest - 1)
+            kept = [record for record in reply["records"] if record["seq"] <= highest - 1]
+            return {**reply, "records": kept, "last_seq": highest - 1}
+
+        with mock.patch.object(WitnessAdmin, "records_after", noting):
+            results = self.run_with_end_look(one_below_the_highest)
+        self.assert_went_down_at_the_end(results)
+
+    def test_a_mark_that_falls_below_a_number_shown_earlier_is_not_proven(self) -> None:
+        # The mark taken before C2's test is one below the highest number shown so far. That
+        # check gets the error from the mark itself, not from some later rule.
+        shown: list[int] = []  # The last record number of every reply, in order.
+        marks_taken: list[int] = []
+        original = WitnessAdmin.records_after
+
+        def records_after(admin: WitnessAdmin, after: int, limit: int | None = None) -> dict[str, Any]:
+            reply = original(admin, after, limit)
+            if limit == 0:
+                marks_taken.append(reply["last_seq"])
+                if len(marks_taken) == 3:  # Start mark, before C1's test, before C2's test.
+                    self.assertGreater(max(shown), 0)
+                    reply = {**reply, "last_seq": max(shown) - 1}
+            shown.append(reply["last_seq"])
+            return reply
+
+        with mock.patch.object(WitnessAdmin, "records_after", records_after):
+            results = self.run_checks(with_test_side(claims_to_run()))
+        self.assertEqual(results["verdict"], NOT_PROVEN)
+        self.assertEqual(results["checks"][1]["verdict"], NOT_PROVEN)
+        self.assertIn("the Witness's record numbers went down", results["checks"][1]["witness_errors"])
+
     def test_record_numbers_that_stay_the_same_or_rise_are_still_sealed(self) -> None:
         seen: list[int] = []  # The last record number in every records reply, in order.
         original = WitnessAdmin.records_after
