@@ -1192,6 +1192,120 @@
 </table>
 </div>
 
+<h2>22 November 2026: SHD-093 fixed, and out-of-date mentions of run 16c38c corrected</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>22 November 2026</td></tr>
+  <tr><td>Step</td><td>After step 10. Open issues 1 and 6 of the entry above. Not committed.</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>SHD-093 fixed, <code>shield/watch.py</code> only. Cause: a step back in the Witness's last record number raised the <code>witness-gap</code> alarm only when it fell below the watch's cursor (the highest record it had read). Now the watch keeps the last record number the current Witness instance has shown. A reply with a lower one raises the existing <code>witness-gap</code> alarm, with the cursor, the higher number and the lower one in its details, even when it is not below the cursor. The lower number then becomes the one kept, so the alarm is raised once for each step back and not on every tick while the number stays low. A restart (a new instance) starts the number again at 0, as it does the cursor. A fall below the cursor still raises only the alarm it raised before, so one event gives one alarm. The other signs in the row are unchanged. This is the same idea as the SHD-152 fix in the Controller, which keeps the highest last record number for each Witness instance; the watch alarms and carries on where the Controller gives NOT PROVEN.</li>
+      <li>Five tests added in <code>tests.test_watch.TripwireTests</code>: <code>test_a_step_back_within_one_paged_poll_alarms</code> (the blind checker's case: page 1 gives records 1 and 2 and says the last is 5, page 2 gives none and says 2), <code>test_a_fall_of_one_below_the_highest_alarms</code> (with the cursor at and below the lower number), <code>test_a_step_back_across_two_polls_alarms_once</code>, <code>test_lower_numbers_after_a_restart_are_not_a_step_back</code> and <code>test_numbers_that_never_fall_are_no_alarm_when_read_in_pages</code>.</li>
+      <li>Out-of-date mentions of run 16c38c. <code>docs/roadmap.html</code> (step 10) now says the results page is made from demonstration run 94bfdb of 20 November 2026, with points 1 to 3 met and point 4 not tested. <code>docs/decisions.html</code> (D53) and <code>CHANGELOG.md</code> (step 10 and D54) keep what they say about 19 November and gain a note dated 22 November 2026: on 20 November 2026 the page and the samples were made again from run 94bfdb (see the entry of that date). The figures in the notes are taken from <code>docs/results.html</code> as it stands.</li>
+      <li>Documents updated: <code>CHANGELOG.md</code> (a new entry for SHD-093, and the notes above), <code>docs/decisions.html</code>, <code>docs/roadmap.html</code> and this entry. <code>TESTING.html</code> was not changed.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The builder's runs. The first three new tests fail on the code before the fix (commit 14d13aa) and pass after it. The other two pass on both, as they should: they guard against false alarms.</li>
+      <li>Planted faults, one at a time, each restored and checked by its checksum: the new check removed; the number never kept; <code>&lt;=</code> in place of <code>&lt;</code>; the check off by one; no reset on a restart; the number never lowered after a step back; the number kept only within one poll. Each of the seven was caught by at least one new test.</li>
+      <li>Whole modules, one at a time, on the fixed tree: <code>tests.test_controller</code> 250, <code>tests.test_demo</code> 162, <code>tests.test_kill</code> 55, <code>tests.test_probe</code> 66, <code>tests.test_report</code> 319, <code>tests.test_results</code> 98, <code>tests.test_watch</code> 177 and <code>tests.test_witness</code> 140. All OK, 1,267 in all. These are the builder's figures, not a checker's.</li>
+      <li>The figures in the new notes were read from <code>docs/results.html</code>: network attached 2026-11-20T01:10:43.148Z, first alarm 0.668 seconds later, network cut 0.511 seconds and stop 2.832 seconds after the alarm, both confirmed by Docker.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>In the builder's runs the watch now raises an alarm for the blind checker's case, and records 3 to 5 are read once the Witness shows them again.</li>
+      <li>The roadmap, the decision record and the changelog no longer say or suggest that <code>docs/results.html</code> or the samples are made from run 16c38c today.</li>
+      <li>The planted faults show that the tests fail when the code is broken in those ways. They show nothing about faults nobody planted.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>SHD-093 stays FAIL in <code>TESTING.html</code> until a blind checker marks it again.</li>
+      <li>The number kept is not set from the watch's first look at the Witness. It needs no setting there: a fall below that first number is also below the cursor and alarms as before. A fault that left it out could not be caught, so the line was left out.</li>
+      <li>In <code>TESTING.html</code>, rows SHD-267, SHD-270, SHD-273, SHD-274, SHD-286, SHD-287, SHD-298 and SHD-299 name run 16c38c as runs checked on 19 and 20 November. None says the page is made from it today.</li>
+      <li>Open issues 2 to 5 and 7 to 9 of the entry above are unchanged.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
+<h2>22 November 2026: the summary box lengths in row SHD-275 restated, and D55 given its "Decided by" line</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>22 November 2026</td></tr>
+  <tr><td>Step</td><td>After step 10. Open issues of the entry of 20 November 2026 (SHD-275 FAIL, and D55 with no "Decided by" line). Not committed.</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>SHD-275. The row promised a box of about 120 words on a run page and up to about 150 on a watch page. The blind check of 20 November 2026 found real pages over both. Kaiser Mace chose on 22 November 2026 to change the promise to what the report writer does, not to shorten the boxes. No report wording was changed, so the sample reports are as they were.</li>
+      <li>Cause, measured on the test pages: the box is over length when a notice is recorded, because every notice is said in the box. With no notice a run box is 89 to 135 words and a watch box 128 to 160. A notice the tool knows adds 31 to 54 words on a run page and 42 to 62 on a watch page. A notice it does not know is quoted as recorded, cut at 2,000 characters.</li>
+      <li>The row's text in <code>TESTING.html</code> now says: with no notice, about 120 words on a run page and never more than 140, and up to 160 on a watch page; each notice the tool knows adds at most 65 words; a notice it does not know is quoted, cut at 2,000 characters. Only the claim was changed. Its mark stays FAIL until a blind checker marks it again.</li>
+      <li>One test added, <code>tests.test_report.PlainSummaryTests.test_a_notice_adds_only_its_own_words_to_the_box</code>. On a SEALED run, a LEAK run, a watch and a watch in which the kill switch acted, it checks the box with no notice against 140 or 160 words, each of the five known notices (said, and at most 65 words added), all five at once, and a notice of 5,000 words that the tool does not know (said, and cut). It also fails when a sixth known notice is added, so a new notice is not left out of the test.</li>
+      <li>D55 in <code>docs/decisions.html</code> now reads "Decided by: Kaiser Mace", as he said on 22 November 2026.</li>
+      <li>Documents updated: <code>CHANGELOG.md</code>, <code>docs/decisions.html</code>, <code>TESTING.html</code> (the claim of SHD-275 only) and this entry.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>The builder's runs: <code>tests.test_report</code> in full, 320 tests, OK.</li>
+      <li>Planted faults, one at a time, made in memory and each put back: a known notice made 20 words longer; the cut on text taken from the results file removed; notices not said at all; a sixth known notice added; the box with no notice made 50 words longer. The new test failed for each of the five and passed again after.</li>
+      <li>A blind check the same day found one gap: the test followed the writer's own limit, so it still passed with the cut moved from 2,000 to 5,000 characters. The test was tightened to count the quoted words of a 5,000-word notice (exactly 400 must be quoted). With the cut set to 5,000, 2,010, 2,005, 1,995, 1,990 and 1,900 characters in turn, it failed each time. A second notice with no spaces pins the cut to the character: exactly 2,000 are quoted, and a cut of 2,001 or 1,999 fails. The row's words on a known notice were also made exact: its explanation and the words that lead into it, at most 65 in all.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>The row now promises what the tests pin, on pages with and without a notice.</li>
+      <li>The real pages in <code>reports/</code> were not rendered again by the builder. The blind check of 20 November 2026 counted them: runs 67 to 139 words and 158 with the loopback notice, watches 126 to 159. Each is inside the new limits.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>SHD-275 stays FAIL in <code>TESTING.html</code> until a blind checker marks it again.</li>
+      <li>A box with several notices is long: each adds its own words, and up to 50 notices are said. Of the 143 results files in <code>reports/</code>, one records a notice and none records more than one.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
+<h2>22 November 2026: blind check of SHD-093, SHD-152 and SHD-275</h2>
+<div class="scroll">
+<table>
+  <tr><th>Field</th><th>Entry</th></tr>
+  <tr><td>Date</td><td>22 November 2026</td></tr>
+  <tr><td>Step</td><td>After step 10. The check of the two entries above, and the re-mark of SHD-152 left open on 20 November 2026. Not committed.</td></tr>
+  <tr><td>What was done</td><td>
+    <ul>
+      <li>An independent blind checker marked three rows on commit 14d13aa plus the uncommitted changes of the two entries above. It ran the tests itself, one module at a time, wrote its own cases, and planted faults one at a time in a checksummed scratch copy. It changed nothing in the repository. Its marks were applied to <code>TESTING.html</code> with the marking tool.</li>
+      <li>SHD-275 took four rounds. The first three gave partly, and the builder tightened the test after each: the cut at 2,000 characters was first not checked as a number, then checked only to within 25 characters, and is now checked to the character; then pages for results files that disagree with themselves and for watches with warnings were added to the length test. The builder also made the row's words on a known notice exact.</li>
+    </ul>
+  </td></tr>
+  <tr><td>How it was checked</td><td>
+    <ul>
+      <li>SHD-093: the checker's own runs against the real watch. The failing case of 20 November (last record 5, then 2) now alarms, and so do a fall after the page limit, after a restart, while records are still being paged, a fall then a rise, two falls, a fall to 0, a fall on the first reply after the baseline and a rise then a fall. Ten of its cases fail on the code before the fix. The other signs in the row still alarm. 7 faults planted, 7 caught. <code>tests.test_watch</code>: 177 tests, OK.</li>
+      <li>SHD-152: the two tests added on 20 November exist and pass, and the fault missed that day (a fall of exactly one allowed) is caught by both. 11 faults planted, 10 caught. <code>tests.test_controller</code>: 250 tests, OK.</li>
+      <li>SHD-275: all 143 results files in <code>reports/</code> rendered and the box words counted as the tests count them. Runs with no notice: 67 to 139 words. The one run with a notice: 158, of which the notice adds 42. Watches, none with a notice: 126 to 159. In the last round every planted fault that made the row untrue was caught. <code>tests.test_report</code>: 320 tests, OK.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Result</td><td>
+    <ul>
+      <li>SHD-093 pass (was FAIL). SHD-152 pass (was partly). SHD-275 pass (was FAIL).</li>
+      <li>The proof list now has 306 rows: 273 pass, 23 partly, 10 not proven and 0 FAIL.</li>
+    </ul>
+  </td></tr>
+  <tr><td>Open issues</td><td>
+    <ul>
+      <li>SHD-152: one planted fault is still not caught, the guard for a number below the cursor switched off. The guard for the highest number gives the same NOT PROVEN, so the verdict does not change.</li>
+      <li>SHD-275: "about 120 words" on a run page is a loose figure; only the limit of 140 is tested. A box well under its limit can grow and stay inside it without a test failing, and the row stays true. No real page has a notice the tool does not know, or a watch with a notice; those lengths are shown on test pages only.</li>
+      <li>The whole suite was last run in full by the builder before the SHD-275 test changes (1,267 tests). Since then only <code>tests/test_report.py</code> changed, and that module was run in full after each change (320 tests).</li>
+      <li>The checker's marks, report and scripts are kept outside the repository.</li>
+    </ul>
+  </td></tr>
+</table>
+</div>
+
 <h2>Template for future entries</h2>
 <div class="sample">
 <h3>Template (copy below the last entry; do not edit past entries)</h3>

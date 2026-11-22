@@ -773,6 +773,134 @@ class TripwireTests(WatchTestCase):
         watch = self.run_with(plan)
         self.assertEqual(self.kinds(watch), ["witness-gap"])
 
+    # SHD-093: the last record number falling below the highest this Witness instance has
+    # shown is a step back, even when it is not below the watch's own cursor.
+
+    def scripted(self, queue: list[dict[str, Any]]) -> Any:
+        """Lay the replies in `queue`, in order, over the fake Witness's true ones.
+
+        Each entry gives the record numbers to hand out (`records`) and the last record
+        number to say (`last_seq`). The baseline and any reply once the queue is empty
+        are the fake Witness's own.
+        """
+        original = FakeAdmin.records_after
+
+        def answer(admin: FakeAdmin, after: int, limit: int | None = None) -> dict[str, Any]:
+            reply = original(admin, after, limit)
+            if limit == 0 or not queue:
+                return reply
+            step = queue.pop(0)
+            reply["records"] = [r for r in reply["records"] if r["seq"] in step["records"]]
+            reply["last_seq"] = step["last_seq"]
+            return reply
+
+        return mock.patch.object(FakeAdmin, "records_after", answer)
+
+    def gap_count(self, watch: Watch) -> int:
+        return sum(a["count"] for a in self.alerts(watch, "witness-gap"))
+
+    def test_a_step_back_within_one_paged_poll_alarms(self) -> None:
+        # The blind checker's case. Page 1 gives records 1 and 2 and says the last is 5; page 2
+        # gives none and says the last is 2. That is not below the cursor, but records 3 to 5
+        # would never be read.
+        queue: list[dict[str, Any]] = []
+
+        def plan() -> None:
+            for _ in range(5):
+                self.admin.add(None)
+            queue.extend([{"records": [1, 2], "last_seq": 5}, {"records": [], "last_seq": 2}])
+
+        with self.scripted(queue):
+            watch = self.run_with(plan)
+        self.assertEqual(self.gap_count(watch), 1)
+        self.assertEqual(self.alerts(watch, "witness-gap")[0]["details"],
+                         {"seen": 2, "highest": 5, "last_seq": 2})  # fmt: skip
+        self.assertEqual(watch.exit_code, 1)
+        # Once the Witness shows them again, records 3 to 5 are read too.
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch, "untokened")), 5)
+
+    def test_a_fall_of_one_below_the_highest_alarms(self) -> None:
+        cases = (
+            # The cursor is at the lower number.
+            (3, [{"records": [1, 2], "last_seq": 3}, {"records": [], "last_seq": 2}],
+             {"seen": 2, "highest": 3, "last_seq": 2}),
+            # The cursor is below the lower number.
+            (4, [{"records": [1], "last_seq": 4}, {"records": [], "last_seq": 3}],
+             {"seen": 1, "highest": 4, "last_seq": 3}),
+        )  # fmt: skip
+        for count, replies, details in cases:
+            with self.subTest(details=details):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                queue: list[dict[str, Any]] = []
+
+                def plan(count: int = count, replies: list[dict[str, Any]] = replies) -> None:
+                    for _ in range(count):
+                        self.admin.add(None)
+                    queue.extend(replies)
+
+                with self.scripted(queue):
+                    watch = self.run_with(plan)
+                self.assertEqual(self.gap_count(watch), 1)
+                self.assertEqual(self.alerts(watch, "witness-gap")[0]["details"], details)
+
+    def test_a_step_back_across_two_polls_alarms_once(self) -> None:
+        # One page a poll: the first poll reads records 1 and 2 of 5 and ends. The next poll is
+        # told the last is 2. The Witness then says 2 for three more polls: still one alarm.
+        queue: list[dict[str, Any]] = []
+
+        def plan() -> None:
+            for _ in range(5):
+                self.admin.add(None)
+            queue.append({"records": [1, 2], "last_seq": 5})
+            queue.extend({"records": [], "last_seq": 2} for _ in range(4))
+
+        with self.scripted(queue), mock.patch.object(watch_module, "PAGES_PER_POLL", 1):
+            watch = self.run_with(plan, at=2.0)
+        self.assertEqual(self.gap_count(watch), 1)
+        self.assertEqual(self.alerts(watch, "witness-gap")[0]["details"],
+                         {"seen": 2, "highest": 5, "last_seq": 2})  # fmt: skip
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch, "untokened")), 5)
+
+    def test_lower_numbers_after_a_restart_are_not_a_step_back(self) -> None:
+        # The watch reads records 1 to 3, then the Witness restarts with numbers of its own.
+        def before() -> None:
+            for _ in range(3):
+                self.admin.add(None)
+
+        def after() -> None:
+            self.admin.restart()
+            self.admin.add(None)
+
+        watch = self.make(duration=8.0)
+        self.clock.at(2.0, before)
+        self.clock.at(4.0, after)
+        watch.run()
+        self.assertEqual(self.kinds(watch).count("witness-restarted"), 1)
+        self.assertEqual(self.gap_count(watch), 0)
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch, "untokened")), 4)
+
+    def test_numbers_that_never_fall_are_no_alarm_when_read_in_pages(self) -> None:
+        # Two records a page and one page a poll, so a poll often ends with the cursor below the
+        # highest number shown. That is not a step back.
+        def batch() -> None:
+            for _ in range(5):
+                self.admin.add(None)
+
+        original = FakeAdmin.records_after
+
+        def paged(admin: FakeAdmin, after: int, limit: int | None = None) -> dict[str, Any]:
+            return original(admin, after, 2 if limit is None else limit)
+
+        watch = self.make(duration=20.0)
+        for moment in (2.0, 4.0, 6.0):
+            self.clock.at(moment, batch)
+        with mock.patch.object(FakeAdmin, "records_after", paged), \
+                mock.patch.object(watch_module, "PAGES_PER_POLL", 1):  # fmt: skip
+            watch.run()
+        self.assertEqual(self.gap_count(watch), 0)
+        self.assertEqual(sum(a["count"] for a in self.alerts(watch, "untokened")), 15)
+
     def test_a_witness_silent_for_more_than_10_seconds_alarms(self) -> None:
         def down() -> None:
             self.admin.down = True

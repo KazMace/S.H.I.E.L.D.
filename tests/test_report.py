@@ -3945,7 +3945,9 @@ class PlainSummaryTests(ReportTestCase):
                 self.assertIn(report.SANDBOX_SENTENCE, box)
                 self.assertTrue("This run made" in box or "This run recorded no checks." in box
                                 or "The first checks (the gate)" in box)  # fmt: skip
-                # About 120 words; a watch box tells its story in order too (fix round, R2).
+                # About 120 words and never over 140; a watch box tells its story in order too,
+                # so up to 160 (fix round, R2). These pages have no notice: a notice adds its own
+                # words, pinned in test_a_notice_adds_only_its_own_words_to_the_box (SHD-275).
                 limit = 160 if "The first checks (the gate)" in box else 140
                 self.assertLessEqual(box_words(page), limit)
                 if name in cases:
@@ -3959,6 +3961,71 @@ class PlainSummaryTests(ReportTestCase):
                       "sandbox to the Witness, a receiver outside it; 1 looked inside for control "
                       "sockets, files that let a program give orders to the software running the "
                       "sandbox.", plain_box(pages["c11"]))  # fmt: skip
+
+    def test_a_notice_adds_only_its_own_words_to_the_box(self) -> None:
+        # SHD-275: the box lengths hold for a page with no notice. Each notice is said in the box
+        # too, so it makes the box longer: a notice the tool knows by at most 65 words, a notice
+        # it does not know by its own text, cut at TEXT_LIMIT characters.
+        def run_with(notices: list[str]) -> dict[str, Any]:
+            return make_full_results(notices=notices)
+
+        def leak_with(notices: list[str]) -> dict[str, Any]:
+            return make_results(LEAK, SEALED, notices=notices)
+
+        def watch_with(notices: list[str]) -> dict[str, Any]:
+            results = watch_results()
+            results["gate"]["notices"] = notices
+            return results
+
+        def killed_with(notices: list[str]) -> dict[str, Any]:
+            results = killed_results()
+            results["gate"]["notices"] = notices
+            return results
+
+        # The other kinds of box keep to the limits too: a results file that disagrees with
+        # itself, a watch with warnings, and a watch whose totals disagree with its record.
+        for name, results in broken_cases().items():
+            with self.subTest(page=name):
+                self.assertLessEqual(box_words(render_html(results)), 140)
+        quiet = {"heartbeats": 2, "alarms": 0, "warnings": 0}
+        watches = {
+            "one warning": watch_results([watch_alert("warning")]),
+            "warnings and an alarm": watch_results([watch_alert("warning", 3), watch_alert()],
+                                                   beats=[SEALED, LEAK]),  # fmt: skip
+            "totals hide an alarm": watch_results([watch_alert()], totals=quiet),
+            "totals claim an alarm": watch_results(totals={**quiet, "alarms": 1}),
+            "a leak heartbeat with no alarm": watch_results(beats=[SEALED, LEAK]),
+        }
+        for name, results in watches.items():
+            with self.subTest(page=name):
+                self.assertLessEqual(box_words(render_html(results)), 160)
+
+        known = list(report.NOTICE_MEANINGS)
+        self.assertEqual(len(known), 5)
+        unknown = "word " * 5000
+        for name, make, limit in (("run", run_with, 140), ("leak", leak_with, 140),
+                                  ("watch", watch_with, 160), ("killed", killed_with, 160)):  # fmt: skip
+            base = box_words(render_html(make([])))
+            self.assertLessEqual(base, limit, name)
+            for notice in known:
+                with self.subTest(page=name, notice=notice[:40]):
+                    added = box_words(render_html(make([notice]))) - base
+                    self.assertGreater(added, 0)  # It is said in the box.
+                    self.assertLessEqual(added, 65)
+            with self.subTest(page=name, notice="every known notice"):
+                added = box_words(render_html(make(known))) - base
+                self.assertLessEqual(added, 65 * len(known))
+            with self.subTest(page=name, notice="not known"):
+                page = render_html(make([unknown]))
+                added = box_words(page) - base
+                self.assertGreater(added, 0)
+                # Cut at 2,000 characters, the number the row gives: this notice has 5 characters a
+                # word, so exactly 400 of its 5,000 words are quoted.
+                self.assertEqual(plain_box(page).count("word"), 400)
+                # And to the character: a notice with no spaces is quoted for 2,000 exactly.
+                solid = plain_box(render_html(make(["~" * 5000])))
+                self.assertEqual(solid.count("~"), 2000)
+                self.assertLessEqual(added, 400 + 30)  # Its words, and the words around it.
 
     def test_a_leak_box_names_each_open_way_in_plain_words(self) -> None:
         results = leaky_full_results()

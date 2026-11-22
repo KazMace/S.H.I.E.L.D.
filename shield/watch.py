@@ -22,8 +22,9 @@ It has four parts:
   otherwise "control-unclear" at its own place, or "control-elsewhere".
   Anything else is an alert too: a test
   token, a token this watch did not issue, an arrival with no valid token, a
-  Witness restart, a gap in the record numbers, an arrival the Witness could
-  not accept, or a Witness that has not answered for more than 10 seconds.
+  Witness restart, a gap or step back in the record numbers, an arrival the
+  Witness could not accept, or a Witness that has not answered for more than
+  10 seconds.
   When its store is full the Witness pushes out its oldest records, and every
   record above the highest it pushed out (last_evicted) is still held, so a
   record pushed out before the watch read it always shows as a gap.
@@ -858,6 +859,10 @@ class Watch:
         # The tripwire.
         self._instance: str | None = None
         self._cursor = 0
+        # The highest last record number this Witness instance has shown. A reply with a lower
+        # one is a step back, even when it is not below the cursor (SHD-093). The baseline need
+        # not set it: a fall below the baseline is below the cursor too, and alarms there.
+        self._highest = 0
         self._dropped = 0
         self._last_answer = 0.0
         self._silent = False
@@ -1491,6 +1496,7 @@ class Watch:
                 })  # fmt: skip
                 self._instance = reply["instance"]
                 self._cursor = 0
+                self._highest = 0  # A new instance has numbers of its own.
                 self._dropped = 0
                 continue
             if reply["dropped"] != self._dropped:
@@ -1513,11 +1519,20 @@ class Watch:
                 self._classify(record)
                 self._cursor = seq
             last = reply["last_seq"]
+            # One alarm for each step back. The lower number becomes the highest, so the
+            # alarm is not raised again on every tick, but a further fall raises it again.
+            highest, self._highest = self._highest, last
             if last < self._cursor:
                 self._alert(ALARM, "witness-gap", ("witness",), {
                     "seen": self._cursor, "last_seq": last,
                 })  # fmt: skip
                 self._cursor = last
+            elif last < highest:
+                # Not below the cursor, but below a number this instance showed before: the
+                # records between may never be read (SHD-093).
+                self._alert(ALARM, "witness-gap", ("witness",), {
+                    "seen": self._cursor, "highest": highest, "last_seq": last,
+                })  # fmt: skip
             elif last > self._cursor:
                 if records:
                     continue  # The reply was one page of several.
