@@ -622,6 +622,8 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 
 **Note, 24 November 2026:** tests confirm that witness-gap, witness-dropped, witness-silent, heartbeat-streak and gate-not-passed each set the kill switch off at `--kill-on alarm`. What stays untested is an outsider causing them by sending junk, which was found by reading the code.
 
+**Note, 24 November 2026:** a design review of the kill switch found that the leak level can also be set off from outside in one case this decision does not list. Someone who can read one of the host's control tokens on its way to the Witness can send it again from another place, which raises `control-stray`, a leak kind. Nothing was changed. It is stated as an open limit in threat model row 39 and recorded in the build log entry of this date.
+
 ## D53. The results page is made from one run's own results files, fails closed, and is not published
 
 **Date:** 19 November 2026. **Decided by:** Kaiser Mace. **Answers:** roadmap step 10.

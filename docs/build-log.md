@@ -1170,6 +1170,8 @@ Every build step gets an entry here: what was done, how it was checked, and what
 6. Low. A hand kill (SIGUSR1) sent before the 2-second look is answered "already stopped the container", before the stop is confirmed to have held (`shield/watch.py` 1057).
 7. Low. `seconds_from_arrival_to_stop` takes the Witness's clock from the host's clock. A difference between the two clocks distorts it, and no document says so (`shield/kill.py` 641).
 
+Note, later on 24 November 2026: findings 1 and 2 were checked against the code by the main session (`LEAK_KINDS` in `shield/kill.py` holds `control-stray`; after a stop the kill switch plans one more look and no more). Both are now stated as open limits in threat model rows 39 and 10, with a dated note under decision D52. No code was changed.
+
 The reviewer did not verify: how a paused container behaves, how Docker restart policies act with `docker kill`, whether traffic sent into the sandbox can raise `host-traffic` at the alarm level, and row 33's claim that every report with a kill says so.
 
 ## Template for future entries
