@@ -1,6 +1,6 @@
 # S.H.I.E.L.D
 
-New here and not technical? Start with [docs/start-here.html](docs/start-here.html).
+New here? Start with [docs/for-funders.html](docs/for-funders.html). It is written for funders, and it is the plainest introduction for any reader.
 
 Want to run it? See [docs/quick-start.html](docs/quick-start.html).
 
