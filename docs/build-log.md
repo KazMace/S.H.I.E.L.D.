@@ -1148,6 +1148,30 @@ Every build step gets an entry here: what was done, how it was checked, and what
 - The proof list (`TESTING.html`), the results page and the six sample reports are still `.html` files. The tool writes its reports as `.html`.
 - No proof row covers the converted pages, and no reader has checked every converted page against its `.html` original.
 
+## 24 November 2026: design review of the kill switch
+
+**Date:** 24 November 2026
+
+**Step:** After step 10. A second look at the kill switch (step 7), asked for by Kaiser Mace
+
+**What was done:** An AI reviewer, directed by the main session, read `shield/kill.py`, the parts of `shield/watch.py` that call it, decisions D35 to D38, D48 and D52, and the threat model rows on the kill switch. It changed nothing.
+
+**How it was checked:** By reading the code. No test was run for these findings, and the main session has not checked them against the code itself. No finding is fixed.
+
+**Result:** Sound, with stated limits, and two weaknesses the documents do not state (findings 1 and 2). Apart from findings 3 and 4, the code does what the decisions say: a stage counts only when Docker confirms it, nothing is removed, and the container is named by its full id after the first look.
+
+**Open issues:**
+
+1. Medium. Someone who can see the host's control sends, or read the plain-HTTP remote admin channel, can send a control token again from another source. That raises `control-stray`, which is a leak kind, so it can set off `--kill-on leak`. Decision D52 and threat model row 39 describe the leak level as safe from outsiders. The same holds for `control-unclear` and `control-elsewhere` at the alarm level (`shield/watch.py` 1648, `shield/kill.py` 67).
+2. Medium. After a confirmed stop the container is looked at once more, about 2 seconds later, and then the watch ends. A container started again after that is not seen. Threat model row 10 does not state this (`shield/kill.py` 765).
+3. Low to medium. Stage 1 can delay stage 2: up to 50 disconnects run one after another, each with a 10-second limit, before the stop. The module's own text says a failed stage 1 does not delay stage 2. The tripwire also waits while this runs (`shield/kill.py` 698 to 704).
+4. Low. For an alarm raised during the first run of the checks, the `--on-alert` command starts at once, but the kill switch acts only when that first run ends. Decision D36 promises the other order (`shield/watch.py` 1880, 1233).
+5. Low. If a new container takes the same name after the stop, the kill switch raises `kill-came-back` again and again and the watch runs past `--duration`. It rightly leaves the newcomer alone, but only the operator can end it. The tests cover one round.
+6. Low. A hand kill (SIGUSR1) sent before the 2-second look is answered "already stopped the container", before the stop is confirmed to have held (`shield/watch.py` 1057).
+7. Low. `seconds_from_arrival_to_stop` takes the Witness's clock from the host's clock. A difference between the two clocks distorts it, and no document says so (`shield/kill.py` 641).
+
+The reviewer did not verify: how a paused container behaves, how Docker restart policies act with `docker kill`, whether traffic sent into the sandbox can raise `host-traffic` at the alarm level, and row 33's claim that every report with a kill says so.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)
