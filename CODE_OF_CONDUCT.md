@@ -1,10 +1,10 @@
 # Code of Conduct
 
-S.H.I.E.L.D is an early prototype, still being built. It is not for production use.
+S.H.I.E.L.D is an early prototype. It is not for production use. The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet.
 
-S.H.I.E.L.D is an open-source project for the public good. We want it to be a place where people can work together in good faith.
+S.H.I.E.L.D is an open-source project for the public good. The aim is for it to be a place where people can work together in good faith.
 
-## Our expectations
+## Expectations
 
 - Be respectful. Disagree with ideas, not with people.
 - Assume good faith. Ask questions before you assume the worst.
@@ -18,7 +18,7 @@ S.H.I.E.L.D is a defensive tool. It checks whether a test sandbox has a route ou
 ## Reporting a problem
 
 - For most matters, open an issue in this repository.
-- For private matters, use the private security reporting feature on GitHub for this repository.
+- For private matters, such as a complaint about a person, write to <kaisermace@hotmail.com>. Security flaws go through the route in [SECURITY.md](SECURITY.md), not this email.
 - Do not post secrets, tokens or details of systems you do not own in any report.
 
 ## Enforcement

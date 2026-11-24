@@ -2,9 +2,9 @@
 
 ## Project status
 
-S.H.I.E.L.D is an early prototype, still being built. It is not for production use. Progress is recorded in [docs/build-log.html](docs/build-log.html).
+S.H.I.E.L.D is an early prototype. It is not for production use. The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. Progress is recorded in [docs/build-log.md](docs/build-log.md).
 
-Issues and comments on the design and the code are welcome now. For code changes, please open an issue first while the core is still being built. The design is in [docs/design-and-plan.html](docs/design-and-plan.html).
+Issues and comments on the design and the code are welcome now. For code changes, please open an issue first. The design is in [docs/design-and-plan.md](docs/design-and-plan.md).
 
 ## Ground rules
 

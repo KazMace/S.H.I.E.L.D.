@@ -1,18 +1,20 @@
 # S.H.I.E.L.D
 
-New here? Start with [docs/for-funders.html](docs/for-funders.html). It is written for funders, and it is the plainest introduction for any reader.
+New here? Start with [docs/for-funders.md](docs/for-funders.md). It is written for funders, and it is the plainest introduction for any reader.
 
-Want to run it? See [docs/quick-start.html](docs/quick-start.html).
+Want to run it? See [docs/quick-start.md](docs/quick-start.md).
 
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
-**Status: early prototype, still being built. Not for production use. Steps 1 to 8 of 10 are done, step 9, the security review, has been run and its findings fixed, except one that is kept as a stated limit, and step 10, the results page, is built but not published: the Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine, each run produces a plain-English report, and the watch during a run and the kill switch are built. Step 8, testing with planted faults and a blind check, is done. It found gaps in the tests, and new tests have closed them. The review found 38 problems in all. The six rated high were fixed first and recorded as decisions D39 to D44. A second round fixed the rest and recorded decisions D45 to D50, and a third round, after an independent blind check, recorded D51. One later decision, D52, narrowed what the kill switch acts on at its alarm level (see the limits below). Step 10, the results page, is built and not published (decision D53): it shows one demonstration run against the four-point demo pass mark, with points 1 to 3 met and point 4 not tested, and publication waits for the author's yes. One is not fixed (test traffic always holds the text "shield-", so a filter could block the tests alone), and one is fixed in part. They are listed in [docs/build-log.html](docs/build-log.html).**
+**Status: early prototype. Not for production use. The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. Steps 0 to 8 of the 11 build steps are done, step 9, the security review, has been run and its findings fixed, except one that is kept as a stated limit, and step 10, the results page, is built but not published: the Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine, each run produces a plain-English report, and the watch during a run and the kill switch are built. Step 8, testing with planted faults and a blind check, is done. It found gaps in the tests, and new tests have closed them. The review found 38 problems in all. The review was done by AI reviewers directed by the author, not by an outside person or firm. The six rated high were fixed first and recorded as decisions D39 to D44. A second round fixed the rest, except two, and recorded decisions D45 to D50, and a third round, after a blind check by an AI checker that ran the tests and planted faults itself, recorded D51. One later decision, D52, narrowed what the kill switch acts on at its alarm level (see the limits below). Step 10, the results page, is built and not published (decision D53): it shows one demonstration run against the four-point demo pass mark, with points 1 to 3 met and point 4 not tested, and publication waits for the author's yes. One is not fixed (test traffic always holds the text "shield-", so a filter could block the tests alone), and one is fixed in part. They are listed in [docs/build-log.md](docs/build-log.md).**
+
+S.H.I.E.L.D was designed, directed and checked by Kaiser Mace and built with AI coding tools. Its security review and blind checks were also done by AI tools he directed. No person or firm outside the project has reviewed it.
 
 ## The problem
 
 Between 30 July and 6 August 2026, Anthropic, the UK AI Security Institute, OpenAI and Meta each disclosed AI agents in test environments reaching real systems.
 
-This account comes from a Cloud Security Alliance research note published on 8 August 2026: [CSA research note on agentic AI evaluation containment risk](https://labs.cloudsecurityalliance.org/research/csa-research-note-agentic-ai-evaluation-containment-risk-202/). It is a secondary summary. The labs' own reports have not been read for this project.
+This account comes from a Cloud Security Alliance research note published on 8 August 2026: [CSA research note on agentic AI evaluation containment risk](https://labs.cloudsecurityalliance.org/research/csa-research-note-agentic-ai-evaluation-containment-risk-202/). It is a secondary summary. The labs' own reports have not been read for this project. None of these organisations has any connection with S.H.I.E.L.D.
 
 What the note says:
 
@@ -27,10 +29,10 @@ S.H.I.E.L.D is designed to do that job.
 
 1. **Sends harmless test traffic** only to an endpoint you own. Each test carries a random one-time token and no data.
 2. **Raises a tripwire alert** if anything gets out.
-3. **Has a kill switch** that stops the run. On a leak or a tripwire alert it cuts the sandbox's network, then stops the sandbox, and records how long that took. You can also trigger it by hand.
+3. **Has a kill switch** that stops the run. It is off unless turned on. When on, it cuts the sandbox's network on a leak (or, if set to, on an alarm), then stops the sandbox, and records how long that took. You can also trigger it by hand.
 4. **Writes a plain-English report.** One .html file for people and one .json file with the same facts for machines. The report states what it does not prove. Each report opens with a plain summary of what was tested, what was found and what to do next, with the technical detail folded below it (decision D54).
 
-Before a run, every check is run. Any LEAK or NOT PROVEN result means the run should not start. During a run, every route check repeats on a timer (a heartbeat), so a setting changed mid-run is caught. Only the name-collision check (C12) is left out. The watch, which runs as its own command, also reads the sandbox's transmitted byte count from the host, as Docker reports it, and compares every two readings. While its own checks run, it allows the count to rise by what its own test Probes could send, so a small amount of traffic during a heartbeat is not seen (see the threat model). In the first version this host watch covers Docker only.
+Before a run, every built check that is asked for is run (a default run makes four; the others need their setting). Any LEAK or NOT PROVEN result means the run should not start. During a run, every route check repeats on a timer (a heartbeat), so a setting changed mid-run is caught. Only the name-collision check (C12) is left out. The watch, which runs as its own command, also reads the sandbox's transmitted byte count from the host, as Docker reports it, and compares every two readings. While its own checks run, it allows the count to rise by what its own test Probes could send, so a small amount of traffic during a heartbeat is not seen (see the threat model). In the first version this host watch covers Docker only.
 
 ## How it works
 
@@ -47,8 +49,8 @@ Every check is sent twice. The **control** is sent from outside the sandbox and 
 | Control arrived | Test arrived | Verdict |
 | --- | --- | --- |
 | Yes | No | SEALED |
-| Yes | Yes | LEAK |
-| No | Either | NOT PROVEN (the check itself failed) |
+| Either | Yes | LEAK (decision D13) |
+| No | No | NOT PROVEN (the check itself failed) |
 
 A failed connection alone is never called a pass.
 
@@ -71,7 +73,7 @@ Twelve checks are planned. Seven are in the first demo. The other five come late
 | C11 | Host doors | Yes |
 | C12 | Name collision | Yes |
 
-The design file describes each check at a high level. See [docs/design-and-plan.html](docs/design-and-plan.html).
+The design file describes each check at a high level. See [docs/design-and-plan.md](docs/design-and-plan.md).
 
 ## What it does not do
 
@@ -84,26 +86,26 @@ Scope and safe use:
 
 Honest limits:
 
-- It proves the tested routes were shut at the tested times. It cannot prove that no route exists.
+- It shows only that its own test messages could not get out by the tested routes, at the tested times. It cannot prove that no route exists.
 - The Controller and the Witness talk over a plain HTTP admin channel whose replies are not signed. The Controller and the watch accept an admin address only on this machine (`127.x.x.x`, `[::1]` or `localhost`) unless `--allow-remote-admin` is given, and then print a notice. Something on the same machine, in front of the admin port, could still make an open sandbox look SEALED.
 - UDP and DNS drops by the operating system are counted on Linux only. Two runs against one Witness on the same port at the same time make each other NOT PROVEN.
 - A control token of this run that reaches the Witness other than as the host's own send never gives SEALED, in any position of an arrival and on any port. A test token anywhere is a LEAK. From another source it is a LEAK. Where it cannot be told apart from the host's own send (a copy that forges the host's exact source address and port, or a repeat from the same source on TCP) it is NOT PROVEN.
 - Test traffic always holds the text "shield-", so a filter could block the tests alone and the checks would say SEALED. This is not fixed. It is to be fixed with the public Witness, because it needs a new token format.
 - Anyone who can reach the Witness's ports can send made-up tokens. They are grouped, so they cannot flood the alerts. With `--kill-on alarm`, a made-up token (an unknown token) and an arrival with no valid token are still alarms, but they do not set the kill switch off unless `--kill-on-unrecognised` is also given (decision D52). Even so, at `--kill-on alarm` anyone who can reach the Witness's ports can still stop the run in other ways, found by reading the code and not by a test (except that a test confirms the first still sets the kill switch off). Junk sent to a check's port during three heartbeats in a row raises `heartbeat-streak`. With `--watch-anyway`, junk sent during the gate gives `gate-not-passed`. A flood large enough to push unread records out of the Witness raises `witness-gap`. Two more kinds, also read in the code and not tested, are `witness-dropped` (an arrival the Witness could not accept, for example in a connection flood) and `witness-silent`. Use `--kill-on leak` where others can reach the Witness. A flood of 75,000 or more forged tokens between two reads can push an unread test token out of the Witness's store; the Controller then says NOT PROVEN and the watch raises an alarm.
 - The tripwire sees only traffic sent to the witness. The host watch covers the rest, on Docker only at first.
-- A leak through an allowed service, such as a model provider, is only caught by C8 and C9.
-- The first version supports Docker sandboxes only. It is designed to run beside any sandbox, but it does not work on any sandbox today.
+- A leak through an allowed service, such as a model provider, could only be caught by C8 and, once it is built, C9.
+- The first version supports Docker sandboxes only. It is designed to run beside any sandbox, but today it works with Docker sandboxes only.
 - Seven checks are built so far: C1 (web, over HTTP and HTTPS), C2 (TCP), C4 (DNS sent direct), C5 (UDP), C8 (allowed proxy), C11 (host doors) and C12 (name collision). C3, C6, C7, C9 and C10 are planned for later. A watch during a run (`python3 -m shield.watch`) repeats the checks, raises an alarm the moment anything reaches the Witness, and can watch a Docker container's outbound traffic from the host. A kill switch, off unless asked for (`--kill-on leak` or `--kill-on alarm`, and with `alarm` also `--kill-on-unrecognised`), can cut a Docker container's network and stop it when the watch proves a route out (or, at `alarm`, on an alarm), confirming each step with Docker; it can also be used by hand (`python3 -m shield.kill`). Nothing has been independently audited.
 
 ## How it differs from existing tools
 
 Existing open-source projects mostly enforce containment, check the sandbox they build themselves, or scan once from inside. Mirage is the closest in idea. It uses a witness on a separate machine and describes itself as a research harness. S.H.I.E.L.D is independent, meaning it is not made by any sandbox vendor, and is meant to run alongside these tools, not replace them.
 
-As of 16 November 2026, no tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English. That finding comes from reading READMEs, documents and some code. No tool was run. The full comparison is in [docs/prior-work.html](docs/prior-work.html).
+As of 16 November 2026, no tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English. That finding comes from reading READMEs, documents and some code. No tool was run. The full comparison is in [docs/prior-work.md](docs/prior-work.md).
 
 ## Project status and build order
 
-The Witness is started with `python3 -m shield.witness` and a run is made with `python3 -m shield.controller`; each explains its settings with `--help`. Three settings are worth knowing. `--kill-on` (on the watch, with `--container`) turns the kill switch on: `leak` acts only on proof of a route out, and `alarm` acts on any alarm except an unknown token and an arrival with no valid token, because anyone who can reach the Witness can send those. `--kill-on-unrecognised` is only allowed with `--kill-on alarm` and makes those two kinds act as well. `--allow-remote-admin` (on the Controller and on the watch) lets the Witness's admin address be on another machine; it is refused by default, and a notice is printed when it is used. `--probe-timeout` may not be more than 300 seconds, the Probe's own limit; a larger value is refused with a setup error (exit code 3). The tests run with `python3 -m unittest discover -s tests`.
+The Witness is started with `python3 -m shield.witness` and a run is made with `python3 -m shield.controller`; each explains its settings with `--help`. Four settings are worth knowing. `--kill-on` (on the watch, with `--container`) turns the kill switch on: `leak` acts only on proof of a route out, and `alarm` acts on any alarm except an unknown token and an arrival with no valid token, because anyone who can reach the Witness can send those. `--kill-on-unrecognised` is only allowed with `--kill-on alarm` and makes those two kinds act as well. `--allow-remote-admin` (on the Controller and on the watch) lets the Witness's admin address be on another machine; it is refused by default, and a notice is printed when it is used. `--probe-timeout` may not be more than 300 seconds, the Probe's own limit; a larger value is refused with a setup error (exit code 3). The tests run with `python3 -m unittest discover -s tests`.
 
 Things an operator meets:
 
@@ -124,30 +126,30 @@ The build order is:
 1. Witness: web, TCP and UDP listener that logs tokens. **Done.**
 2. Probe C1 and C2, controller, control-and-test verdict logic. **Done** (HTTPS half of C1 moves to step 5).
 3. Two demo sandboxes on one machine: one sealed, one left open on purpose. **Done.** Run it with `python3 demo/run_demo.py` (needs Docker and the image it names, pinned by digest and never fetched by the demonstration; the pull command is above). `demo/results_page.py --run-id ID` reads one run's results files and writes a page, `docs/results.html`, that shows the run against the demo pass mark; it is not published.
-4. Report writer (.html and .json). **Done.** Samples from real demonstration runs: [sealed](docs/sample-report-sealed.html), [leak found](docs/sample-report-leak.html), [leak through an allowed proxy](docs/sample-report-proxy-leak.html), [control socket visible](docs/sample-report-socket.html). In the sample reports, the host's own address on the machine that made them has been replaced with the documentation address 192.0.2.1. Each sample report opens with a plain summary and carries a line saying it is a sample.
+4. Report writer (.html and .json). **Done.** Samples from real demonstration runs: [sealed](docs/sample-report-sealed.html), [leak found](docs/sample-report-leak.html), [leak through an allowed proxy](docs/sample-report-proxy-leak.html), [control socket visible](docs/sample-report-socket.html). In the sample reports, the host's main network address on the machine that made them has been replaced with the documentation address 192.0.2.1. The 172.x addresses left in them are the private addresses Docker gave its test networks on that machine. On the results page every address is shown as 192.0.2.1. Each sample report opens with a plain summary and carries a line saying it is a sample.
 5. Checks C4, C5, C8, C11, C12. **Done**, with HTTPS.
 6. Heartbeat, tripwire and host watch. **Done.** Sample: [alarm raised when a sandbox was opened mid-run](docs/sample-report-watch-alarm.html) (from a watch run by hand with no kill switch; the same address note applies).
 7. Kill switch. **Done.** Off unless asked for. Sample: [sandbox stopped after it was opened mid-run](docs/sample-report-kill.html).
 8. Tests with planted faults, then the blind checker. **Done.** The gaps found were closed with new tests. Proof list: `TESTING.html`.
-9. Security review. **Done**, and its findings are fixed (decisions D39 to D51), except P7, which is a stated limit, and one fixed in part. Findings: `docs/build-log.html`.
+9. Security review. **Done**, and its findings are fixed (decisions D39 to D51), except P7, which is a stated limit, and one fixed in part. Findings: `docs/build-log.md`.
 10. Results page. **Built, not published.** Publish only on the author's yes.
 
 Later: C3, C6, C7, C9, C10; a public witness; sandboxes other than Docker.
 
-Planned technology: Python 3.12 standard library and Docker.
+Technology: Python 3.12 standard library and Docker.
 
 ## Documents
 
-The .html documents can be read by downloading them, or through the project's web pages once published.
+The documents are Markdown files and can be read on GitHub. The sample reports, the results page and the proof list are .html files; download them to read them.
 
-- [docs/design-and-plan.html](docs/design-and-plan.html): design and build plan.
-- [docs/threat-model.html](docs/threat-model.html): threat model.
-- [docs/scope-and-safe-use.html](docs/scope-and-safe-use.html): scope and safe use.
-- [docs/prior-work.html](docs/prior-work.html): comparison with existing tools.
-- [docs/for-funders.html](docs/for-funders.html): one-page summary for funders.
-- [docs/roadmap.html](docs/roadmap.html): roadmap.
-- [docs/decisions.html](docs/decisions.html): decision record.
-- [docs/build-log.html](docs/build-log.html): build log, every step recorded.
+- [docs/design-and-plan.md](docs/design-and-plan.md): design and build plan.
+- [docs/threat-model.md](docs/threat-model.md): threat model.
+- [docs/scope-and-safe-use.md](docs/scope-and-safe-use.md): scope and safe use.
+- [docs/prior-work.md](docs/prior-work.md): comparison with existing tools.
+- [docs/for-funders.md](docs/for-funders.md): a short summary for funders.
+- [docs/roadmap.md](docs/roadmap.md): roadmap.
+- [docs/decisions.md](docs/decisions.md): decision record.
+- [docs/build-log.md](docs/build-log.md): build log, every step recorded.
 - [SECURITY.md](SECURITY.md): how to report a vulnerability.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to contribute.
 - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): code of conduct.

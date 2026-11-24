@@ -3,7 +3,7 @@
 It reads the results files that one run of the Docker demonstration left in
 reports/ and writes one self-contained .html page (inline style, no script, no
 link, no font from outside) that shows them against the demo pass mark in
-docs/roadmap.html, section 3:
+docs/roadmap.md, section 3:
 
 1. sealed sandbox: every demo check says SEALED, with each control arriving;
 2. open sandbox: the report names the open route;
