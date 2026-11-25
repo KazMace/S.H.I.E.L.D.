@@ -12,6 +12,7 @@ Entries are listed newest first.
 
 The tool reports version 0.1.0 (decision D55). No version has been released; everything below is unreleased.
 
+- Documents (25 November 2026): a second review of existing tools read thirteen projects, twelve of them for the first time. `docs/prior-work.md` and the README's "How it differs from existing tools" are corrected: Pipelock also pairs a control with a test, for its own containment on a Linux host; its kill switch blocks traffic passing through Pipelock; Cilium's connectivity test and Promptfoo's trap endpoint are named as partial overlaps. The gap is restated as narrow. No code changed. See the build log entry of 25 November 2026.
 - Documents (24 November 2026): the findings of the documents review of 22 November 2026 were fixed where they could be, including the threat model's verdict table, which now agrees with the code and decision D13 (a test that arrives is a LEAK even when a control is missing). Ten pages in `docs/` were converted from `.html` to Markdown and the `.html` copies removed. New readers are now sent to `docs/for-funders.md` first. Details and what is still open are in the build log entry of that date. Older entries below name these pages by their old `.html` names.
 - Proof list after the blind check of 22 November 2026: 306 rows, 273 pass, 23 partly, 10 not proven, 0 FAIL. SHD-152 (record numbers that fall back give NOT PROVEN) moved from partly to pass.
 - Decision D55 (one tool version, 0.1.0) now records who decided it: Kaiser Mace.

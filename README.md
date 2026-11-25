@@ -99,9 +99,9 @@ Honest limits:
 
 ## How it differs from existing tools
 
-Existing open-source projects mostly enforce containment, check the sandbox they build themselves, or scan once from inside. Mirage is the closest in idea. It uses a witness on a separate machine and describes itself as a research harness. S.H.I.E.L.D is independent, meaning it is not made by any sandbox vendor, and is meant to run alongside these tools, not replace them.
+Most existing open-source projects enforce containment or check the sandbox they build themselves. A few come closer. Pipelock pairs a control with a test for its own containment on a Linux host. Cilium's connectivity test does the same in Kubernetes, and its Hubble shows each connection a pod makes. Promptfoo has a trap endpoint for grading coding agents, with no control. Mirage is the closest in idea. It uses a witness on a separate machine and describes itself as a research harness. S.H.I.E.L.D is independent, meaning it is not made by any sandbox vendor, and is meant to run alongside these tools, not replace them.
 
-As of 16 November 2026, no tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English. That finding comes from reading READMEs, documents and some code. No tool was run. The full comparison is in [docs/prior-work.md](docs/prior-work.md).
+As of 25 November 2026, no tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English. The claim is narrow: each part exists somewhere, and what was not found is one tool that checks a sandbox it did not build, with a listener the operator owns, and never calls a failed connection a pass. The finding comes from two reviews, on 16 and 25 November 2026, that read READMEs, documents and some code. No tool was run. The full comparison is in [docs/prior-work.md](docs/prior-work.md).
 
 ## Project status and build order
 

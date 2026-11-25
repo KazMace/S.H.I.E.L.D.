@@ -1174,6 +1174,33 @@ Note, later on 24 November 2026: findings 1 and 2 were checked against the code 
 
 The reviewer did not verify: how a paused container behaves, how Docker restart policies act with `docker kill`, whether traffic sent into the sandbox can raise `host-traffic` at the alarm level, and row 33's claim that every report with a kill says so.
 
+## 25 November 2026: second review of existing tools, and prior work corrected
+
+**Date:** 25 November 2026
+
+**Step:** After step 10. A second review of existing tools, asked for by Kaiser Mace
+
+**What was done:** Kaiser Mace gave a list of thirteen projects: SandboxEscapeBench, Inspect AI, Promptfoo, Pipelock, iron-proxy, Vaikora LLM Gateway, gVisor, nsjail, Smokescreen, Cilium, Squid, LlamaFirewall and NeMo Guardrails. Only Pipelock had been in the review of 16 November 2026. The main session read each project's README, and for Pipelock, Cilium, Inspect and Promptfoo some of their documents. [Prior work](prior-work.md) and the README's "How it differs from existing tools" were then corrected. No code was changed.
+
+**How it was checked:** A second AI reviewer, not shown the first one's findings, read the same thirteen projects independently. The main session then confirmed in the projects' own files the two points the second reviewer found and the first had missed. No tool was run. The whole test suite was run after the changes: 1,268 tests, all OK.
+
+**Result:** The gap still holds, but only as a narrow combination. Four statements in the documents were wrong or out of date, and are corrected:
+
+1. Prior work said S.H.I.E.L.D differs from Pipelock because it uses a control. Pipelock's `contain verify` also pairs a control with a test, for its own containment on a Linux host. The difference is scope and evidence.
+2. Prior work named Pipelock's kill switch without saying that it blocks traffic passing through Pipelock.
+3. The README said existing tools mostly "scan once from inside". That does not describe Cilium's connectivity test, Hubble, or Promptfoo's trap endpoint.
+4. The README's finding was dated 16 November 2026 and did not cover twelve of these projects.
+
+The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. The second reviewer found Promptfoo's `coding-agent:network-egress-bypass` test and the expected-drop cases in Cilium's connectivity test. Both are now in prior work.
+
+**Open issues:**
+
+- Eight of the thirteen projects were read at README level only.
+- Pipelock's operator control was not traced in its code.
+- Whether Cilium's connectivity test can be pointed at an existing workload was not checked.
+- Both reviewers judged the tool's value to be real but narrow: no outside person has used it, it supports Docker on one machine only, and five checks are not built. The second reviewer's view was that it needs Kubernetes or virtual machine support, the missing checks and one outside user. These are judgements, not findings.
+- The same gap sentence in the [design and build plan](design-and-plan.md) and in the reason for an early decision in the [decision record](decisions.md) was left as it is. It is still true as worded.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)
