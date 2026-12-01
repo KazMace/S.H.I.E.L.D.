@@ -1080,6 +1080,23 @@ class DoesNotProveTests(ReportTestCase):
             for sentence in report.WATCH_SENTENCES:
                 self.assertNotIn(sentence, body)
 
+    def test_the_two_whole_sentences_are_on_every_page_word_for_word(self) -> None:
+        """SHD-075: the same-machine caveat and the Probe's own account, in full, as literal text."""
+        same_machine = (
+            "If the Witness is on the same machine as the sandbox, a SEALED result shows that "
+            "the sandbox could not reach that machine. It does not show that the sandbox could "
+            "not reach the internet."
+        )
+        probe = (
+            "The proof that the test was sent comes from inside the sandbox, from the Probe's "
+            "own account. S.H.I.E.L.D cannot see inside the sandbox to confirm it."
+        )
+        for results in self.inputs():
+            with self.subTest(results=results):
+                body = html.unescape(section(render_html(results), "What this report does not prove"))
+                self.assertIn(f"<li>{same_machine}</li>", body)
+                self.assertIn(f"<li>{probe}</li>", body)
+
     def test_the_unbuilt_checks_are_the_planned_ones_this_version_cannot_run(self) -> None:
         self.assertEqual(
             [name.split(" ")[0] for name in UNBUILT_CHECKS],
@@ -3032,6 +3049,40 @@ class SizeLimitTests(TempFolderTestCase):
         self.assertLessEqual(report.BEAT_CHECKS, 50)
         self.assertLessEqual(report.LIST_LIMIT, 100)
 
+    def test_the_limits_are_the_numbers_the_proof_list_states(self) -> None:
+        """SHD-201: literal numbers, so raising a limit is caught (not compared with itself)."""
+        self.assertEqual(report.READ_LIMIT, 8 * 1024 * 1024)
+        self.assertEqual(report.PAGE_LIMIT, 16 * 1024 * 1024)
+        self.assertEqual(report.MAX_CHECKS, 200)
+
+    def test_a_file_one_byte_over_8_mib_is_refused_and_one_at_8_mib_is_read(self) -> None:
+        body = json.dumps(make_results(SEALED)).encode("utf-8")
+        over = self.tmp / "over.json"
+        over.write_bytes(body + b" " * (8 * 1024 * 1024 + 1 - len(body)))
+        self.assert_refused([str(over)], "too large")
+        self.assertFalse((self.tmp / "over.html").exists())
+        exact = self.tmp / "exact.json"
+        exact.write_bytes(body + b" " * (8 * 1024 * 1024 - len(body)))
+        code, _out, err = run_cli([str(exact)])
+        self.assertEqual(code, 0, err)
+        self.assertTrue((self.tmp / "exact.html").exists())
+
+    def test_201_checks_in_a_list_are_refused_and_200_are_not(self) -> None:
+        results = make_results(SEALED)
+        results["checks"] = [{} for _ in range(200)]
+        self.assertTrue(render_html(results).startswith("<!doctype html>"))
+        results["checks"].append({})
+        with self.assertRaises(report.ReportRefused):
+            render_html(results)
+        path = self.results_file(results)
+        self.assert_refused([str(path)], "201 checks")
+        self.assertFalse((self.tmp / "run-1.html").exists())
+
+    def test_a_page_of_16_mib_and_one_character_is_refused(self) -> None:
+        with self.assertRaises(report.ReportRefused):
+            report._page("x" * (16 * 1024 * 1024 + 1), "T")
+        self.assertTrue(report._page("x" * (16 * 1024 * 1024 - 100_000), "T").startswith("<!doctype"))
+
     def test_the_most_checks_allowed_still_gives_a_modest_page(self) -> None:
         results = make_results(SEALED)
         results["checks"] = [{} for _ in range(report.MAX_CHECKS)]
@@ -3106,6 +3157,39 @@ class SizeLimitTests(TempFolderTestCase):
         self.assertEqual(banner_word(page), "ALARM RAISED")
         self.assertIn("5 more alerts not shown.", page)
 
+    def test_the_notices_section_says_how_many_notices_are_not_shown(self) -> None:
+        """SHD-202: the cut line is in the Notices section itself, not only in the box above."""
+        notices = [f"notice {number}" for number in range(50 + 30)]
+        page = render_html(make_results(SEALED, notices=notices))
+        self.assertIn("30 more notices not shown.", section(page, "Notices"))
+        self.assertNotIn("notice 50<", section(page, "Notices"))
+
+    def test_a_heartbeat_line_counts_every_check_not_only_the_first_20(self) -> None:
+        results = watch_results()
+        beat = results["timeline"][1]
+        beat["checks"] = [{"id": f"c{n}", "label": f"L{n}", "verdict": SEALED, "reason": "R."}
+                          for n in range(25)]  # fmt: skip
+        beat["checks"][22]["verdict"] = LEAK  # Check 23 of 25, past the 20 shown.
+        page = render_html(results)
+        self.assertIn("Heartbeat 1: 1 of 25 checks found a way out.", page)
+        self.assertNotIn("Heartbeat 1: no check found a way out.", page)
+        self.assertIn("5 more checks not shown.", page)
+
+    def test_a_leak_heartbeat_past_the_5000th_event_still_raises_the_alarm(self) -> None:
+        results = watch_results(beats=[SEALED])
+        results["timeline"][1:1] = [{"time": "t", "kind": "note", "text": "n"}] * 5000
+        late = {"time": "2026-11-17T10:03:10.000Z", "kind": "heartbeat", "number": 2,
+                "verdict": LEAK, "text": "Heartbeat 2 gave LEAK.",
+                "checks": [{"id": "c1", "label": "C1 web", "verdict": LEAK, "reason": "R."}]}  # fmt: skip
+        results["timeline"].insert(-1, late)  # Event 5003 of the timeline, with no alert for it.
+        self.assertGreater(results["timeline"].index(late), 5000)
+        self.assertEqual(banner_word(render_html(results)), "ALARM RAISED")
+
+    def test_an_alarm_past_the_2000th_alert_still_raises_the_alarm(self) -> None:
+        results = watch_results()
+        results["alerts"] = [watch_alert("warning")] * 2000 + [watch_alert("alarm")]
+        self.assertEqual(banner_word(render_html(results)), "ALARM RAISED")
+
     def test_cutting_a_heartbeat_does_not_hide_a_check_that_is_not_sealed(self) -> None:
         results = watch_results()
         beat = results["timeline"][1]
@@ -3133,6 +3217,87 @@ class SizeLimitTests(TempFolderTestCase):
         body = section(render_html(killed), "Kill switch")
         self.assertIn("3 more attempts not shown.", body)
         self.assertIn("3 more commands of attempt", body)
+
+
+class HtmlHoldsTheJsonFactsTests(TempFolderTestCase):
+    """SHD-080: the page is built from the one results dictionary, so each fact in the .json is in
+    the .html, and changing a fact in the .json changes the .html."""
+
+    def rich_results(self) -> dict[str, Any]:
+        results = with_c11()
+        results["run_id"] = "9f8e7d6c5b4a"
+        results["settings"]["witness_host"] = "10.9.8.7"
+        results["notices"] = ["The first odd notice of this run."]
+        results["hazards"] = [{"name": "alpha.invalid", "status": "NOT FOUND", "addresses": 0,
+                               "reason": "Reason for the hazard row."}]  # fmt: skip
+        results["hazard_status"] = "NOT FOUND"
+        for number, check in enumerate(results["checks"]):
+            check["reason"] = f"Reason number {number} for {check['id']}."
+        return results
+
+    def written(self, results: dict[str, Any]) -> tuple[str, str]:
+        """The page the command line writes beside a results file, as plain text."""
+        path = self.results_file(results)
+        code, _out, err = run_cli([str(path)])
+        self.assertEqual((code, err), (0, ""))
+        page = (self.tmp / "run-1.html").read_text(encoding="utf-8")
+        return page, html.unescape(page)
+
+    def test_every_fact_in_the_json_is_in_the_page(self) -> None:
+        results = self.rich_results()
+        page, text = self.written(results)
+        for key in ("run_id", "started", "finished"):
+            self.assertIn(results[key], text, key)
+        settings = results["settings"]
+        for key in ("witness_host", "http_port", "udp_port", "dns_port", "host_door_address"):
+            self.assertIn(str(settings[key]), text, key)
+        self.assertIn("The first odd notice of this run.", text)
+        self.assertIn("alpha.invalid", text)
+        self.assertIn("Reason for the hazard row.", text)
+        for check in results["checks"]:
+            with self.subTest(check=check["id"]):
+                for key in ("label", "reason"):
+                    self.assertIn(check[key], text, key)
+                if check["port"] is not None:
+                    self.assertIn(str(check["port"]), text)
+                for token in (check["tokens"] or {}).values():
+                    self.assertIn(token, text)
+                self.assertEqual(row_of(page, check)[3], check["verdict"])
+        self.assertEqual(banner_word(page), "SEALED")
+
+    def test_changing_a_fact_in_the_json_changes_the_page(self) -> None:
+        baseline = self.rich_results()
+        _page, text = self.written(baseline)
+        facts = {
+            "run id": (("run_id",), "9f8e7d6c5b4a"),
+            "witness host": (("settings", "witness_host"), "10.9.8.7"),
+            "notice": (("notices", 0), "The first odd notice of this run."),
+            "hazard name": (("hazards", 0, "name"), "alpha.invalid"),
+            "hazard reason": (("hazards", 0, "reason"), "Reason for the hazard row."),
+            "label of C1": (("checks", 0, "label"), baseline["checks"][0]["label"]),
+            "reason of C1": (("checks", 0, "reason"), baseline["checks"][0]["reason"]),
+            "reason of the last check": (("checks", -1, "reason"), baseline["checks"][-1]["reason"]),
+            "token of C1": (("checks", 0, "tokens", "test"), baseline["checks"][0]["tokens"]["test"]),
+        }  # fmt: skip
+        for name, (path, old) in facts.items():
+            with self.subTest(fact=name):
+                self.assertIn(old, text)
+                results = self.rich_results()
+                holder: Any = results
+                for step in path[:-1]:
+                    holder = holder[step]
+                holder[path[-1]] = "Changed-" + name.replace(" ", "-")
+                _changed, changed_text = self.written(results)
+                self.assertIn("Changed-" + name.replace(" ", "-"), changed_text)
+                self.assertNotIn(old, changed_text)
+
+    def test_a_verdict_changed_in_the_json_changes_the_row_and_the_banner(self) -> None:
+        results = self.rich_results()
+        results["checks"][0]["verdict"] = LEAK
+        results["verdict"] = LEAK
+        page, _text = self.written(results)
+        self.assertEqual(banner_word(page), "LEAK FOUND")
+        self.assertEqual(row_of(page, results["checks"][0])[3], LEAK)
 
 
 class SymlinkTests(TempFolderTestCase):
@@ -3281,6 +3446,28 @@ class WrongTypeTests(TempFolderTestCase):
                     self.assertTrue(has_warning(page))
                     self.assertIn("severity this report does not recognise", page)
                     self.assertEqual(banner_word(page), "ALARM RAISED")
+
+    def test_an_unknown_severity_in_the_alerts_list_alone_counts_as_an_alarm(self) -> None:
+        """SHD-204: the timeline has no alarm line here, so only the alerts list can raise it."""
+        for severity in (["alarm"], {"a": 1}, "catastrophe", 7, None):
+            with self.subTest(severity=severity):
+                results = watch_results()
+                results["alerts"] = [watch_alert(severity=severity)]
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "ALARM RAISED")
+                self.assertTrue(has_warning(page))
+                self.assertIn("severity this report does not recognise", page)
+
+    def test_an_unknown_severity_on_the_timeline_alone_counts_as_an_alarm(self) -> None:
+        for severity in (["alarm"], "catastrophe"):
+            with self.subTest(severity=severity):
+                results = watch_results()
+                results["timeline"].insert(-1, {"time": "2026-11-17T10:03:10.000Z",
+                    "kind": "alert", "severity": severity, "alert_kind": "untokened",
+                    "message": "m", "count": 1, "text": "m"})  # fmt: skip
+                page = render_html(results)
+                self.assertEqual(banner_word(page), "ALARM RAISED")
+                self.assertIn("severity this report does not recognise", page)
 
     def test_the_command_line_writes_a_page_for_a_wrong_typed_severity(self) -> None:
         results = watch_results([watch_alert()])
@@ -4982,6 +5169,20 @@ class FixRoundTests(ReportTestCase):
         self.assertNotIn("<h2>Ways out found during the watch</h2>", page)
         self.assertIn("This is bad: the sandbox was not sealed.", box)
 
+    def test_a_socket_found_by_the_gate_is_not_listed_as_a_way_test_messages_got_out(self) -> None:
+        """SHD-284: the gate's own LEAK on the control-socket check is said as a socket."""
+        gate = with_c11(door=False)
+        gate["checks"][-1] = make_sockets_check(LEAK, found=["/var/run/docker.sock"])
+        gate["verdict"] = LEAK
+        results = watch_results([watch_alert()], gate=gate)
+        results["timeline"][0].update(verdict=LEAK, passed=False)
+        page = render_html(results)
+        box = plain_box(page)
+        self.assertIn("A control socket could be seen from inside the sandbox.", box)
+        self.assertNotIn("Test messages", box)
+        self.assertNotIn("<h2>Ways out found during the watch</h2>", page)
+        self.assertNotIn("Ways out found during the watch", report.page_text(page))
+
     # T4
     def test_the_host_line_says_only_what_was_shown(self) -> None:
         results = c11_leak_results()
@@ -5844,6 +6045,18 @@ def next_steps(page: str) -> list[str]:
 
 class NoticeTests(ReportTestCase):
     """A notice recorded with a run or a watch is said beside its result (SHD-301 fixes)."""
+
+    def test_each_step_is_said_once_however_many_notices_ask_for_it(self) -> None:
+        """SHD-304: unknown and non-text notices all ask for the same step, which is given once."""
+        step = ("Read the notice, put right the setting it describes, and Run the {what} again "
+                "before relying on this result.")  # The page's own words, with its capital R.
+        run = make_results(SEALED, notices=["unknown A", "unknown B", 7, ["x"], "unknown A"])
+        gate = make_results(SEALED, notices=["unknown A", "unknown B", 7])
+        watch = watch_results(gate=gate, notices=["unknown A", "unknown B", 7])
+        for results, what in ((run, "checks"), (watch, "watch")):
+            with self.subTest(what=what):
+                body = report.page_text(section(render_html(results), "What to do next"))
+                self.assertEqual(body.count(step.format(what=what)), 1, body)
 
     def test_a_sealed_run_with_the_loopback_notice_is_not_called_good(self) -> None:
         # The walk-through: a container on an open network, checked against 127.0.0.1 with

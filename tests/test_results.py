@@ -1676,6 +1676,116 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(imported & forbidden, set())
 
 
+class GitignoreKeysTests(unittest.TestCase):
+    """SHD-233: the repository's .gitignore keeps keys and secrets out."""
+
+    PATTERNS = ("*.key", "*.pem", "*.p12", "*.pfx", "*.p8", "*.ppk", "*.jks", "*.keystore",
+                "*secret*", "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*")  # fmt: skip
+    NAMES = ("server.key", "cert.pem", "bundle.p12", "store.pfx", "AuthKey.p8", "putty.ppk",
+             "keys.jks", "app.keystore", "admin-secret.txt", "witness-admin.secret", "id_rsa",
+             "id_rsa.pub", "id_dsa", "id_ecdsa", "id_ed25519", "sub/dir/key.pem")  # fmt: skip
+
+    def lines(self) -> list[str]:
+        return (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+    def test_there_is_a_keys_and_secrets_section_with_every_pattern(self) -> None:
+        lines = self.lines()
+        self.assertIn("# Keys and secrets", lines)
+        section = []
+        for line in lines[lines.index("# Keys and secrets") + 1 :]:
+            if not line.strip():
+                break
+            if not line.startswith("#"):
+                section.append(line.strip())
+        self.assertEqual(tuple(section), self.PATTERNS)
+
+    def test_git_ignores_files_with_those_names(self) -> None:
+        import shutil
+        import subprocess
+
+        if shutil.which("git") is None or not (ROOT / ".git").exists():
+            self.skipTest("git, or the git folder, is not available here")
+        for name in self.NAMES:
+            with self.subTest(name=name):
+                done = subprocess.run(
+                    ["git", "-C", str(ROOT), "check-ignore", "--no-index", "-q", name],
+                    capture_output=True, timeout=30,
+                )  # fmt: skip
+                self.assertEqual(done.returncode, 0, f"{name} is not ignored")
+
+
+class PagePublishesNothingTests(PageTestCase):
+    """SHD-268: the script publishes nothing itself. The page script imports demo.run_demo, which
+    itself imports socket and subprocess, so what can be shown is behaviour: while a page is built
+    and written, no socket is opened, no name is looked up, no process is started, and the only
+    file written is the one output page."""
+
+    BANNED = (
+        "socket.socket", "socket.create_connection", "socket.getaddrinfo",
+        "socket.gethostbyname", "subprocess.Popen", "os.system", "os.popen", "os.fork",
+        "os.posix_spawn", "os.execv", "os.execve",
+    )  # fmt: skip
+
+    def run_with_everything_banned(self) -> tuple[int, list[str]]:
+        """Run the command line with network and process calls made to fail, and every file open
+        for writing recorded. Returns the exit code and the paths opened for writing."""
+        written: list[str] = []
+        real_open, real_os_open = open, os.open
+
+        def watched_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if isinstance(file, (str, bytes, os.PathLike)) and set(mode) & set("wax+"):
+                written.append(os.fspath(file))
+            return real_open(file, mode, *args, **kwargs)
+
+        def watched_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> Any:
+            if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                written.append(os.fspath(path))
+            return real_os_open(path, flags, *args, **kwargs)
+
+        def banned(name: str) -> Callable[..., Any]:
+            def refuse(*args: Any, **kwargs: Any) -> Any:
+                raise AssertionError(f"{name} was called while the page was built")
+            return refuse
+
+        with contextlib.ExitStack() as stack:
+            for name in self.BANNED:
+                module, attribute = name.split(".")
+                stack.enter_context(mock.patch(f"{module}.{attribute}", banned(name)))
+            stack.enter_context(mock.patch("builtins.open", watched_open))
+            stack.enter_context(mock.patch("io.open", watched_open))
+            stack.enter_context(mock.patch("os.open", watched_os_open))
+            code, _page, _out, _err = self.run_page()
+        return code, written
+
+    def test_building_the_page_opens_no_socket_and_starts_no_process(self) -> None:
+        self.make()
+        code, _written = self.run_with_everything_banned()
+        self.assertEqual(code, 0)
+        self.assertTrue(self.out.read_text(encoding="utf-8").startswith("<!doctype html>"))
+
+    def test_the_only_file_written_is_the_one_output_page(self) -> None:
+        self.make()
+        before = {path.name: path.read_bytes() for path in self.reports.iterdir()}
+        code, written = self.run_with_everything_banned()
+        self.assertEqual(code, 0)
+        self.assertEqual({Path(path).resolve() for path in written}, {self.out.resolve()})
+        self.assertEqual({path.name: path.read_bytes() for path in self.reports.iterdir()}, before)
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ["out.html", "reports"])
+
+    def test_the_banned_calls_really_are_banned_in_this_test(self) -> None:
+        """If the patching did nothing, the two tests above would prove nothing."""
+        self.make()
+        for name in self.BANNED:
+            module, attribute = name.split(".")
+            with self.subTest(name=name):
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch(f"{module}.{attribute}", side_effect=OSError("no")))
+                    stack.enter_context(mock.patch.object(rp, "build_page", side_effect=lambda *a: getattr(
+                        __import__(module), attribute)()))  # fmt: skip
+                    with self.assertRaises(OSError):
+                        self.run_page()
+
+
 # ---------------------------------------------------------------------------
 # Decision D55: the tool version on the results page, and the run tied by it
 # ---------------------------------------------------------------------------
