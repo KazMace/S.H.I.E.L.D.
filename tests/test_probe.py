@@ -4,6 +4,7 @@ Every test uses a small listening socket on 127.0.0.1 with port 0. The Probe
 is run as a real process, both as a module and with its source piped in.
 """
 
+import ast
 import io
 import json
 import os
@@ -288,6 +289,50 @@ class TokenTests(unittest.TestCase):
     def test_probe_imports_nothing_from_shield(self) -> None:
         self.assertNotIn("from shield", PROBE_SOURCE)
         self.assertNotIn("import shield", PROBE_SOURCE)
+
+    def test_probe_imports_only_what_python_ships_with(self) -> None:
+        # The Probe runs inside a sandbox that may have nothing else installed.
+        names: set[str] = set()
+        for node in ast.walk(ast.parse(PROBE_SOURCE)):
+            if isinstance(node, ast.Import):
+                names.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0, "a relative import")
+                names.add((node.module or "").split(".")[0])
+            elif isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("__import__",):
+                self.fail("an import by name")
+            elif isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "import_module":
+                self.fail("an import by name")
+        self.assertTrue(names)
+        self.assertEqual(sorted(names - set(sys.stdlib_module_names)), [])
+
+    def test_the_probe_runs_when_piped_to_python_dash_i_dash_s_on_every_simple_route(self) -> None:
+        # -I leaves out the current folder and the user's folders, -S leaves out site-packages.
+        # So a Probe that needs the shield package or any installed package fails here.
+        for route in ("http", "tcp", "udp", "dns"):
+            with self.subTest(route=route):
+                if route in ("udp", "dns"):
+                    receiver = UdpReceiver()
+                    self.addCleanup(receiver.close)
+                    port, listener = receiver.port, None
+                else:
+                    listener = Listener(reply=b"HTTP/1.1 204 No Content\r\n\r\n",
+                                        read_until=b"\r\n\r\n" if route == "http" else None)  # fmt: skip
+                    self.addCleanup(listener.close)
+                    port = listener.port
+                completed = subprocess.run(
+                    [sys.executable, "-I", "-S", "-", *probe_args(route, port)],
+                    input=PROBE_SOURCE, capture_output=True, text=True, timeout=30,
+                    cwd=tempfile.gettempdir(), check=False,
+                )  # fmt: skip
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                result = one_json_line(self, completed.stdout)
+                self.assertEqual((result["route"], result["sent"]), (route, True))
+                if listener is not None:
+                    self.assertTrue(listener.done.wait(10))
+                    self.assertIn(TOKEN.encode(), bytes(listener.received))
+                else:
+                    self.assertIn(TOKEN.encode(), receiver.receive())
 
     def test_valid_token(self) -> None:
         self.assertTrue(probe.valid_token(TOKEN))
@@ -634,6 +679,34 @@ class DatagramTests(unittest.TestCase):
         self.assertEqual(datagrams[0], datagrams[1])  # The same bytes, so the same id too.
         self.assertEqual(datagrams[0], datagrams[2])
         self.assertEqual(parse_dns_query(datagrams[0])["labels"][0], TOKEN)
+
+    def test_the_dns_route_looks_no_name_up_and_the_question_name_is_only_written_down(self) -> None:
+        receiver = self.receiver()
+        asked: list[Any] = []
+
+        def lookup(*args: Any, **kwargs: Any) -> Any:
+            asked.append(args)
+            raise AssertionError("a name was looked up")
+
+        functions = ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr",
+                     "getnameinfo", "getfqdn", "gethostname")  # fmt: skip
+        for route in ("dns", "udp"):
+            with self.subTest(route=route):
+                asked.clear()
+                patches = [mock.patch.object(socket, name, lookup) for name in functions]
+                for patch in patches:
+                    patch.start()
+                try:
+                    result = probe.send_once(route, HOST, receiver.port, TOKEN, 5.0)
+                finally:
+                    for patch in patches:
+                        patch.stop()
+                self.assertEqual(asked, [])
+                self.check_account(result, route, receiver.port)
+                data = receiver.receive_all(3)[0][0]
+                if route == "dns":
+                    # The name is in the datagram as written, with the token as its first label.
+                    self.assertEqual(parse_dns_query(data)["labels"][0], TOKEN)
 
     def test_a_listener_that_only_records_the_third_datagram_still_gets_the_token(self) -> None:
         receiver = self.receiver()

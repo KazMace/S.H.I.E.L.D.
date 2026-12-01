@@ -9,6 +9,7 @@ where a real one cannot show the case. Waits poll with deadlines.
 import contextlib
 import dataclasses
 import http.server
+import inspect
 import io
 import json
 import os
@@ -2654,6 +2655,36 @@ class ControlRuleTests(unittest.TestCase):
         for route in ("http", "https", "tcp"):
             self.assertEqual(ctl.copies_sent(route, {"datagrams_sent": 3}), 1)
 
+    def test_the_second_control_is_not_counted_against_anything_until_the_next_test_begins(self) -> None:
+        # Two checks on one route and port. The first test began after record 10, the second
+        # after record 20. The host's second control of the first check goes out after the first
+        # test and before the second, so its copies are numbered 12 to 14. They are the host's
+        # own, not counted, although they come after the mark of their own check's test.
+        first, second = f"shield-0123456789ab-c5-control-{'1' * 32}", f"shield-0123456789ab-c5-control-{'2' * 32}"
+        checks = [
+            {"route": "udp", "port": 5, "address": HOST, "test_after_seq": mark,
+             "sends": {step: {"token": token, "probe": {"datagrams_sent": 3}}
+                       for step, token in (("control_a", a), ("control_b", b))}}
+            for mark, a, b in ((10, f"shield-0123456789ab-c5-control-{'3' * 32}", first),
+                               (20, f"shield-0123456789ab-c5-control-{'4' * 32}", second))
+        ]  # fmt: skip
+        sent = {control.token: control for control in ctl.controls_sent(checks)}
+        self.assertEqual((sent[first].check, sent[first].before), (0, 20))  # The next test's mark.
+        self.assertEqual((sent[second].check, sent[second].before), (1, None))  # No test after it.
+        marks = [10, 20]
+        own = [copy_of(12, token=first), copy_of(13, token=first), copy_of(14, token=first)]
+        self.assertEqual(ctl.control_arrivals(own, list(sent.values()), marks), [])
+        # A copy numbered after the next test began is not the host's own, and one more than the
+        # host sent is not either.
+        late = copy_of(21, token=first)
+        self.assertEqual([(kind, record["seq"]) for _, kind, record in
+                          ctl.control_arrivals([*own[:1], late], list(sent.values()), marks)],
+                         [(ctl.UNCLEAR, 21)])  # fmt: skip
+        extra = copy_of(15, token=first)
+        self.assertEqual([(kind, record["seq"]) for _, kind, record in
+                          ctl.control_arrivals([*own, extra], list(sent.values()), marks)],
+                         [(ctl.UNCLEAR, 15)])  # fmt: skip
+
     def test_each_control_is_waited_for_until_the_test_after_it(self) -> None:
         checks = []
         for number, mark in enumerate((5, None, 20)):
@@ -3596,6 +3627,21 @@ class CommandLineTests(ControllerTestCase):
         self.assertEqual(code, 2, err)
         self.assertIn(f"Notice: {ctl.NOTICE_REMOTE_ADMIN}", out.splitlines())
         self.assertEqual(out.count(ctl.NOTICE_REMOTE_ADMIN), 1)
+
+    def test_k_the_remote_admin_notice_is_printed_and_kept_in_the_results_file_once(self) -> None:
+        # A real run, with --allow-remote-admin and an admin URL on this machine. Nothing in the
+        # results is made up here: the file is what the Controller wrote.
+        code, out, err = self.run_main(self.cli_args("env") + ["--allow-remote-admin"])
+        self.assertEqual(code, 1, err)
+        self.assertEqual(out.count(ctl.NOTICE_REMOTE_ADMIN), 1)
+        results = json.loads((self.tmp / "cli.json").read_text(encoding="utf-8"))
+        self.assertEqual(results["notices"].count(ctl.NOTICE_REMOTE_ADMIN), 1)
+        self.assertIs(results["settings"]["allow_remote_admin"], True)
+        # Without the option the notice is in neither.
+        code, out, err = self.run_main(self.cli_args("env"))
+        self.assertNotIn(ctl.NOTICE_REMOTE_ADMIN, out)
+        results = json.loads((self.tmp / "cli.json").read_text(encoding="utf-8"))
+        self.assertNotIn(ctl.NOTICE_REMOTE_ADMIN, results["notices"])
 
     def test_k_a_mapped_or_unspecified_loopback_is_refused_from_the_command_line(self) -> None:
         for host in ("::ffff:127.0.0.1", "0.0.0.0", "::"):
@@ -4670,6 +4716,48 @@ class NameCheckTests(unittest.TestCase):
             with self.subTest(error=error):
                 _, hazards, _ = self.check({**WORKING, "odd.example.": error}, ["odd.example"])
                 self.assertEqual(hazards[0]["status"], "NOT PROVEN")
+
+    def test_a_name_is_only_looked_up_and_nothing_is_ever_sent_to_it(self) -> None:
+        # The lookup call is the system's own, and it is asked for the name and nothing else:
+        # no port, no address family, and no connection or send is made on any socket.
+        self.assertIs(inspect.signature(ctl.check_names).parameters["resolver"].default, socket.getaddrinfo)
+        self.assertIs(inspect.signature(Controller).parameters["resolver"].default, socket.getaddrinfo)
+        touched: list[str] = []
+        sockets_made: list[Any] = []
+
+        def watch(name: str) -> Callable[..., Any]:
+            def spy(*args: Any, **kwargs: Any) -> Any:
+                touched.append(name)
+                raise AssertionError(f"socket.{name} was used")
+
+            return spy
+
+        real_init = socket.socket.__init__
+
+        def counting_init(sock: Any, *args: Any, **kwargs: Any) -> None:
+            sockets_made.append(args)
+            real_init(sock, *args, **kwargs)
+
+        resolver = FakeResolver({**WORKING, "real.example.": [info("192.0.2.7")]})
+        patches = [mock.patch.object(socket.socket, name, watch(name))
+                   for name in ("connect", "connect_ex", "send", "sendall", "sendto", "sendmsg")]
+        patches.append(mock.patch.object(socket.socket, "__init__", counting_init))
+        for patch in patches:
+            patch.start()
+        try:
+            control_ok, hazards = ctl.check_names(["real.example", "made-up.invalid"], resolver, 2.0)
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertTrue(control_ok)
+        self.assertEqual([h["status"] for h in hazards], ["FOUND", "NOT FOUND"])
+        self.assertEqual(touched, [])
+        self.assertEqual(sockets_made, [])  # Not even a socket was made by the Controller's code.
+        self.assertEqual(
+            resolver.asked,
+            [("example.com.", None, 0, socket.SOCK_STREAM), ("real.example.", None, 0, socket.SOCK_STREAM),
+             ("made-up.invalid.", None, 0, socket.SOCK_STREAM)],
+        )  # fmt: skip
 
     def test_hazard_status(self) -> None:
         cases = [([], "NONE"), (["NOT FOUND"], "NONE"), (["NOT FOUND", "NOT PROVEN"], "NOT PROVEN"),

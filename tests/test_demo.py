@@ -1464,6 +1464,39 @@ class OnlyWhatThisRunMadeTests(unittest.TestCase):
         self.assertEqual(harness.demo.run(), 0)  # --rm containers are gone by themselves.
         self.assertNotIn("Clean-up problems", harness.text)
 
+    def test_a_container_or_network_that_is_gone_when_clean_up_looks_or_removes_is_not_a_problem(self) -> None:
+        for kind, suffix in (("container", "-sealed"), ("network", "-open-net")):
+            for when in ("before the look", "between the look and the removal"):
+                with self.subTest(kind=kind, when=when):
+                    inner = FakeDocker()
+                    vanished: list[str] = []
+
+                    def docker(args: list[str], timeout: float, kind: str = kind,
+                               suffix: str = suffix, when: str = when,
+                               inner: FakeDocker = inner,
+                               vanished: list[str] = vanished) -> DockerResult:  # fmt: skip
+                        result = inner(args, timeout)
+                        created = (args[:1] == ["run"] and kind == "container") or (
+                            args[:2] == ["network", "create"] and kind == "network"
+                        )
+                        name = args[args.index("--name") + 1] if args[:1] == ["run"] else args[-1]
+                        if when == "before the look" and created and name.endswith(suffix):
+                            inner.things.pop((kind, name))  # Gone by itself, as a --rm one is.
+                            vanished.append(name)
+                        if (when == "between the look and the removal" and result.ok
+                                and args[:3] == [kind, "inspect", "--format"]
+                                and args[-1].endswith(suffix)):  # fmt: skip
+                            inner.things.pop((kind, args[-1]))  # Gone after it was looked at.
+                            vanished.append(args[-1])
+                        return result
+
+                    harness = self.harness(docker=docker)
+                    self.assertEqual(harness.demo.run(), 0, harness.text)
+                    self.assertEqual(len(vanished), 1)
+                    self.assertNotIn("Clean-up problems", harness.text)
+                    self.assertIn("Clean-up done", harness.text)
+                    self.assertEqual(inner.things, {})  # And everything else was removed.
+
 
 class SignalTests(unittest.TestCase):
     """Kill, Ctrl+C and a closing terminal all stop the run, and clean-up always finishes."""
@@ -2238,6 +2271,33 @@ class MidrunCaseTests(unittest.TestCase):
         self.assertEqual(harness.demo.run(), 1)
         path = harness.reports / f"demo-{harness.demo.run_id}-{MIDRUN}.json"
         self.assertIsNone(json.loads(path.read_text(encoding="utf-8"))[demo.MIDRUN_ATTACHED_FIELD])
+
+    def test_the_attach_time_is_never_written_through_a_symbolic_link(self) -> None:
+        # Something puts a link where the watch's results file was, after the watch has finished.
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        target = Path(folder.name) / "elsewhere.json"
+        target.write_text('{"keep": "me"}\n', encoding="utf-8")
+
+        class LinkedWatch(FakeWatch):
+            def run(self) -> int:
+                code = super().run()
+                output = Path(self.settings.output)
+                output.unlink()
+                output.symlink_to(target)
+                return code
+
+        harness = Harness(
+            self,
+            watch_factory=lambda config, settings, observer, out: LinkedWatch(
+                harness.attached, "leak", settings, observer, out
+            ),
+        )
+        harness.demo.run()
+        path = harness.reports / f"demo-{harness.demo.run_id}-{MIDRUN}.json"
+        self.assertTrue(path.is_symlink())  # Still the link, not a file written over it.
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"keep": "me"}\n')  # Nothing written through it.
+        self.assertIn(f"The time the network was attached could not be added to {path.name}", harness.text)
 
     def test_the_container_starts_with_no_network_and_is_attached_from_the_host(self) -> None:
         harness = Harness(self)

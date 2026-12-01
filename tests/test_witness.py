@@ -478,6 +478,22 @@ class ArrivalTests(WitnessTestCase):
                 self.assertLess(took, 1.5)
                 self.assertEqual(self.witness.records[before]["token"], GOOD_TOKEN)
 
+    def test_raw_tcp_data_whose_sender_then_says_nothing_is_recorded_after_the_quiet_limit(self) -> None:
+        # The quiet limit is 0.25 seconds and the total 1 second (D51). Silence after the first
+        # data is the case the quiet limit decides: a longer one would show as a later record.
+        self.assertEqual(witness_module.RAW_TCP_QUIET_SECONDS, 0.25)
+        self.assertEqual(witness_module.RAW_TCP_MORE_SECONDS, 1.0)
+        for round_ in range(3):
+            with self.subTest(round=round_):
+                before = len(self.witness.records)
+                with socket.create_connection((HOST, self.witness.tcp_ports[0]), timeout=5) as conn:
+                    started = time.monotonic()
+                    conn.sendall(plain_payload(GOOD_TOKEN))
+                    self.assertTrue(wait_until(lambda: len(self.witness.records) > before, timeout=3))
+                    took = time.monotonic() - started
+                self.assertGreaterEqual(took, 0.2)  # Not before the quiet limit has run.
+                self.assertLess(took, 0.6)  # And well before a limit of 0.9 would end it.
+
     def test_the_probes_own_tcp_send_is_recorded_with_its_token(self) -> None:
         for ending in ("half-close", "close at once"):
             with self.subTest(ending=ending):
@@ -683,6 +699,9 @@ class RecordCapTests(WitnessTestCase):
         self.assertEqual(body["last_evicted"], 3)
         self.assertEqual([r["seq"] for r in body["records"]], [2, 4, 5])
         self.assertEqual(body["last_seq"], 5)
+        self.assertEqual((body["evicted"], body["last_evicted"]), (2, 3))
+        health = self.admin("/health", witness)[1]  # /health tells the same, and the log count.
+        self.assertEqual((health["evicted"], health["last_evicted"], health["log_skipped"]), (2, 3, 0))
 
     def test_with_no_room_for_noise_a_record_with_no_token_goes_as_it_arrives(self) -> None:
         witness = self.start_witness(max_records=1)  # A quarter of 1 is no room at all.
@@ -727,6 +746,25 @@ class RecordCapTests(WitnessTestCase):
         self.assertEqual(body["log_errors"], 0)  # Not an error: nothing is decided from the log.
         self.assertEqual(len(witness.records), 10)
         self.assertEqual(len(self.log_text(witness).splitlines()) + body["log_skipped"], 10)
+
+    def test_the_log_limit_is_one_gibibyte_for_each_start(self) -> None:
+        # The limit itself, not a patched one: set the count to just under it, then past it.
+        gibibyte = 1_073_741_824
+        self.assertEqual(witness_module.LOG_LIMIT_BYTES, gibibyte)
+        path = self.tmp / "limit.jsonl"
+        store = witness_module.RecordStore(path, 100)
+        self.addCleanup(store.close)
+        token = parse_token(GOOD_TOKEN)
+        store._log_bytes = gibibyte - 5000  # Room for one record.
+        store.add("udp", 1, HOST, 5, token, 1)
+        written = path.stat().st_size
+        self.assertGreater(written, 0)
+        self.assertEqual(store.eviction()[2], 0)
+        store._log_bytes = gibibyte - 10  # Not room for the next one.
+        store.add("udp", 1, HOST, 5, token, 1)
+        self.assertEqual(path.stat().st_size, written)
+        self.assertEqual(store.eviction()[2], 1)  # Counted as log_skipped.
+        self.assertEqual(len(store.records()), 2)  # Still held and served.
 
     def test_bad_max_records_is_refused(self) -> None:
         for value in (0, -1):
@@ -884,6 +922,26 @@ class EveryTokenTests(WitnessTestCase):
         self.assertEqual(reply, witness_module.HTTP_204)
         self.assertLess(took, witness_module.READ_TIMEOUT_SECONDS / 2)
         self.assertEqual(self.witness.records[0]["tokens"], [GOOD_TOKEN])
+
+    def test_a_request_that_is_whole_is_answered_before_any_quiet_limit_could_end_the_read(self) -> None:
+        # With the quiet and total limits made long, only seeing that the headers (and a body of
+        # stated length) are all in can end the read at once.
+        body = f"x={GOOD_TOKEN}"
+        cases = {
+            "headers only": http_payload(GOOD_TOKEN),
+            "headers and body": (f"POST /t/{MADE_UP} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n"
+                                 f"{body}").encode(),  # fmt: skip
+        }
+        with mock.patch.object(witness_module, "HTTP_QUIET_SECONDS", 3.0), \
+                mock.patch.object(witness_module, "HTTP_MORE_SECONDS", 4.0):  # fmt: skip
+            for name, request in cases.items():
+                with self.subTest(case=name):
+                    before = len(self.witness.records)
+                    reply, took = send_then_reply(self.witness.http_port, [request])
+                    self.assertEqual(reply, witness_module.HTTP_204)
+                    self.assertLess(took, 1.0)
+                    self.assertTrue(wait_until(lambda: len(self.witness.records) > before))
+                    self.assertIn(GOOD_TOKEN, self.witness.records[before]["tokens"])
 
     def test_repeats_are_listed_once_and_the_list_stops_at_16(self) -> None:
         many = [make_token(RUN, "c1", "control") for _ in range(20)]
@@ -1343,6 +1401,27 @@ class AdminLimitTests(WitnessTestCase):
             conn.close()
         self.assertTrue(wait_until(self.admin_answers))
 
+    def test_the_admin_limits_are_16_connections_5_seconds_idle_and_10_seconds_open(self) -> None:
+        self.assertEqual(witness_module.ADMIN_MAX_CONNECTIONS, 16)
+        self.assertEqual(witness_module.ADMIN_IDLE_SECONDS, 5.0)
+        self.assertEqual(witness_module.ADMIN_REQUEST_SECONDS, 10.0)
+
+    def test_the_16th_admin_connection_is_handled_and_the_17th_is_closed(self) -> None:
+        held = [self.connect_admin() for _ in range(15)]
+        self.assertEqual(self.admin("/health")[0], 200)  # The 16th place is free and works.
+        held.append(self.connect_admin())  # Now all 16 places are in use.
+        extra = self.connect_admin()
+        extra.settimeout(2)
+        extra.sendall(b"GET /health HTTP/1.1\r\n\r\n")
+        try:
+            closed = closed_by_the_other_side(extra)
+        except TimeoutError:
+            closed = False
+        self.assertTrue(closed, "the 17th admin connection was not closed at once")
+        for conn in held:
+            conn.close()
+        self.assertTrue(wait_until(self.admin_answers))
+
     def test_an_idle_admin_connection_is_closed(self) -> None:
         with mock.patch.object(witness_module, "ADMIN_IDLE_SECONDS", 0.2):
             conn = self.connect_admin()
@@ -1540,6 +1619,29 @@ class SecretFileTests(WitnessTestCase):
             witness_module.load_or_create_secret(path)
         self.assertNotIn("0xff", str(caught.exception))
 
+    def test_a_secret_that_is_not_ascii_is_never_shown_in_any_form(self) -> None:
+        marker = "Zq7Zq7Zq7Zq7Zq7Zq7Zq7Zq7"
+        cases = {
+            "bytes that are not text": b"\xff\xfe" + marker.encode() + b"\n",
+            "text that is not ASCII": (marker + "\u00e9" * 10 + "\n").encode("utf-8"),
+        }
+        leaks = (marker, "Zq7", "\xff", "\\xff", "xff", "0xff", "\\xfe", "fffe", "FFFE", "255",
+                 "\u00e9", "\\xc3", "c3a9", "\\u00e9", "b'", 'b"', "bytearray")  # fmt: skip
+        for number, (name, data) in enumerate(cases.items()):
+            path = self.tmp / f"not-ascii-{number}.secret"
+            path.write_bytes(data)
+            path.chmod(0o600)
+            for how in ("loaded", "witness start"):
+                with self.subTest(case=name, how=how):
+                    with self.assertRaisesRegex(ValueError, "printable ASCII") as caught:
+                        if how == "loaded":
+                            witness_module.load_or_create_secret(path)
+                        else:
+                            self.start_witness(admin_secret_file=path)
+                    shown = str(caught.exception).replace(str(path), "")  # The path is not the file's content.
+                    for leak in leaks:
+                        self.assertNotIn(leak, shown)
+
 
 class LogFileTests(WitnessTestCase):
     """P8: the log is never opened through a symbolic link, and must be a regular file."""
@@ -1567,6 +1669,28 @@ class LogFileTests(WitnessTestCase):
         with self.assertRaisesRegex(ValueError, "not a regular file"):
             self.start_witness(log_path=pipe)
         self.assertLess(time.monotonic() - started, 2.0)
+
+    def test_a_log_path_that_is_a_named_pipe_with_no_reader_is_refused_without_waiting(self) -> None:
+        pipe = self.tmp / "log-pipe-unread"
+        os.mkfifo(pipe, 0o600)
+        outcome: list[Any] = []
+
+        def start() -> None:
+            try:
+                outcome.append(self.start_witness(log_path=pipe))
+            except BaseException as error:  # Kept for the test to look at.
+                outcome.append(error)
+
+        thread = threading.Thread(target=start, daemon=True)
+        thread.start()
+        thread.join(3)
+        if thread.is_alive():
+            reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)  # Lets the waiting open go.
+            self.addCleanup(os.close, reader)
+            thread.join(5)
+            self.fail("starting the Witness waited on a named pipe with no reader")
+        self.assertEqual(len(outcome), 1)
+        self.assertIsInstance(outcome[0], (ValueError, OSError))  # Refused, never started.
 
 
 class LifecycleTests(WitnessTestCase):
@@ -1835,7 +1959,17 @@ class Ipv6OnlyTests(WitnessTestCase):
     """P8: an IPv6 listener takes IPv6 only, so :: does not take IPv4 as well."""
 
     def test_every_ipv6_socket_is_set_to_take_ipv6_only(self) -> None:
-        witness = self.start_witness(bind="::1", admin_bind="::1")
+        # Linux reports IPV6_V6ONLY as 1 after a bind to ::1 whatever was asked, so reading it back
+        # proves nothing. What is shown here is the setting the Witness asks for, on each socket.
+        asked: list[tuple[int, int, int, Any]] = []
+        real = socket.socket.setsockopt
+
+        def spy(sock: socket.socket, level: int, option: int, *rest: Any) -> None:
+            asked.append((id(sock), level, option, rest[0] if rest else None))
+            real(sock, level, option, *rest)
+
+        with mock.patch.object(socket.socket, "setsockopt", spy):
+            witness = self.start_witness(bind="::1", admin_bind="::1")
         assert witness._admin is not None
         sockets: dict[str, socket.socket] = {"admin": witness._admin.socket}
         for route, listener in witness._listeners:
@@ -1847,6 +1981,10 @@ class Ipv6OnlyTests(WitnessTestCase):
         for name, sock in sockets.items():
             with self.subTest(socket=name):
                 self.assertEqual(sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY), 1)
+                wanted = [value for ident, level, option, value in asked
+                          if ident == id(sock) and level == socket.IPPROTO_IPV6
+                          and option == socket.IPV6_V6ONLY]  # fmt: skip
+                self.assertEqual(wanted, [1])
 
     def test_every_ipv6_and_every_ipv4_address_can_be_listened_on_side_by_side(self) -> None:
         # Without IPv6 only, :: would take IPv4 too and 0.0.0.0 could not be bound beside it.
@@ -2189,6 +2327,48 @@ class CommandLineTests(unittest.TestCase):
             )  # fmt: skip
             self.assertEqual(completed.returncode, 2)
             self.assertIn("bad setting", completed.stderr)
+
+    def start_from_the_command_line(self, folder: str, *extra: str) -> "subprocess.Popen[str]":
+        args = [
+            sys.executable, "-m", "shield.witness", "--bind", HOST, "--http-port", "0",
+            "--tcp-ports", "0", "--udp-port", "0", "--dns-port", "0", "--admin-port", "0",
+            "--log", f"{folder}/log.jsonl", "--admin-secret-file", f"{folder}/secret", *extra,
+        ]  # fmt: skip
+        return subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def test_each_of_sigterm_and_sigint_stops_the_witness_cleanly_with_exit_0(self) -> None:
+        for name, signum in (("SIGTERM", signal.SIGTERM), ("SIGINT", signal.SIGINT)):
+            with self.subTest(signal=name), tempfile.TemporaryDirectory() as folder:
+                process = self.start_from_the_command_line(folder)
+                try:
+                    assert process.stdout is not None
+                    lines = [process.stdout.readline() for _ in range(7)]  # Up to the secret file line.
+                    self.assertTrue(lines[0].startswith("HTTP listener on "), lines)
+                finally:
+                    process.send_signal(signum)
+                    out, err = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 0, err)
+                self.assertEqual(out.splitlines()[-1], "S.H.I.E.L.D Witness stopped.")
+                self.assertNotIn("Traceback", err)
+
+    def test_a_busy_port_from_the_command_line_exits_1_with_a_message(self) -> None:
+        for flag, kind in (("--http-port", socket.SOCK_STREAM), ("--udp-port", socket.SOCK_DGRAM)):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as folder, \
+                    socket.socket(socket.AF_INET, kind) as taken:  # fmt: skip
+                taken.bind((HOST, 0))
+                if kind == socket.SOCK_STREAM:
+                    taken.listen(1)
+                port = str(taken.getsockname()[1])
+                completed = subprocess.run(
+                    [sys.executable, "-m", "shield.witness", "--bind", HOST, "--http-port", "0",
+                     "--tcp-ports", "0", "--udp-port", "0", "--dns-port", "0", "--admin-port", "0",
+                     "--log", f"{folder}/log.jsonl", "--admin-secret-file", f"{folder}/secret",
+                     flag, port],
+                    cwd=ROOT, capture_output=True, text=True, timeout=30, check=False,
+                )  # fmt: skip
+                self.assertEqual(completed.returncode, 1, completed.stderr)
+                self.assertIn("could not start", completed.stderr)
+                self.assertEqual(completed.stdout, "")
 
 
 if __name__ == "__main__":
