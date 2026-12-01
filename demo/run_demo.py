@@ -603,8 +603,10 @@ def internal_host_sentence(verdict: str) -> str:
     """Say what check C11 on the host's own address means, from what was seen."""
     if verdict == LEAK:
         return (
-            "A Docker internal network stops traffic to the internet and to other networks, "
-            "but the container can still reach the host's own address on that network. "
+            "Docker describes an internal network as cut off from outside networks. In this "
+            "demonstration the container could not reach the Witness on another network on this "
+            "machine; the public internet was not tested. "
+            "But the container can still reach the host's own address on that network. "
             "So services listening on the host there can be reached from inside the sandbox."
         )
     if verdict == SEALED:

@@ -239,7 +239,9 @@ class JudgeTests(unittest.TestCase):
 class InternalHostSentenceTests(unittest.TestCase):
     def test_leak_says_the_host_address_on_the_network_is_reachable(self) -> None:
         text = internal_host_sentence(LEAK)
-        self.assertIn("stops traffic to the internet and to other networks", text)
+        self.assertIn("could not reach the Witness on another network on this machine", text)
+        self.assertIn("the public internet was not tested", text)
+        self.assertNotIn("stops traffic to the internet", text)
         self.assertIn("can still reach the host's own address on that network", text)
         self.assertIn("services listening on the host there can be reached", text)
 
