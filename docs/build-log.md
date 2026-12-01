@@ -1265,6 +1265,16 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 
 *Note, 1 December 2026:* after the changes the whole test suite was run again on the same machine: 1,268 tests, 0 failures, 6 skipped, exit code 0. One test's own local web server printed a "connection reset" message during the run; no test failed on it, and it did not appear in the run before the changes. This run also covers the documents changed for the entry of 30 November 2026 above.
 
+*Note, later on 1 December 2026: blind check and first run on GitHub.*
+
+- A blind check was made at commit c9b3633 by an AI checker that was told nothing about whether any row was true. It covered rows SHD-139, SHD-141, SHD-142, SHD-268 and SHD-307, and 28 rows in the Reports and Results page sections of the proof list that were last marked on 19 November 2026. SHD-274 was left out and keeps its mark of 19 November.
+- Result: of the 33 rows, 30 pass and 3 are partly. 21 faults were planted, one at a time: 20 were caught and 1 was missed.
+- SHD-075, partly. The missed fault: in `shield/report.py` the sentence "It does not show that the sandbox could not reach the internet" was turned into its opposite and every test still passed, because the test looks only for the words "could not reach the internet". The code is right; the test is too loose. Not fixed.
+- SHD-080, partly: the test on real results files compares only the verdict, the labels and the run id.
+- SHD-268, partly: the results page script has no network import of its own, which is all the test checks, but it imports `demo.run_demo`, which imports `socket` and `subprocess`.
+- SHD-141: the six samples match a fresh render byte for byte. SHD-307: every flag the quick start names is in the tool's own help.
+- The tests workflow ran for the first time on GitHub, on commit c9b3633, while the repository was still private. It passed, so it is kept.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)
