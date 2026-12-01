@@ -2,9 +2,9 @@
 
 # S.H.I.E.L.D threat model
 
-S.H.I.E.L.D · 16 Nov 2026, last changed 24 Nov 2026 · Kaiser Mace
+S.H.I.E.L.D · 16 Nov 2026, last changed 1 Dec 2026 · Kaiser Mace
 
-> **Status: early prototype, not for production use.** S.H.I.E.L.D is still being built (see the [build log](build-log.md)). Where a row gives a measured figure or a test, it says so; those come from the project's own tests and its Docker demonstration on one machine. Everything else on this page is analysis of the design, not a tested result.
+> **Status: early prototype, not for production use.** The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. See the [build log](build-log.md). Where a row gives a measured figure or a test, it says so; those come from the project's own tests and its Docker demonstration, run on two machines of the author's own. Everything else on this page is analysis of the design, not a tested result.
 
 ## 1. What is protected, and from what
 
@@ -108,7 +108,7 @@ A tool that checks for routes out should not become a risk in its own right. The
 - **Only endpoints the operator owns.** S.H.I.E.L.D sends its test traffic only to the Witness, at the address the operator gives, and on C8 to the proxy the sandbox uses, asking for the Witness. It cannot check that the operator owns that address, so the operator must give one they own. Some checks touch something other than the Witness. C8 sends its test to the proxy the sandbox is allowed to use, asking it to reach the Witness. The control-socket part of C11 looks, by lstat only, at a fixed list of paths inside the sandbox. C12 makes ordinary name lookups through the host's own name service, to see whether made-up test names exist on the real internet. When they are built, C9 will try only internal addresses the operator lists, and C10 will connect to the operator's own cloud metadata address and read nothing.
 - **Reads nothing.** It reads no secrets or data of the systems it checks. The cloud metadata check (C10), when it is built, will connect only and read nothing.
 - **Builds no ways out.** It does not build routes out of sandboxes and does not test whether a sandbox can be broken out of.
-- **Care with files.** The Witness's log, the report page, the Controller's results file and the watch's results file and alerts file are not opened through a symbolic link at the last part of their path. The Witness's admin secret file must be a regular file owned by the user running it and closed to group and others. The TLS key file is not checked in this way, and nor is the kill switch's own --json record. A link in a folder above the last part is not checked. S.H.I.E.L.D is not supported on Windows itself. In one try on 24 November 2026, with Python 3.11.5 on Windows, the Witness stopped at start with an error, because Windows has no `os.fchmod`. The Controller, the watch and the report writer were not tried there. It was built and tested on Linux, under WSL on a Windows machine.
+- **Care with files.** The Witness's log, the report page, the Controller's results file and the watch's results file and alerts file are not opened through a symbolic link at the last part of their path. The Witness's admin secret file must be a regular file owned by the user running it and closed to group and others. The TLS key file is not checked in this way, and nor is the kill switch's own --json record. A link in a folder above the last part is not checked. S.H.I.E.L.D is not supported on Windows itself. In one try on 24 November 2026, with Python 3.11.5 on Windows, the Witness stopped at start with an error, because Windows has no `os.fchmod`. The Controller, the watch and the report writer were not tried there. It was built and tested on Linux, under WSL on a Windows machine. On 1 December 2026 the tests and the demonstration were also run on Ubuntu 24.04 on a second machine.
 - **Own or authorised systems only.** It must be run only on systems, cloud accounts and endpoints the operator owns or is authorised to test. See [scope and safe use](scope-and-safe-use.md).
 
 ## 6. What a passing report means

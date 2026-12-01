@@ -4,7 +4,7 @@
 
 S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace
 
-> **Status: early prototype, not for production use.** Still being built. The latest entry below shows how far it has got.
+> **Status: early prototype, not for production use.** The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. The latest entry below shows how far it has got.
 
 **Note, 24 November 2026: who did the work.** S.H.I.E.L.D was designed, directed and checked by Kaiser Mace and built with AI coding tools. Its security review and blind checks were also done by AI tools he directed. No person or firm outside the project has reviewed it.
 
@@ -1274,6 +1274,16 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 - SHD-268, partly: the results page script has no network import of its own, which is all the test checks, but it imports `demo.run_demo`, which imports `socket` and `subprocess`.
 - SHD-141: the six samples match a fresh render byte for byte. SHD-307: every flag the quick start names is in the tool's own help.
 - The tests workflow ran for the first time on GitHub, on commit c9b3633, while the repository was still private. It passed, so it is kept.
+
+*Note, later on 1 December 2026: blind review of the whole repository, and its findings fixed.*
+
+- An AI reviewer was given only a fresh copy of the repository at commit d290a1e and told nothing about what was right or finished. It ran the whole test suite (1,268 tests, 0 failures, 8 skipped: six need `unshare -rn`, two need results files a fresh copy does not have), followed the quick start step by step (every command and message matched; the watch example took 57 seconds, not about 48), ran the demonstration (exit 0, all four expectations met), planted three faults against the main promises (all caught), and searched every file and the whole history for secrets (none found). Its verdict: nothing should stop the repository being made public.
+- It found out-of-date wording, fixed the same day: the funder page still gave the mid-run times of the earlier run (now 0.5, 0.5 and 3.0 seconds, from run d20cc0); the changelog said the tests workflow had not run; the proof list's row counts were those of 22 November; page dates were behind their content; four pages still said "still being built"; the quick start said three example names where the demonstration looks up two and example.com once; the demonstration printed "Nothing leaves this machine" (now "No test traffic leaves this machine", since a name lookup may go to an outside name server); the threat model named only the first machine. A warning now stands before the withdrawn "gap" paragraph in the design and build plan.
+- `CONTRIBUTING.md` now says which tests are skipped when what they need is missing, and that the first run on GitHub ran 1,268 tests and skipped 9. GitHub's log does not name the skipped tests.
+- The tests workflow now names its two actions by exact commit and does not keep the checkout's credentials.
+- `demo/make_samples.py` no longer has the first machine's address as a default; the address must be given.
+- SHD-075: the test now looks for the whole sentence "It does not show that the sandbox could not reach the internet." The fault the blind check planted was planted again by the builder: the test failed, and passed once the file was restored. The row keeps its mark of partly until a blind check marks it again.
+- Not changed, and why: the long status paragraph under "Project status and build order" in the README, and the build log's mentions of a request declined by an AI content filter, are true as written. Old `.gitignore` commits name private files that were never committed; Kaiser Mace decided on 1 December 2026 to leave the history alone.
 
 ## Template for future entries
 

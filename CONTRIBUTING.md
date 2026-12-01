@@ -30,6 +30,7 @@ These apply to all code in this repository.
 - Python 3.12.
 - Standard library only.
 - Run the tests with `python3 -m unittest discover -s tests` before you send a change.
+- Some tests are skipped when what they need is missing, and a skipped test proves nothing. The tests that use real Docker containers need Docker and the pinned image named in `demo/run_demo.py`. Six tests need `unshare -rn` to work. Two tests need results files in `reports/`, which a fresh copy does not have until a run or the demonstration has been made. The same suite runs on GitHub on each push. Its first run, on 1 December 2026, ran 1,268 tests and skipped 9; its log does not name them. A pass there is not a pass of the skipped tests.
 
 ## Commits and pull requests
 

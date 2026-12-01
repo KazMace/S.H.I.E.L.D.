@@ -2,7 +2,7 @@
 
 # S.H.I.E.L.D for funders
 
-S.H.I.E.L.D · 16 Nov 2026, updated 24 Nov 2026 · Kaiser Mace
+S.H.I.E.L.D · 16 Nov 2026, updated 1 Dec 2026 · Kaiser Mace
 
 > **Status: early prototype, not for production use.** The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. Progress is recorded step by step in the [build log](build-log.md).
 
@@ -30,8 +30,8 @@ A check made by whoever built or set up a sandbox is not an independent check. S
 - These supporting documents, including a [threat model](threat-model.md) and [scope and safe use](scope-and-safe-use.md) rules.
 - All three parts written and tested: a receiver outside the sandbox (the Witness), a small program that sends test messages from inside it (the Probe), and the program that compares what arrived (the Controller). Seven of the twelve checks work end to end against real Docker containers on one machine: an open container is reported as LEAK and a sealed one as SEALED.
 - A first finding from the demonstration: a container on a Docker "internal" network cannot reach the internet, but can still reach the host's own address on that network. S.H.I.E.L.D reports this as a LEAK. This is ordinary Docker behaviour, not a new discovery: another open-source project, [containment-probe](https://github.com/aerol-ai/containment-probe), published it on 15 November 2026, the day before S.H.I.E.L.D recorded it. It was seen on two machines, both the author's own (Docker 29.5.2 on the first, Docker 29.10.1 on Ubuntu 24.04 on the second), and the demonstration repeats the test.
-- A watch during the run. In the demonstration, a sealed container was given a network part-way through, and the watch raised an alarm 0.7 seconds later. Sample, from a separate watch run by hand with the kill switch off: [alarm raised during a run](sample-report-watch-alarm.html).
-- A kill switch, off unless the operator turns it on. In the same demonstration it cut the container's network 0.5 seconds after the alarm and stopped the container 2.8 seconds after it, each confirmed by Docker. Sample: [sandbox stopped after it was opened mid-run](sample-report-kill.html).
+- A watch during the run. In the demonstration, a sealed container was given a network part-way through, and the watch raised an alarm 0.5 seconds later. Sample, from a second run the same day with the kill switch off: [alarm raised during a run](sample-report-watch-alarm.html).
+- A kill switch, off unless the operator turns it on. In the same demonstration it cut the container's network 0.5 seconds after the alarm and stopped the container 3.0 seconds after it, each confirmed by Docker. Sample: [sandbox stopped after it was opened mid-run](sample-report-kill.html).
 - A plain-English report for every run. Samples from real demonstration runs: [sealed](sample-report-sealed.html), [leak found](sample-report-leak.html) and [leak through an allowed proxy](sample-report-proxy-leak.html). In the sample reports, the host's main network address on the machine that made them has been replaced with the documentation address 192.0.2.1 (an address reserved for examples). The 172.x addresses left in them are the private addresses Docker gave its test networks on that machine. On the results page every address is shown as 192.0.2.1.
 - A second finding from the demonstration: a container with no direct route out, but allowed to use a proxy that passes anything on, is reported as SEALED on every direct check and LEAK on the proxy check. This is the "approved path" kind of leak.
 

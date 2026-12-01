@@ -1,7 +1,7 @@
 """The Docker demonstration for S.H.I.E.L.D.
 
 This runs the Witness and the Controller against real Docker containers on this
-machine. Nothing leaves the machine. It makes:
+machine. No test traffic leaves the machine. It makes:
 
 * a bridge network with a Witness address on the host side (decision D10), and
   a Docker internal network. One Witness listens on the host's address on both:
@@ -796,7 +796,7 @@ class Demo:
         subnets = choose_subnets(self._taken_subnets(), 2)
         gateways = [gateway_of(subnet) for subnet in subnets]
         self._say("S.H.I.E.L.D Docker demonstration")
-        self._say(f"Run {names.run}. Image {IMAGE}. Nothing leaves this machine.")
+        self._say(f"Run {names.run}. Image {IMAGE}. No test traffic leaves this machine.")
         self._create_network(names.open_network, subnets[0], gateways[0], internal=False)
         self._create_network(names.internal_network, subnets[1], gateways[1], internal=True)
         self.tls = self._make_certificate(self._new_temp_dir())

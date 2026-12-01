@@ -1,6 +1,6 @@
 # S.H.I.E.L.D design and build plan
 
-Safeguarding Humanity: Independent Egress Leak Detection · 16 Nov 2026, updated 24 Nov 2026 · Kaiser Mace
+Safeguarding Humanity: Independent Egress Leak Detection · 16 Nov 2026, updated 1 Dec 2026 · Kaiser Mace
 
 [README](../README.md) · [Threat model](threat-model.md) · [Prior work](prior-work.md)
 
@@ -32,6 +32,8 @@ S.H.I.E.L.D independently checks that an AI agent test sandbox has no route out,
 | [Sevorix Lite](https://github.com/sevorix/sevorix-lite), [Litmus](https://github.com/mvresh/litmus) | Block actions at run time | They enforce. They do not verify. |
 
 ### The gap
+
+*Note, 1 December 2026: the paragraph below is the record of 16 November 2026. It was later found wrong and is withdrawn. See the note under it.*
 
 No tool found gives a positive, two-sided proof that *someone else's* sandbox is sealed, keeps checking during the run, and says so in plain English. That is the pitch: the independent checker that runs beside any sandbox, Pipelock included.
 

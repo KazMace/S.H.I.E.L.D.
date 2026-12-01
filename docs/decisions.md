@@ -4,7 +4,7 @@
 
 S.H.I.E.L.D · 16 Nov 2026 · Kaiser Mace
 
-> **Status: early prototype, not for production use.** Still being built. Progress is recorded step by step in the [build log](build-log.md).
+> **Status: early prototype, not for production use.** The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. Progress is recorded step by step in the [build log](build-log.md).
 
 This page records each decision made about S.H.I.E.L.D and why. New decisions are appended at the end. Past entries are never rewritten; if a decision changes, a new entry says so.
 

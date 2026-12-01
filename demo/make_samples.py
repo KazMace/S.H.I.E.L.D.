@@ -8,10 +8,10 @@ is a sample. It prints every IPv4 address left in each sample, so the replacemen
 
 Run from anywhere, after a fresh demonstration has written reports/demo-RUNID-*.json:
 
-    python3 demo/make_samples.py --run RUNID
+    python3 demo/make_samples.py --run RUNID --host-address ADDRESS
 
-Options: --host-address (default 10.255.255.254, the address of the machine the samples of
-November 2026 were made on; check it against the addresses printed), --watch-alarm (default reports/alarm-nokill.json,
+Options: --host-address (required: the address of the machine the run was made on, which is
+replaced; check it against the addresses printed), --watch-alarm (default reports/alarm-nokill.json,
 the watch run by hand with no kill switch), --out-dir (default docs/ in the repository; give a
 scratch folder to look first).
 """
@@ -40,7 +40,7 @@ IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 def main() -> int:
     parser = argparse.ArgumentParser(description="Make the six sample reports again.")
     parser.add_argument("--run", default="16c38c", help="the demonstration run id")
-    parser.add_argument("--host-address", default="10.255.255.254",
+    parser.add_argument("--host-address", required=True,
                         help="the host's own address, replaced by 192.0.2.1")
     parser.add_argument("--watch-alarm", default=str(ROOT / "reports" / "alarm-nokill.json"))
     parser.add_argument("--out-dir", default=str(ROOT / "docs"))

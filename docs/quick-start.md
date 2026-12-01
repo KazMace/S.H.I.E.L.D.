@@ -8,7 +8,7 @@ S.H.I.E.L.D · 20 Nov 2026 · Kaiser Mace
 
 ## 1. Who this is for
 
-This page is for a technical person who has never seen S.H.I.E.L.D and has an Ubuntu 24.04 machine with Docker. Every command and message on this page was seen on one machine, the author's own, with Docker 29.5.2. At the end you will have a report on one sandbox. With a container already running, the commands themselves take under a minute: the Witness starts in about 2 seconds, and a check takes about 5 seconds on an open container and about 16 on a sealed one. Finding the address and reading takes a few minutes more. A non-technical reader should start with [For funders](for-funders.md).
+This page is for a technical person who has never seen S.H.I.E.L.D and has an Ubuntu 24.04 machine with Docker. Every command and message on this page was seen on one machine, the author's own, with Docker 29.5.2. On 1 December 2026 an AI checker, given only a fresh copy of the repository, went through the page again on a second machine of the author's (Ubuntu 24.04, Docker 29.10.1). Every command and message matched, except that the watch example took 57 seconds there, not about 48. At the end you will have a report on one sandbox. With a container already running, the commands themselves take under a minute: the Witness starts in about 2 seconds, and a check takes about 5 seconds on an open container and about 16 on a sealed one. Finding the address and reading takes a few minutes more. A non-technical reader should start with [For funders](for-funders.md).
 
 > **Warning.** Run S.H.I.E.L.D only on systems, cloud accounts and endpoints you own or have written permission to test. If you do not own a system and do not have permission to test it, do not run it against that system. See [scope and safe use](scope-and-safe-use.md).
 
@@ -34,7 +34,7 @@ Run every command below from this folder, the repository root.
 python3 demo/run_demo.py
 ```
 
-It starts a Witness and several Docker containers on your machine, some sealed and some left open on purpose, and checks each. It also shows the watch and the kill switch during a run, on a container opened part-way through. No test traffic leaves your machine. Check C12 looks up three reserved example names through your machine's usual name service, which may ask a name server outside it. Everything it makes has a name starting `shield-demo-` and is removed at the end.
+It starts a Witness and several Docker containers on your machine, some sealed and some left open on purpose, and checks each. It also shows the watch and the kill switch during a run, on a container opened part-way through. No test traffic leaves your machine. Check C12 looks up two reserved example names, and example.com once as a check of the name service itself, through your machine's usual name service, which may ask a name server outside it. Everything it makes has a name starting `shield-demo-` and is removed at the end.
 
 - It prints the paths of the reports it writes. They are in the `reports/` folder, as `demo-ID-NAME.html` with a `.json` beside each.
 - It exits 0 when the open container gave LEAK and the sealed one gave SEALED on every route check, and the run opened mid-way met both expectations. It exits 1 for anything else.

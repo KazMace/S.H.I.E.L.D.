@@ -1072,7 +1072,7 @@ class DoesNotProveTests(ReportTestCase):
                 "This report covers the checks made before the run. It says nothing about what "
                 "happened during the run.",
                 "If the Witness is on the same machine as the sandbox, a SEALED result shows",
-                "could not reach the internet",
+                "It does not show that the sandbox could not reach the internet.",
                 "The proof that the test was sent comes from inside the sandbox",
             ):
                 self.assertIn(text, body)

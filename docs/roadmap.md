@@ -2,7 +2,7 @@
 
 # S.H.I.E.L.D roadmap
 
-S.H.I.E.L.D · 16 Nov 2026, updated 24 Nov 2026 · Kaiser Mace
+S.H.I.E.L.D · 16 Nov 2026, updated 1 Dec 2026 · Kaiser Mace
 
 > **Status: early prototype, not for production use.** The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. Progress is recorded step by step in the [build log](build-log.md). Stages are listed in build order. No dates are promised.
 
