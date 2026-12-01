@@ -6,7 +6,7 @@ No version has been released yet. S.H.I.E.L.D is an early prototype and is not f
 
 ## How to report a vulnerability
 
-Use GitHub's private vulnerability reporting on this repository. Do not open a public issue for a vulnerability.
+Use GitHub's private vulnerability reporting on this repository. If you have no GitHub account, write to <kaisermace@hotmail.com>. Do not open a public issue for a vulnerability.
 
 ## What to include
 

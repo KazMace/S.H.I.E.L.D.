@@ -3203,11 +3203,13 @@ class SymlinkTests(TempFolderTestCase):
     def test_an_ordinary_file_is_replaced_in_full(self) -> None:
         target = self.tmp / "out.html"
         target.write_text("x" * 5_000_000, encoding="utf-8")
+        mode_before = target.stat().st_mode & 0o777
         write_report(make_results(SEALED), target, "run-1.json")
         text = target.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("<!doctype html>") and text.endswith("</html>\n"))
         self.assertLess(len(text), 100_000)
-        self.assertEqual(target.stat().st_mode & 0o777, 0o644)  # A new file gets 0644.
+        # A file that was already there keeps its own mode, whatever the umask is.
+        self.assertEqual(target.stat().st_mode & 0o777, mode_before)
         fresh = self.tmp / "fresh.html"
         write_report(make_results(SEALED), fresh)
         self.assertEqual(fresh.stat().st_mode & 0o777, 0o644 & ~os.umask(0))

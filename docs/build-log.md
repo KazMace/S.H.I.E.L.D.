@@ -1201,6 +1201,70 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 - Both reviewers judged the tool's value to be real but narrow: no outside person has used it, it supports Docker on one machine only, and five checks are not built. The second reviewer's view was that it needs Kubernetes or virtual machine support, the missing checks and one outside user. These are judgements, not findings.
 - The same gap sentence in the [design and build plan](design-and-plan.md) and in the reason for an early decision in the [decision record](decisions.md) was left as it is. It is still true as worded.
 
+## 30 November 2026: third review of existing tools, and the gap claim withdrawn
+
+**Date:** 30 November 2026 (review); 1 December 2026 (documents changed)
+
+**Step:** After step 10. A third review of existing tools, asked for by Kaiser Mace
+
+**What was done:** GitHub was searched with 40 sets of search words, top 30 results each: 838 different repositories, 701 created in 2026, 448 since 15 July 2026, and 76 that say in their description that they test or verify. The READMEs of the closest were read. A separate web search by an AI helper looked for tools, vendor pages and first-hand statements by labs and evaluators. No tool was run. The documents were then changed: [prior work](prior-work.md) has the third review, a table and notes for the projects read, a corrected sandbox-probe row, Straiker Heimdall moved out of "not checked", and a rewritten section 4. The README's "How it differs from existing tools" is rewritten and the sentence of 25 November 2026 withdrawn in words. The README and [for funders](for-funders.md) quote first-hand posts by Anthropic (31 August 2026) and the UK AI Security Institute (1 October 2026), and the README also quotes METR's Hawk documents. For funders now says that the Docker host finding is ordinary Docker behaviour, first published by containment-probe, and has two new limits. Dated notes were added under the gap in the design and build plan and under decision D1; their old words were left as the record. No code was changed.
+
+**How it was checked:** Each quote was checked by the main session against the project's own README or page on 30 November 2026, except agent-glovebox's licence, which was taken from the helper's read. The partial matches that only the helper read were not re-read and are left out of the tables. The dates of the Anthropic and UK AI Security Institute posts are from the helper. The tests were not run as part of this entry.
+
+**Result:** The claim made on 16 and 25 November 2026, that no tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English, was wrong. Several projects do the same job or much of it, among them Sandprobe, honeyrepo, containment-probe, sandbox-egress-probe, agent-glovebox and EgressDrill, and some were published before S.H.I.E.L.D was started. containment-probe published the Docker host finding of S.H.I.E.L.D's first demonstration on 15 November 2026; S.H.I.E.L.D recorded it on 16 November 2026 (commit 732acae). sandbox-probe has a baseline that works as a control, which the row of 16 November 2026 missed. The documents now say that S.H.I.E.L.D is not the only tool of its kind and was not the first, and make no claim of novelty.
+
+**Open issues:**
+
+- No new link, quote, date or licence has yet been checked by a blind helper against the live page.
+- Only the closest of the 838 repositories were read. Other search words could find more.
+- Whether sandbox-probe's baseline was in its README on 16 November 2026 was not checked.
+- Sections 9 and 10 of the design and build plan (Mirage as the closest idea, the Straiker Heimdall line) are out of date. A note under "The gap" says so; the lines themselves were not changed.
+- Whether decision D1's positioning should change is for Kaiser Mace to decide.
+- The 25 November 2026 entry above says the gap sentence in the design and build plan and in decision D1 was "still true as worded". This review found it was not.
+
+*Note, 1 December 2026:* a blind check was made of every external link added for this entry (21 links). The checker was an AI helper that was not shown the notes the text was written from. Every link opened. Every quotation was found word for word on the live page. Every stated date and licence agreed with the page or with GitHub's own record, including agent-glovebox's licence (Apache-2.0) and the Inspect collaborator's comment (25 November 2026, on issue 6763, by an account GitHub marks as a collaborator). Two of its findings were checked again by hand. Not checked, because they have no link in the new text: the older statements about Pipelock, Cilium, Hubble and Mirage, and the search counts.
+
+## 1 December 2026: fixes before the repository is made public, and a fresh demonstration run
+
+**Date:** 1 December 2026
+
+**Step:** After step 10. The remaining fixes from the documents review of 22 November 2026 and the check of 25 November 2026, each already agreed by Kaiser Mace, and six decisions he took today.
+
+**What was done:**
+
+- Results page. Kaiser Mace said yes on 22 November 2026 to `docs/results.html` being published with the repository. That is now recorded in dated notes under decisions D8 and D53. The sentence "It is not published" on the page itself (`demo/results_page.py`) now reads "It is published with the repository", and the lines that repeated it in the README, the roadmap and the design and build plan were changed.
+- README. The long status paragraph at the top was cut to three sentences, and its detail moved, unchanged apart from the results page words, to the start of "Project status and build order".
+- `docs/start-here.md` was deleted. Nothing linked to it.
+- Quick start: the clone address is now https://github.com/KazMace/shield.git and the line saying the repository is not public was removed. The repository is still private as this entry is written.
+- `CONTRIBUTING.md` no longer says every other document is .html. A dated note under decision D7 records the change to Markdown of 24 November 2026.
+- `SECURITY.md` gives an email address for people with no GitHub account. `CODE_OF_CONDUCT.md` no longer says security flaws must not go to that address.
+- "Sent twice" in the README and the funder page now agrees with the design: control, test, control again.
+- `demo/make_samples.py`, the script that makes the sample reports, is now in the repository. It was kept outside it before. Its only changes are that it finds the repository from its own place and names its new path.
+- `CITATION.cff` has the version (0.1.0) and the repository address.
+- The proof list has a dated note on the two pages it names by their old `.html` names. Rows SHD-141 and SHD-268 were reworded and a new row, SHD-307, covers the quick start page. All three are marked not checked until a blind check.
+- `.github/workflows/tests.yml` was added. It runs the whole test suite on GitHub on each push. It has never run. It is kept only if its first run passes.
+- One test was changed: `test_an_ordinary_file_is_replaced_in_full` expected a file that was already there to have mode 0644 afterwards. That is true only where new files are made with mode 0644. On this machine they are made with 0664 and the test failed. The test now checks that the file keeps the mode it had. No code in `shield/` was changed.
+- Fresh demonstration run. `python3 demo/run_demo.py` was run on a different machine of the author's from the earlier runs: Ubuntu 24.04.5, Docker 29.10.1, Python 3.12.3, with the same pinned image. It took 213 seconds. `docs/results.html` and the five demonstration samples were made again from this run, d20cc0. The watch-alarm sample was made again from a second run the same day, 827079: the demonstration's own mid-run case with its kill switch set to off by a one-off script that is not in the repository. In the samples the machine's own address is replaced by 192.0.2.1, as before.
+
+**How it was checked:**
+
+- The whole test suite was run before the changes: 1,268 tests, 1 failure (the test above), 6 skipped. The result after the changes is in the note under this entry.
+- Run d20cc0 exited 0 and printed all four of its own expectations as met. Its verdicts were compared, check by check, with run 94bfdb of 20 November 2026 for the open, sealed, internal, socket and two proxy cases: all the same. The results page script exited 0: points 1 to 3 met, point 4 not tested. In the mid-run case the first alarm came 0.546 seconds after the network was attached, the network was cut 0.454 seconds after the alarm and the stop was confirmed 2.978 seconds after it.
+- Run 827079 exits 1 by design, because the demonstration expects the kill switch to act. Its mid-run results file records 6 heartbeats and 70 alarms, and the kill switch as off.
+- `make_samples.py` printed every address left in each sample. None is the machine's own address.
+
+**Result:** The demonstration behaves on the second machine as it did on the first. The finding about a Docker internal network (check C11 gives LEAK on the host's own address on that network) was seen again.
+
+**Open issues:**
+
+- No blind check has yet been made of today's changes, of rows SHD-139, SHD-141, SHD-142, SHD-268 and SHD-307, or of the 30 report and results page rows last marked on 19 November 2026.
+- The quick start page still says its commands were seen on one machine with Docker 29.5.2. That is true: the page was not gone through again on the second machine.
+- The socket sample still does not say that the Docker socket it found was a harmless stand-in (agreed on 22 November 2026, not done).
+- GitHub private vulnerability reporting can only be switched on once the repository is public.
+- The tests workflow has never run on GitHub.
+
+*Note, 1 December 2026:* after the changes the whole test suite was run again on the same machine: 1,268 tests, 0 failures, 6 skipped, exit code 0. One test's own local web server printed a "connection reset" message during the run; no test failed on it, and it did not appear in the run before the changes. This run also covers the documents changed for the entry of 30 November 2026 above.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)

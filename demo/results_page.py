@@ -1167,7 +1167,7 @@ def build_page(run: str, reports_dir: Path) -> tuple[str, list[Point]]:
 <h1>S.H.I.E.L.D demonstration results</h1>
 <p class="meta">Demonstration run {say(run)}</p>
 <p class="status"><b>Early prototype, not for production use.</b> This page is made by a
-program from the results files of one demonstration run. It is not published.</p>
+program from the results files of one demonstration run. It is published with the repository.</p>
 {box}
 <p><b>{say(headline)}</b></p>
 <ul>

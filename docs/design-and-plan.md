@@ -35,6 +35,8 @@ S.H.I.E.L.D independently checks that an AI agent test sandbox has no route out,
 
 No tool found gives a positive, two-sided proof that *someone else's* sandbox is sealed, keeps checking during the run, and says so in plain English. That is the pitch: the independent checker that runs beside any sandbox, Pipelock included.
 
+**Note, 30 November 2026.** The "Rivals" table and "The gap" above are kept as the record of 16 November 2026. Later reviews found them wrong. The review of 25 November 2026 added tools the table missed and narrowed the gap. The review of 30 November 2026 found more, and found the gap claim itself wrong. The sandbox-probe row also missed that tool's baseline, which works as a control. Other tools already give a two-sided check of a sandbox, and some keep checking during use. S.H.I.E.L.D is not the only tool of its kind and was not the first. Section 9's naming of Mirage as the closest idea, and section 10's line on Straiker Heimdall, are out of date for the same reason. See [prior work](prior-work.md).
+
 ## 3. How it works
 
 - **Probe:** Runs inside the sandbox. Tries each route out once, with a random one-time token and no data. Small, standard-library Python.
@@ -110,7 +112,7 @@ One small step at a time, each recorded in the [build log](build-log.md). Tools:
 | 7 | Kill switch | Done |
 | 8 | Tests with planted faults, then the blind checker | Done |
 | 9 | Security review | Done |
-| 10 | Results page; publish only on the author's yes | Built, not published |
+| 10 | Results page; publish only on the author's yes | Built. Published with the repository, on the author's yes of 22 November 2026 |
 | Later | C3, C6, C7, C9, C10; a public witness; sandboxes other than Docker | Not started |
 
 ### Demo pass mark

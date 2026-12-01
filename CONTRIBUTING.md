@@ -21,7 +21,7 @@ Open an issue using the "New check request" issue template.
 
 ## Documents convention
 
-GitHub-standard files, such as this one, are Markdown (.md). Every other document is .html.
+Documents are Markdown (.md). The only .html files are pages the tool itself writes (the results page and the sample reports in `docs/`) and the proof list, `TESTING.html`.
 
 ## Code conventions
 

@@ -6,4 +6,6 @@ authors:
   - family-names: Mace
     given-names: Kaiser
 license: MIT
+version: 0.1.0
+repository-code: "https://github.com/KazMace/shield"
 abstract: "An open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it. It sends harmless test traffic only to an endpoint the operator owns and raises a tripwire alert if anything gets out."

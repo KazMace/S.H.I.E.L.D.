@@ -18,7 +18,7 @@ S.H.I.E.L.D is a defensive tool. It checks whether a test sandbox has a route ou
 ## Reporting a problem
 
 - For most matters, open an issue in this repository.
-- For private matters, such as a complaint about a person, write to <kaisermace@hotmail.com>. Security flaws go through the route in [SECURITY.md](SECURITY.md), not this email.
+- For private matters, such as a complaint about a person, write to <kaisermace@hotmail.com>. Security flaws go through the route in [SECURITY.md](SECURITY.md).
 - Do not post secrets, tokens or details of systems you do not own in any report.
 
 ## Enforcement

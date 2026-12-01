@@ -22,11 +22,11 @@ This page is for a technical person who has never seen S.H.I.E.L.D and has an Ub
 ## 3. Get the code
 
 ```
-git clone THE_REPOSITORY_ADDRESS_YOU_WERE_GIVEN
-cd THE_FOLDER_GIT_MADE
+git clone https://github.com/KazMace/shield.git
+cd shield
 ```
 
-The repository is not public yet. Use the address you were given. Run every command below from this folder, the repository root.
+Run every command below from this folder, the repository root.
 
 ## 4. The fastest look: the demonstration
 

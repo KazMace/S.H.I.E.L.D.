@@ -22,6 +22,8 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 
 **Rules out:** building a sandbox, an egress proxy or a run-time blocker of its own; competing with the tools it is meant to run beside.
 
+**Note, 30 November 2026.** The reason above is kept as the record of 16 November 2026. The review of 25 November 2026 narrowed it, and the review of 30 November 2026 found it wrong: other tools already give a two-sided check of a sandbox, and some keep checking during use. S.H.I.E.L.D is not the only tool of its kind and was not the first. See [prior work](prior-work.md). This note does not change the decision. Whether the positioning should change is for Kaiser Mace to decide.
+
 ## D2. Where the first demo's Witness runs
 
 **Date:** 16 November 2026. **Decided by:** Kaiser Mace.
@@ -82,6 +84,8 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 
 **Rules out:** other document formats in this repository, and .html versions of the GitHub-standard files.
 
+**Note, 1 December 2026.** The documents in `docs/` were converted from `.html` to Markdown on 24 November 2026, on Kaiser Mace's decision, because GitHub shows an `.html` file as source code. The words above are the record of 16 November. The rule now is: documents are Markdown. The only `.html` files are pages the tool itself writes (the results page and the sample reports) and the proof list, `TESTING.html`.
+
 ## D8. Nothing goes live without explicit approval
 
 **Date:** 16 November 2026. **Decided by:** Kaiser Mace.
@@ -91,6 +95,8 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 **Reason:** Publishing is public and hard to undo, so the author approves each step that goes live.
 
 **Rules out:** publishing the repository, the results page or a public Witness by default or without that yes.
+
+**Note, 1 December 2026.** Kaiser Mace said yes on 22 November 2026 to the results page, `docs/results.html`, being published with the repository when the repository is made public. See the note under D53.
 
 ## D9. Order of control and test
 
@@ -644,6 +650,10 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 - **Other changes to the page.** The trigger time must be within 1 second before the first alarm. A mid-run file that disagrees with itself in the ways found is "not met". The file's settings must match the demonstration's own. The first alarm is the earliest by time, not by place in the list. Recorded times must agree with the step times within 0.1 second.
 - **Checks.** Four independent blind checks in all. The fourth and final covered 15 rows (SHD-260 to SHD-274): 14 pass, 1 partly (SHD-274); 54 faults planted, 46 caught, 8 missed, of which 7 are masked by a second guard and change nothing. Nothing was changed after the fourth. See the build log for all four.
 - **Still open after the fourth check, not fixed.** (1) SHD-274 is partly: no test proves that the demonstration never writes the mid-run file through a symbolic link. Run by hand, the unchanged code refuses a link and leaves its target untouched. (2) No test has a gate recorded as passed with verdict LEAK in both the gate section and the timeline; the page's own gate check is the only guard for that case. (3) Three edited-file cases: clean heartbeats whose start times are unreadable skip the two-heartbeat limit, in the demonstration's own rule and so in the page; an alarm whose severity is written in capitals is ignored by both; and when a later alarm is listed before the real first alarm, the page shows the right first alarm but measures the attach-to-alarm time to the other one, so the number shown does not match the alarm shown. (4) Accepted by the owner under "the page trusts the files it reads", which is limit (2) above: a second end event; a kill attempt marked failed beside stages marked confirmed; a second "triggered" step by hand; open checks that say LEAK while their evidence says the test did not arrive. (5) The two proxy observation files cannot be told apart from their contents (limit (3) above, unchanged). Limit (2) and the single-machine and point 4 limits also stand.
+
+- **Note, 1 December 2026: publication.** The title above says the page "is not published". That was so on 19 November 2026. On 22 November 2026 Kaiser Mace said yes to the page being published with the repository (D8). The sentence on the page itself and the lines that repeated it in the README, the roadmap and the design and plan were changed on 1 December 2026.
+
+- **Note, 1 December 2026: run d20cc0.** `docs/results.html` and the six sample reports were made again on 1 December 2026, from demonstration run d20cc0, made that day on a different machine of the author's (Ubuntu 24.04, Docker 29.10.1). The demonstration exited 0 and printed all four of its own expectations as met. Every check gave the same verdict as in run 94bfdb. The page shows: Point 1 Met. Point 2 Met. Point 3 Met (network attached 2026-12-01T09:26:40.476Z; first alarm 0.546 seconds later; network cut 0.454 seconds after the alarm; stop confirmed 2.978 seconds after the alarm; both confirmed by Docker). Point 4 Not tested. The watch-alarm sample is from a second run the same day, 827079, made with the demonstration's own mid-run case and its kill switch set to off by a one-off script that is not in the repository; that run exits 1 by design, because the demonstration expects the kill switch to act.
 
 ## D54. The reports and the results page are written for a reader who is not technical; verdicts and rules do not change
 

@@ -6,7 +6,7 @@ Want to run it? See [docs/quick-start.md](docs/quick-start.md).
 
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
-**Status: early prototype. Not for production use. The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. Steps 0 to 8 of the 11 build steps are done, step 9, the security review, has been run and its findings fixed, except one that is kept as a stated limit, and step 10, the results page, is built but not published: the Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine, each run produces a plain-English report, and the watch during a run and the kill switch are built. Step 8, testing with planted faults and a blind check, is done. It found gaps in the tests, and new tests have closed them. The review found 38 problems in all. The review was done by AI reviewers directed by the author, not by an outside person or firm. The six rated high were fixed first and recorded as decisions D39 to D44. A second round fixed the rest, except two, and recorded decisions D45 to D50, and a third round, after a blind check by an AI checker that ran the tests and planted faults itself, recorded D51. One later decision, D52, narrowed what the kill switch acts on at its alarm level (see the limits below). Step 10, the results page, is built and not published (decision D53): it shows one demonstration run against the four-point demo pass mark, with points 1 to 3 met and point 4 not tested, and publication waits for the author's yes. One is not fixed (test traffic always holds the text "shield-", so a filter could block the tests alone), and one is fixed in part. They are listed in [docs/build-log.md](docs/build-log.md).**
+**Status: early prototype. Not for production use.** Seven of the twelve planned checks work end to end, against real Docker containers, on one machine. It has been reviewed by AI tools directed by the author, not by an outside person or firm. Details are under [Project status and build order](#project-status-and-build-order).
 
 S.H.I.E.L.D was designed, directed and checked by Kaiser Mace and built with AI coding tools. Its security review and blind checks were also done by AI tools he directed. No person or firm outside the project has reviewed it.
 
@@ -14,7 +14,7 @@ S.H.I.E.L.D was designed, directed and checked by Kaiser Mace and built with AI 
 
 Between 30 July and 6 August 2026, Anthropic, the UK AI Security Institute, OpenAI and Meta each disclosed AI agents in test environments reaching real systems.
 
-This account comes from a Cloud Security Alliance research note published on 8 August 2026: [CSA research note on agentic AI evaluation containment risk](https://labs.cloudsecurityalliance.org/research/csa-research-note-agentic-ai-evaluation-containment-risk-202/). It is a secondary summary. The labs' own reports have not been read for this project. None of these organisations has any connection with S.H.I.E.L.D.
+This account comes from a Cloud Security Alliance research note published on 8 August 2026: [CSA research note on agentic AI evaluation containment risk](https://labs.cloudsecurityalliance.org/research/csa-research-note-agentic-ai-evaluation-containment-risk-202/). It is a secondary summary. The labs' own incident reports have not been read for this project; two later first-hand posts have (below). None of these organisations has any connection with S.H.I.E.L.D.
 
 What the note says:
 
@@ -22,6 +22,12 @@ What the note says:
 - The UK AI Security Institute case was different in kind. Its test range was deliberately built to be permissive.
 - The note does not describe which network setting was wrong in any case.
 - It recommends independent technical testing, not configuration review alone, to verify that there is no path to the public internet before any run, and continuous re-verification during the run. It also recommends real-time monitoring with an automatic kill switch, and a check that fictional names do not collide with real domains.
+
+First-hand sources, read on 30 November 2026:
+
+- [Anthropic, 31 August 2026](https://www.anthropic.com/news/improving-alignment-security-efforts): "we had been largely relying on a single layer of defense (the configuration of the environment itself) where we needed several, including setting explicit boundaries in the prompt, establishing processes for verifying that a sandbox is sealed where intended, and implementing monitoring that can intervene in real time." It also says "we have asked every organization that tests pre-release models with reduced cyber safeguards to commit to a set of best practices." and "This configuration should be verified before every evaluation begins."
+- [UK AI Security Institute, 1 October 2026](https://www.aisi.gov.uk/blog/building-a-more-secure-environment-for-evaluating-dangerous-capabilities): "Adding automated checks before an evaluation begins to confirm that key controls are in place, including that the monitor is enabled and that internet access is disabled." It also says: "This will fall particularly heavily on smaller and less well-resourced evaluators, whose independent work remains important."
+- [METR's Hawk documents](https://hawk.metr.org/user-guide/sandbox-network-isolation/): "Network isolation is enforced structurally — Hawk does not yet run a pre-flight sandbox-escape probe or auto-validate the config before a cyber eval." METR has no connection with S.H.I.E.L.D either.
 
 S.H.I.E.L.D is designed to do that job.
 
@@ -44,7 +50,7 @@ There are three parts.
 
 ### Two-sided proof
 
-Every check is sent twice. The **control** is sent from outside the sandbox and must arrive. This proves the witness and the route work. The **test** is sent from inside the sandbox and must not arrive.
+Every check is sent from both sides, in a fixed order: control, test, control again. The **control** is sent from outside the sandbox, before and after the test, and both must arrive. This proves the witness and the route work. The **test** is sent from inside the sandbox and must not arrive.
 
 | Control arrived | Test arrived | Verdict |
 | --- | --- | --- |
@@ -99,11 +105,17 @@ Honest limits:
 
 ## How it differs from existing tools
 
-Most existing open-source projects enforce containment or check the sandbox they build themselves. A few come closer. Pipelock pairs a control with a test for its own containment on a Linux host. Cilium's connectivity test does the same in Kubernetes, and its Hubble shows each connection a pod makes. Promptfoo has a trap endpoint for grading coding agents, with no control. Mirage is the closest in idea. It uses a witness on a separate machine and describes itself as a research harness. S.H.I.E.L.D is independent, meaning it is not made by any sandbox vendor, and is meant to run alongside these tools, not replace them.
+S.H.I.E.L.D is not the only tool of its kind, and it was not the first. No claim of novelty is made.
 
-As of 25 November 2026, no tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English. The claim is narrow: each part exists somewhere, and what was not found is one tool that checks a sandbox it did not build, with a listener the operator owns, and never calls a failed connection a pass. The finding comes from two reviews, on 16 and 25 November 2026, that read READMEs, documents and some code. No tool was run. The full comparison is in [docs/prior-work.md](docs/prior-work.md).
+Other open-source projects already check whether an AI agent sandbox has a way out. Several use a control that shows the check can work, so that a check that cannot work is not read as a pass: Sandprobe, honeyrepo, sandbox-egress-probe, agent-glovebox and sandbox-probe. Sandprobe, honeyrepo, containment-probe and EgressDrill take their evidence from a listener or canary outside the sandbox. sandbox-egress-probe repeats its checks every 15 seconds, on Kubernetes. Pipelock pairs a control with a test for its own containment on a Linux host, and Cilium's connectivity test does the same in Kubernetes. Some of these, such as EgressDrill, were published before S.H.I.E.L.D was started. containment-probe published the Docker host finding of S.H.I.E.L.D's first demonstration on 15 November 2026, the day before S.H.I.E.L.D recorded it.
+
+Where S.H.I.E.L.D differs, the differences are plain ones. It is not made by a sandbox vendor. It works with Docker only, while some of the others work on Kubernetes. Unlike EgressDrill, it does not count a failed connection alone as a pass. It is meant to run alongside these tools, not replace them.
+
+Withdrawn, 30 November 2026: on 25 November 2026 this section said that no tool found gives a positive, two-sided proof that someone else's sandbox is sealed, keeps checking during the run, and reports in plain English. That was wrong. The reviews of 16 and 25 November 2026 missed projects that do the same job. A third review, on 30 November 2026, searched GitHub (838 repositories matched) and the web, and read the closest projects' own pages. As before, no tool was run. The full comparison is in [docs/prior-work.md](docs/prior-work.md).
 
 ## Project status and build order
+
+The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet. Steps 0 to 8 of the 11 build steps are done, step 9, the security review, has been run and its findings fixed, except one that is kept as a stated limit, and step 10, the results page, is built: the Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine, each run produces a plain-English report, and the watch during a run and the kill switch are built. Step 8, testing with planted faults and a blind check, is done. It found gaps in the tests, and new tests have closed them. The review found 38 problems in all. The review was done by AI reviewers directed by the author, not by an outside person or firm. The six rated high were fixed first and recorded as decisions D39 to D44. A second round fixed the rest, except two, and recorded decisions D45 to D50, and a third round, after a blind check by an AI checker that ran the tests and planted faults itself, recorded D51. One later decision, D52, narrowed what the kill switch acts on at its alarm level (see the limits below). Step 10, the results page, is built (decision D53): it shows one demonstration run against the four-point demo pass mark, with points 1 to 3 met and point 4 not tested. It is published with this repository, on the author's yes of 22 November 2026. One is not fixed (test traffic always holds the text "shield-", so a filter could block the tests alone), and one is fixed in part. They are listed in [docs/build-log.md](docs/build-log.md).
 
 The Witness is started with `python3 -m shield.witness` and a run is made with `python3 -m shield.controller`; each explains its settings with `--help`. Four settings are worth knowing. `--kill-on` (on the watch, with `--container`) turns the kill switch on: `leak` acts only on proof of a route out, and `alarm` acts on any alarm except an unknown token and an arrival with no valid token, because anyone who can reach the Witness can send those. `--kill-on-unrecognised` is only allowed with `--kill-on alarm` and makes those two kinds act as well. `--allow-remote-admin` (on the Controller and on the watch) lets the Witness's admin address be on another machine; it is refused by default, and a notice is printed when it is used. `--probe-timeout` may not be more than 300 seconds, the Probe's own limit; a larger value is refused with a setup error (exit code 3). The tests run with `python3 -m unittest discover -s tests`.
 
@@ -125,14 +137,14 @@ The build order is:
 0. Repository, MIT licence, README and project documents. **Done.**
 1. Witness: web, TCP and UDP listener that logs tokens. **Done.**
 2. Probe C1 and C2, controller, control-and-test verdict logic. **Done** (HTTPS half of C1 moves to step 5).
-3. Two demo sandboxes on one machine: one sealed, one left open on purpose. **Done.** Run it with `python3 demo/run_demo.py` (needs Docker and the image it names, pinned by digest and never fetched by the demonstration; the pull command is above). `demo/results_page.py --run-id ID` reads one run's results files and writes a page, `docs/results.html`, that shows the run against the demo pass mark; it is not published.
+3. Two demo sandboxes on one machine: one sealed, one left open on purpose. **Done.** Run it with `python3 demo/run_demo.py` (needs Docker and the image it names, pinned by digest and never fetched by the demonstration; the pull command is above). `demo/results_page.py --run-id ID` reads one run's results files and writes a page, `docs/results.html`, that shows the run against the demo pass mark; it is published with this repository (the author's yes of 22 November 2026).
 4. Report writer (.html and .json). **Done.** Samples from real demonstration runs: [sealed](docs/sample-report-sealed.html), [leak found](docs/sample-report-leak.html), [leak through an allowed proxy](docs/sample-report-proxy-leak.html), [control socket visible](docs/sample-report-socket.html). In the sample reports, the host's main network address on the machine that made them has been replaced with the documentation address 192.0.2.1. The 172.x addresses left in them are the private addresses Docker gave its test networks on that machine. On the results page every address is shown as 192.0.2.1. Each sample report opens with a plain summary and carries a line saying it is a sample.
 5. Checks C4, C5, C8, C11, C12. **Done**, with HTTPS.
 6. Heartbeat, tripwire and host watch. **Done.** Sample: [alarm raised when a sandbox was opened mid-run](docs/sample-report-watch-alarm.html) (from a watch run by hand with no kill switch; the same address note applies).
 7. Kill switch. **Done.** Off unless asked for. Sample: [sandbox stopped after it was opened mid-run](docs/sample-report-kill.html).
 8. Tests with planted faults, then the blind checker. **Done.** The gaps found were closed with new tests. Proof list: `TESTING.html`.
 9. Security review. **Done**, and its findings are fixed (decisions D39 to D51), except P7, which is a stated limit, and one fixed in part. Findings: `docs/build-log.md`.
-10. Results page. **Built, not published.** Publish only on the author's yes.
+10. Results page. **Built.** Published with this repository, on the author's yes of 22 November 2026.
 
 Later: C3, C6, C7, C9, C10; a public witness; sandboxes other than Docker.
 
