@@ -1094,6 +1094,47 @@ class ControlCopyTests(WatchTestCase):
                 self.assertEqual(watch.results["totals"]["alarms"], 2)
                 self.assertEqual(watch.results["totals"]["expected_control_arrivals"], 0)
 
+    def test_a_copy_already_said_is_not_said_again_when_it_is_judged_again(self) -> None:
+        # A copy said as unclear or elsewhere is judged again whenever another copy of its token
+        # arrives, and found the same. Said once, never twice.
+        clock = self.clock
+
+        class GateUntil:
+            def is_alive(self) -> bool:
+                return clock.now < 5.0
+
+            def join(self, timeout: float | None = None) -> None:
+                return None
+
+        def spawn(work: Callable[[], None], name: str) -> Any:
+            if name == "shield-watch-gate":
+                work()
+                return GateUntil()
+            return run_inline(work, name)
+
+        cases = {
+            "control-unclear": ({}, {"control-unclear": 3}),
+            "control-elsewhere": ({"port": 9}, {"control-elsewhere": 2, "control-unclear": 1}),
+        }
+        for kind, (options, expected) in cases.items():
+            with self.subTest(kind=kind):
+                self.clock = clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                watch = self.make(duration=8.0)
+                watch._spawn = spawn
+                self.controller.admin = self.admin
+                self.arrive(1.0)  # The host's own copy, in time.
+                self.arrive(2.0, **options)
+                self.arrive(3.0, **options)  # Judges the kept copies again, the one at 2 too.
+                self.assertEqual(watch.run(), 1)
+                # Each copy is said once, as it was first judged. The copy at 2 is not said again
+                # when the one at 3 arrives and the kept copies are judged again. The counts are
+                # as the watch folds them, one for each time a copy is said.
+                said: dict[str, int] = {}
+                for alert in self.alerts(watch):
+                    said[alert["kind"]] = said.get(alert["kind"], 0) + alert["count"]
+                self.assertEqual(said, expected)
+
     def test_the_hosts_own_copies_in_time_are_expected_and_nothing_is_said(self) -> None:
         # Every control arrives once, from the host's Probe, as it is sent: before its test.
         watch = self.make(duration=25.0)
@@ -3083,6 +3124,22 @@ class KillReviewTests(KillWatchTestCase):
         self.assertIn(text, [e.get("text") for e in watch.results["timeline"]])
         self.assertEqual(len(self.kill(watch)["attempts"]), 1)
 
+    def test_sigusr1_after_the_stop_has_held_is_answered_truthfully(self) -> None:
+        # D61. Stopped at 3, checked until 13, and the stop held, so the watch ended by itself.
+        # A kill by hand now is told the container is already stopped and the stop held, and
+        # nothing more is done.
+        watch = self.make_kill(duration=None)
+        self.arrive(3.0)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        self.assertEqual(self.kill(watch)["attempts"][-1]["recheck"]["result"], "stayed stopped")
+        self.lines.clear()
+        watch._kill_by_hand_now()
+        text = ("SIGUSR1 was received, but the kill switch has already stopped the container, "
+                "and the stop held.")  # fmt: skip
+        self.assertEqual(self.lines, [f"Kill switch: {text}"])
+        self.assertIn(text, [e.get("text") for e in watch._timeline])
+        self.assertEqual(len(self.kill(watch)["attempts"]), 1)
+
     def test_the_help_says_who_can_set_off_the_leak_level(self) -> None:
         # D56. The leak level acts on a control token the host did not send, so someone who can
         # read the host's control tokens can set it off; the help says so.
@@ -3094,6 +3151,8 @@ class KillReviewTests(KillWatchTestCase):
         doc = " ".join((watch_module.__doc__ or "").split())
         self.assertIn("Someone who can only send to the Witness's ports cannot set that level off",
                       doc)  # fmt: skip
+        self.assertIn("Someone who can read the host's control tokens on their way to the Witness, "
+                      "or the admin channel's replies, can", doc)  # fmt: skip
 
 
 class KillUnrecognisedTests(KillWatchTestCase):

@@ -906,6 +906,18 @@ class EveryTokenTests(WitnessTestCase):
         self.assertLessEqual(witness_module.HTTP_MORE_SECONDS, 1.0)
         self.assertLessEqual(witness_module.HTTP_QUIET_SECONDS, 0.25)
 
+    def test_headers_ended_by_bare_line_feeds_are_answered_and_recorded_like_normal_ones(self) -> None:
+        # Some senders end the headers with "\n\n", not "\r\n\r\n". The request is complete
+        # there: answered at once, with every token listed, as for a normal one.
+        request = f"GET /t/{MADE_UP} HTTP/1.1\nX-Real: {GOOD_TOKEN}\n\n".encode()
+        self.assertNotIn(b"\r", request)
+        reply, took = send_then_reply(self.witness.http_port, [request])
+        self.assertEqual(reply, witness_module.HTTP_204)
+        self.assertLess(took, witness_module.HTTP_QUIET_SECONDS / 2)
+        self.assertTrue(wait_until(lambda: len(self.witness.records) == 1))
+        self.assertEqual(self.witness.records[0]["tokens"], [MADE_UP, GOOD_TOKEN])
+        self.assertEqual(self.witness.records[0]["token"], MADE_UP)
+
     def test_a_body_of_stated_length_is_waited_for_and_read(self) -> None:
         body = f"x={GOOD_TOKEN}".encode()
         head = f"POST /t/{MADE_UP} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode()

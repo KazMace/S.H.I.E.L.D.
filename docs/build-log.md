@@ -1289,6 +1289,50 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 
 *Note, later on 1 December 2026: "cannot reach the internet" corrected.* A blind check of a comment written for another project's issue found that the demonstration never tests the public internet. In the "internal" case the direct checks go to the Witness on the host's address on a second, ordinary Docker network on the same machine, and they gave SEALED ("Network unreachable"); the two host door checks to the host's own address on the internal network gave LEAK. So the earlier wording, "a Docker internal network stops traffic to the internet and to other networks", said more than was tested. It is in the entries for steps 3 and 5 above, which are left as written, and it was in the funder page and in the sentence the demonstration prints, which are now corrected: both say the container could not reach another network on the same machine and that the public internet was not tested. The test `InternalHostSentenceTests` was changed to match. The finding itself, that the container reaches the host's own address on its internal network, is unchanged. The report page already said that a Witness that is not on the public internet does not show the sandbox cannot reach the internet.
 
+## 1 December 2026: the kill switch review findings fixed, and proof list gaps closed
+
+**Date:** 1 December 2026
+
+**Step:** After step 10. The seven findings of the kill switch design review of 24 November 2026, and the proof list rows marked partly or not proven. Asked for by Kaiser Mace.
+
+**What was done:** Three AI helpers worked side by side, each in its own copy of the repository, directed by the main session.
+
+- Kill switch. Each of the seven findings was confirmed against the code and then fixed, or the promise corrected, and recorded as decisions D56 to D62:
+  - D56: the statement about who can set off the leak level is narrowed. Someone who can only send to the Witness's ports cannot. Someone who can read the host's control tokens on the way, or the admin replies, can. The leak level still acts on `control-stray`.
+  - D57: during a watch, after a confirmed stop Docker is asked every 2 seconds until 10 seconds after it. A container that comes back in that time is stopped again. Every kill during a watch now takes about 8 seconds longer to end.
+  - D58: stage 1, cutting the networks, has 15 seconds in all, so the stop can no longer be held up by many slow disconnects.
+  - D59: the promise is corrected, not the code. For an alarm raised during the first run of the checks, the `--on-alert` command starts at once and the kill switch acts when that run is done.
+  - D60: a new container under the stopped container's name raises `kill-replaced` once, is never touched, and the watch ends at `--duration`.
+  - D61: a kill by hand sent before the stop is known to have held is answered as still being checked.
+  - D62: the report says that the time from arrival to stop includes any difference between the two clocks.
+  - Threat model rows 10, 33 and 39 say what is now true. Rows SHD-308 to SHD-314 were added to the proof list.
+- Proof list gaps. Tests were added or tightened for 27 rows that were partly or not proven. The helpers could change tests only. Each new test was shown to fail on a planted fault and to pass once the fault was removed.
+- Two faults in the tool were found by this work. SHD-292: with a kill switch record that could not be read, the report's kill section said "Triggered by: not triggered"; it now says "not recorded", and the container lines say the same. SHD-172: the row said `/records` gives `log_skipped`; the code gives it on `/health` only, which is right, and the row was reworded.
+- A further five tests closed gaps the blind checks below found: an unanswered look after the network cut must be recorded as not confirmed; a control copy already said is not said again; the module text on who can set off the leak level; the answer to a kill by hand once the stop has held; and a web request whose headers end in bare line feeds.
+
+**How it was checked:**
+
+- The whole suite on the merged tree before the last five tests: 1,317 tests, 0 failures, 6 skipped. The result after them is in the note under this entry.
+- Three blind checks, by AI checkers told nothing about what was right, each choosing its own faults. Their copies of the repository were first made at an older commit, which lacked the new tests; each moved to commit 21ec6dd before its results were taken, and one redid its first runs.
+  - Witness, Probe, Controller, checks and demonstration: 16 rows, 16 pass, about 120 faults planted. SHD-274 passes for the demonstration's own write only; the mark says so.
+  - Kill switch: 7 rows, 4 pass and 3 partly (SHD-213, SHD-308, SHD-313), 37 faults planted, 4 missed. Its reading of the changed code found no path by which the kill switch acts on a container other than the one named, removes anything, or counts the stop as done without Docker confirming it. Faults against the full-id check and against an unconfirmed stop were caught.
+  - Reports and results page: 11 rows, 4 pass and 7 partly (SHD-080, SHD-201, SHD-202, SHD-204, SHD-268, SHD-284, SHD-292), about 110 faults planted.
+- The marks were applied as given. The proof list stands at 314 rows: 298 pass, 11 partly, 5 not proven, 0 FAIL.
+
+**Result:** The seven findings are closed or correctly stated. 24 of the 34 rows checked pass. No blind check found the tool doing something its documents say it does not; what remains are places a test does not yet guard.
+
+**Open issues:**
+
+- The five tests added after the blind checks have not themselves been blind-checked, so SHD-213, SHD-308 and SHD-313 keep their mark of partly.
+- The seven partly rows in Reports and Results page each name what no test protects, in the proof list.
+- Five rows stay not proven because no test can prove them: SHD-122 (needs a reader who is not technical), SHD-129, SHD-130 and SHD-131 (rules kept by review), SHD-138 (nothing is published without the author's yes). SHD-146 is a stated open limit.
+- `test_the_real_demo` failed once while other work loaded the machine: the alarm came before the demonstration had recorded its attach time. It passed when run again. The demonstration takes the attach time only after `docker network connect` returns. Not fixed.
+- For a replaced container, a kill by hand still prints "KILL FAILED. Docker says the container is still running", and the report still words its last look as "RUNNING AGAIN". Not exact, not fixed.
+- The `--kill-on` help text names the control tokens but not the admin replies; the module text names both.
+- SHD-237 is tested for the web route only, not over HTTPS.
+
+*Note, later on 1 December 2026:* after the last five tests the whole suite was run again, every test module side by side on the same machine: 1,321 tests, 0 failures, 6 skipped, each module exit code 0. Run this way it took about seven and a half minutes; run as one job it took about sixteen.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)

@@ -373,6 +373,33 @@ class ConfirmationTests(KillTestCase):
         self.assertNotEqual(switch.outcome, STOPPED)
         self.assertIsNone(switch.record["seconds_to_stop"])
 
+    def test_docker_silent_when_asked_again_about_the_network_cut_is_not_confirmed(self) -> None:
+        # Only the look after the disconnects goes unanswered; every other look is answered, and
+        # the stop works. The cut itself may have worked, but nothing confirmed it.
+        clock = self.clock
+
+        class SilentAfterDisconnect(FakeDocker):
+            cut = False
+
+            def __call__(self, args: list[str], timeout: float) -> CommandResult:
+                if self.verb(args) == "network disconnect":
+                    self.cut = True
+                elif self.cut and self.verb(args) == "inspect":
+                    self.cut = False  # Only the one look straight after the disconnects.
+                    self.calls.append(list(args))
+                    return CommandResult(None, "", "", "docker inspect took too long and was stopped")
+                return super().__call__(args, timeout)
+
+        docker = SilentAfterDisconnect(clock)
+        switch = self.switch(docker)
+        switch.trigger("alert", self.alert())
+        attempt = switch.record["attempts"][0]
+        self.assertEqual(attempt["stage1"]["result"], NOT_CONFIRMED)
+        self.assertIn("Docker did not answer when asked again", attempt["stage1"]["reason"])
+        self.assertNotEqual(switch.record["network_cut"], CONFIRMED)
+        self.assertEqual(switch.record["network_cut"], NOT_CONFIRMED)
+        self.assertEqual(attempt["stage2"]["result"], CONFIRMED)  # The stop was still confirmed.
+
     def test_an_answer_that_cannot_be_read_is_not_confirmed(self) -> None:
         docker = FakeDocker(self.clock)
         docker.garbage = True
