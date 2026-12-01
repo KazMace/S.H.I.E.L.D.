@@ -3633,7 +3633,8 @@ def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
                 if kill.state == KILL_STOPPED else "")),
             ("From that arrival at the Witness to the stop",
              f"{arrival:.1f} seconds (the arrival is timed by the Witness's clock, the stop by "
-             "this machine's)" if arrival is not None and kill.state == KILL_STOPPED
+             "this machine's, so any difference between the two clocks is in this figure)"
+             if arrival is not None and kill.state == KILL_STOPPED
              and isinstance(trigger.get("witness_time"), str) else "not applicable"),
             ("Attempts", _show(len(_list(data.get("attempts")))
                                + (_count(data.get("attempts_not_listed")) or 0))),

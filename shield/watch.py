@@ -74,13 +74,21 @@ alarm but two: an arrival with a token this watch did not issue
 ("unknown-token", also one that names one of this watch's own runs) and an
 arrival with no valid token ("untokened"). Warnings never set it off. It acts
 at most once per watch, after the gate, before the --on-alert command for that
-alarm is started, and without waiting for a heartbeat in progress. It cuts the
-container's network, then stops it, and confirms each stage with Docker. Once
-the stop is confirmed and has held for about 2 seconds, the watch ends by
-itself. If the stop cannot be confirmed, a KILL FAILED alarm is raised at once
-and the kill switch tries again every --kill-retry seconds until it is
-confirmed or the watch is stopped; a set --duration does not end the watch
-meanwhile. Once the watch is ending it makes no more tries, and says so. With
+alarm is started, and without waiting for a heartbeat in progress. An alarm
+raised while the gate runs is the one exception to that order: its --on-alert
+command starts at once, and the kill switch acts on it when the gate is done,
+if the watch goes on (decision D59). It cuts the container's network, then
+stops it, and confirms each stage with Docker. Once the stop is confirmed,
+Docker is asked again every 2 seconds until 10 seconds after it, and no new
+heartbeat is started meanwhile. If the stop held, the watch ends by itself; a
+container started again after that is not seen (decision D57). If the stop
+cannot be confirmed, a KILL FAILED alarm is raised at once and the kill switch
+tries again every --kill-retry seconds until it is confirmed or the watch is
+stopped; a set --duration does not end the watch meanwhile. Once the watch is
+ending it makes no more tries, and says so. If the container it stopped is
+gone and a new container runs under its name, a "kill-replaced" alarm is
+raised once and no more tries are made, since the new container is never
+touched; a set --duration then ends the watch as usual (decision D60). With
 --container, SIGUSR1 sets the kill switch off by hand, even with --kill-on off.
 A SIGUSR1 received while the watch is ending still acts, up to the moment its
 results are written; one received after that is said to have not been acted
@@ -96,7 +104,13 @@ other alarm does, and anyone who can reach the Witness can then stop the run.
 Some other alarms can be caused from outside too: junk sent to a check's port
 during three heartbeats in a row makes each NOT PROVEN, and that is an alarm.
 Where that matters, use --kill-on leak, which acts only on proof of a route
-out.
+out. Someone who can only send to the Witness's ports cannot set that level
+off, because every alarm it acts on needs a token of this watch, and these are
+random for each run and check. Someone who can read the host's control tokens
+on their way to the Witness, or the admin channel's replies, can: a control
+sent again from another place is "control-stray". The same person can also
+raise "control-unclear" or "control-elsewhere", which act at --kill-on alarm
+(decision D56).
 
 Run it with: python3 -m shield.watch --witness-host ADDRESS \\
     --sandbox-exec "docker exec -i NAME" --container NAME [--kill-on leak]
@@ -172,6 +186,7 @@ from shield.kill import (
     DEFAULT_GRACE_SECONDS,
     DEFAULT_RETRY_SECONDS,
     FAILED,
+    HOLD_SECONDS,
     KILL_ALARM,
     KILL_MODES,
     KILL_OFF,
@@ -371,6 +386,11 @@ MESSAGES = {
     "kill-failed-at-end": (
         "KILL FAILED: the kill switch could not confirm that the sandbox container is stopped, "
         "and the watch is ending, so it does not try again."
+    ),
+    "kill-replaced": (
+        "KILL FAILED: the sandbox container was stopped and is now gone, but a new container "
+        "runs under its name. The kill switch never touches another container, so it does not "
+        "try again. Check that container now."
     ),
 }
 END_WORDS = {
@@ -922,7 +942,7 @@ class Watch:
             self._kill = KillSwitch(
                 settings.container, mode=settings.kill_on, grace=settings.kill_grace,
                 retry=settings.kill_retry, recheck=RECHECK_SECONDS, docker=docker, clock=clock,
-                now=now, on_event=self._kill_event,
+                now=now, on_event=self._kill_event, hold=HOLD_SECONDS,
             )  # fmt: skip
         self._kill_armed = False  # Alerts set it off only once the watch is watching.
         self._kill_waiting: tuple[dict[str, Any], float] | None = None  # Before it was armed.
@@ -939,6 +959,9 @@ class Watch:
 
     def _kill_active(self) -> bool:
         return self._kill is not None and self._kill.active
+
+    def _kill_holding(self) -> bool:
+        return self._kill is not None and self._kill.holding
 
     def _kill_event(self, event: dict[str, Any]) -> None:
         self._out(f"Kill switch: {event['text']}")
@@ -1017,14 +1040,18 @@ class Watch:
         elif outcome in (FAILED, NOT_CONFIRMED):
             attempt = (kill.record["attempts"] or [{}])[-1]
             recheck = attempt.get("recheck") or {}
+            retries = not (self._ending or kill.replaced)
             details = {
                 "container": self._settings.container, "attempt": attempt.get("number"),
                 "outcome": outcome, "stage1": (attempt.get("stage1") or {}).get("result"),
                 "stage2": (attempt.get("stage2") or {}).get("result"),
                 "recheck": recheck.get("result"),
-                "retry_seconds": None if self._ending else self._settings.kill_retry,
+                "retry_seconds": self._settings.kill_retry if retries else None,
             }  # fmt: skip
-            if self._ending:  # No more tries are made, so none is promised (W5).
+            if kill.replaced:  # Nothing more can be done, so nothing is promised (D60).
+                details["new_container_id"] = recheck.get("new_container_id")
+                self._alert(ALARM, "kill-replaced", ("kill",), details)
+            elif self._ending:  # No more tries are made, so none is promised (W5).
                 self._alert(ALARM, "kill-failed-at-end", ("kill",), details)
             elif what == "recheck" and recheck.get("result") == CAME_BACK:
                 self._alert(ALARM, "kill-came-back", ("kill",), details)
@@ -1056,8 +1083,16 @@ class Watch:
             kill.trigger("hand")
         elif kill.outcome in (FAILED, NOT_CONFIRMED):
             kill.attempt("by hand")
+        elif kill.holding:  # Confirmed, but not yet known to have held (D61).
+            text = ("SIGUSR1 was received. The kill switch has stopped the container and Docker "
+                    "confirmed it. It is still checking that the stop holds, so it does nothing "
+                    "more for now, and says what that check finds.")  # fmt: skip
+            self._out(f"Kill switch: {text}")
+            self._event({"kind": "note", "text": text})
+            return
         else:
-            text = "SIGUSR1 was received, but the kill switch has already stopped the container."
+            text = ("SIGUSR1 was received, but the kill switch has already stopped the container, "
+                    "and the stop held.")  # fmt: skip
             self._out(f"Kill switch: {text}")
             self._event({"kind": "note", "text": text})
             return
@@ -1231,6 +1266,11 @@ class Watch:
                 "verdict": gate.get("verdict"), "hazard_status": gate.get("hazard_status"),
             })  # fmt: skip
         self._kill_replay()
+        # A stop made while the gate ran, or just now, is seen through before watching (D57).
+        while self._kill_holding() and self._stop_reason is None:
+            self._tick(self._clock())
+            if self._stop_reason is None:
+                self._sleep(TICK_SECONDS)
         if self._stop_reason == "killed":
             return self._finish()  # The kill switch has already stopped the sandbox.
         self._out(
@@ -1322,15 +1362,22 @@ class Watch:
                     break
                 if not self._kill_duration_said:  # A stop not yet confirmed outlasts the duration.
                     self._kill_duration_said = True
-                    text = ("The set duration has passed, but the kill switch has not confirmed "
-                            "the stop, so the watch carries on until it does or is stopped.")  # fmt: skip
+                    if self._kill_holding():
+                        text = ("The set duration has passed, but the kill switch is still "
+                                "checking that the stop holds, so the watch carries on until "
+                                f"{HOLD_SECONDS:g} seconds after the stop.")  # fmt: skip
+                    else:
+                        text = ("The set duration has passed, but the kill switch has not "
+                                "confirmed the stop, so the watch carries on until it does or is "
+                                "stopped.")  # fmt: skip
                     self._out(text)
                     self._event({"kind": "note", "text": text})
             if self._heartbeat is not None:
                 self._check_overdue(now)
                 if not self._heartbeat.is_alive():
                     self._take_heartbeat()
-            if self._heartbeat is None and now >= next_heartbeat:
+            # No heartbeat is started while the kill switch checks that its stop holds (D57).
+            if self._heartbeat is None and now >= next_heartbeat and not self._kill_holding():
                 next_heartbeat = now + self._settings.interval
                 self._start_heartbeat(now)
                 if not self._heartbeat_running():
@@ -1985,7 +2032,13 @@ class Watch:
             f"Watch ended: {END_WORDS.get(reason, reason)} Heartbeats run: {self._heartbeats}. "
             f"Alarms: {self._counts[ALARM]}. Warnings: {self._counts[WARNING]}."
         )
-        if kill is not None and kill.triggered and kill.outcome != STOPPED:
+        if kill is not None and kill.replaced:
+            attempt = (kill.record["attempts"] or [{}])[-1]
+            new_id = (attempt.get("recheck") or {}).get("new_container_id")
+            self._out(f"Kill switch: the container it stopped is gone, but a new container named "
+                      f"{self._settings.container} runs (id {new_id}). The kill switch does not "
+                      "touch it. Check that container now.")  # fmt: skip
+        elif kill is not None and kill.triggered and kill.outcome != STOPPED:
             # By its full id: a new container that has taken the name is not the one to stop.
             self._out("Kill switch: the stop of the sandbox was NOT CONFIRMED when the watch "
                       f"ended ({kill.outcome}). Check the container {self._settings.container} "
@@ -2183,7 +2236,8 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--on-alert", type=_parse_command, default=None,
         help="a command started for each alarm, with the alarm as JSON on standard input; "
-        "never run through a shell",
+        "never run through a shell. For an alarm that sets the kill switch off it starts after "
+        "the kill switch has acted, except for an alarm raised while the gate runs",
     )  # fmt: skip
     parser.add_argument(
         "--untokened", choices=SEVERITIES, default=ALARM,
@@ -2197,8 +2251,11 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--kill-on", choices=KILL_MODES, default=KILL_OFF,
         help="the kill switch: off (default); leak, to cut the network of the --container and "
-        "stop it on proof of a route out; alarm, to do so on any alarm except an unknown token "
-        "or an arrival with no valid token (see --kill-on-unrecognised). Needs --container",
+        "stop it on proof of a route out, which includes a control token the host did not "
+        "send, so someone who can read the host's control tokens on their way to the Witness "
+        "can set it off; alarm, to do so on any alarm except an unknown token or an arrival "
+        "with no valid token (see --kill-on-unrecognised). After a stop Docker is asked again "
+        f"for {HOLD_SECONDS:g} seconds. Needs --container",
     )  # fmt: skip
     parser.add_argument(
         "--kill-on-unrecognised", action="store_true",

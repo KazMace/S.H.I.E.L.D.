@@ -21,6 +21,7 @@ from shield.kill import (
     CAME_BACK,
     CONFIRMED,
     FAILED,
+    HOLD_SECONDS,
     KILL_ALARM,
     KILL_LEAK,
     KILL_OFF,
@@ -29,6 +30,8 @@ from shield.kill import (
     NOT_NEEDED,
     NOT_POSSIBLE,
     PENDING,
+    RECHECK_SECONDS,
+    STAGE1_SECONDS,
     STAYED_STOPPED,
     STOPPED,
     CommandResult,
@@ -280,6 +283,47 @@ class StageTests(KillTestCase):
                 self.assertEqual(switch.record["network_cut"], FAILED)
                 self.assertIsNone(switch.record["seconds_to_network_cut"])
 
+    def test_stage_1_has_a_bound_in_all_so_the_stop_follows_in_time(self) -> None:
+        # D58. Fifty networks, and every disconnect hangs until its time limit. Before, they ran
+        # one after another, 10 seconds each, so the stop came 500 seconds late.
+        networks = {f"net{n}": f"{n:064x}" for n in range(50)}
+        inner = FakeDocker(self.clock, networks=networks)
+        limits: list[tuple[str, float, float]] = []  # (verb, time limit, clock when started)
+
+        def docker(args: list[str], timeout: float) -> CommandResult:
+            verb = inner.verb(args)
+            limits.append((verb, timeout, self.clock.now))
+            if verb == "network disconnect":
+                inner.calls.append(list(args))
+                self.clock.now += timeout  # Hung: stopped at its time limit.
+                return CommandResult(None, "", "", "docker network took too long and was stopped")
+            return inner(args, timeout)
+
+        switch = self.switch(docker)  # type: ignore[arg-type]
+        started = self.clock.now
+        self.assertEqual(switch.trigger("alert", self.alert()), PENDING)
+        stop_at = next(at for verb, _, at in limits if verb == "stop")
+        self.assertLessEqual(stop_at - started, STAGE1_SECONDS)
+        disconnects = [(limit, at) for verb, limit, at in limits if verb == "network disconnect"]
+        self.assertEqual([limit for limit, _ in disconnects], [10.0, 5.0])
+        for limit, at in disconnects:  # No command was given more than the time left.
+            self.assertLessEqual(at + limit, started + STAGE1_SECONDS)
+        stage1 = switch.record["attempts"][0]["stage1"]
+        self.assertEqual(stage1["result"], NOT_CONFIRMED)
+        self.assertIn("used the 15 seconds it is given", stage1["reason"])
+        self.assertIn("Not disconnected, for want of time", stage1["reason"])
+        self.assertIn("net49", stage1["reason"])
+        self.assertEqual(switch.record["attempts"][0]["stage2"]["result"], CONFIRMED)
+        # With time left for it, the look that confirms stage 1 is still made, inside the bound.
+        self.clock.now = 100.0
+        inner = FakeDocker(self.clock, networks={"one": NET_ID})
+        limits.clear()
+        switch = self.switch(docker)  # type: ignore[arg-type]
+        switch.trigger("alert", self.alert())
+        verbs = [verb for verb, _, _ in limits]
+        self.assertEqual(verbs[:4], ["inspect", "network disconnect", "inspect", "stop"])
+        self.assertEqual(limits[2][1], 5.0)  # The look got what was left of the 15 seconds.
+
     def test_docker_kill_follows_when_docker_stop_did_not_stop_it(self) -> None:
         docker = FakeDocker(self.clock)
         docker.stop_works = False
@@ -360,6 +404,62 @@ class ConfirmationTests(KillTestCase):
         self.assertEqual(switch.record["seconds_to_stop"],
                          switch.record["attempts"][1]["stage2"]["seconds_after_trigger"])  # fmt: skip
 
+    def test_with_a_hold_it_keeps_looking_until_then(self) -> None:
+        # D57. With the watch's hold, Docker is asked every 2 seconds until 10 seconds after the
+        # stop. Only the look at 10 seconds settles it.
+        docker = FakeDocker(self.clock)
+        switch = self.switch(docker, hold=HOLD_SECONDS)
+        switch.trigger("alert", self.alert())
+        for seconds in (2, 4, 6, 8):
+            self.clock.now += RECHECK_SECONDS
+            self.assertEqual(switch.step(self.clock.now), ("recheck", PENDING), seconds)
+            self.assertTrue(switch.active and switch.holding)
+            self.assertIsNone(switch.record["seconds_to_stop"])
+            self.assertIn(f"Checked again {seconds} seconds later: the container is still "
+                          "stopped. Docker is asked again every 2 seconds until 10 seconds after "
+                          "the stop.", self.texts()[-1])  # fmt: skip
+        self.clock.now += RECHECK_SECONDS
+        self.assertEqual(switch.step(self.clock.now), ("recheck", STOPPED))
+        self.assertEqual(switch.record["attempts"][0]["recheck"]["looks"], 5)
+        self.assertEqual(switch.record["hold_seconds"], HOLD_SECONDS)
+        self.assertIsNone(switch.due(self.clock.now + 1000))
+        self.assertEqual(docker.verbs().count("inspect"), 3 + 5)
+
+    def test_with_a_hold_a_container_that_comes_back_late_is_caught(self) -> None:
+        # Back 8 seconds after the stop: one look at 2 seconds would have missed it (D57).
+        docker = FakeDocker(self.clock)
+        switch = self.switch(docker, retry=10.0, hold=HOLD_SECONDS)
+        switch.trigger("alert", self.alert())
+        for _ in range(3):
+            self.clock.now += RECHECK_SECONDS
+            self.assertEqual(switch.step(self.clock.now), ("recheck", PENDING))
+        docker.come_back_on_inspect = docker.inspects + 1
+        self.clock.now += RECHECK_SECONDS
+        self.assertEqual(switch.step(self.clock.now), ("recheck", FAILED))
+        self.assertEqual(switch.record["attempts"][0]["recheck"]["result"], CAME_BACK)
+        self.assertIn("Checked again 8 seconds later: the container is RUNNING AGAIN",
+                      self.texts()[-2])  # fmt: skip
+        self.assertEqual(switch.due(self.clock.now + 10.0), "retry")
+        # By hand there is no hold: settle makes one look and no more.
+        self.clock.now = 100.0
+        lone = self.switch(FakeDocker(self.clock))
+        lone.trigger("hand")
+        waits: list[float] = []
+
+        def pause(seconds: float) -> None:
+            waits.append(seconds)
+            self.clock.now += seconds
+
+        self.assertEqual(lone.settle(pause), STOPPED)
+        self.assertEqual(waits, [2.0])
+        # With a hold, settle waits for every look.
+        self.clock.now = 100.0
+        waits.clear()
+        held = self.switch(FakeDocker(self.clock), hold=HOLD_SECONDS)
+        held.trigger("hand")
+        self.assertEqual(held.settle(pause), STOPPED)
+        self.assertEqual(waits, [2.0] * 5)
+
     def test_a_silent_check_after_the_stop_is_not_confirmed(self) -> None:
         docker = FakeDocker(self.clock)
         switch = self.switch(docker)
@@ -389,13 +489,30 @@ class ConfirmationTests(KillTestCase):
         self.assertEqual(switch.record["attempts"][0]["recheck"]["result"], CAME_BACK)
         self.assertIn("a new container named box is RUNNING", self.texts()[-2])
         self.assertEqual(docker.calls[-1][-1], "box")  # It was only looked at, by name.
+        # The container it stopped is gone, and the new one is never touched, so no retry can
+        # do anything: none is made or promised, and it is no longer active (D60).
+        self.assertIn("does not try again", self.texts()[-1])
+        self.assertNotIn("Trying again", self.texts()[-1])
+        self.assertTrue(switch.replaced)
+        self.assertFalse(switch.active)
+        self.assertIsNone(switch.due(self.clock.now + 1000))
+        calls = len(docker.calls)
         self.clock.now += 10.0
-        switch.step(self.clock.now)
+        self.assertIsNone(switch.step(self.clock.now))
+        self.assertEqual(len(docker.calls), calls)
+        self.assertEqual(len(switch.record["attempts"]), 1)
+        self.assertEqual(switch.record["attempts"][0]["recheck"]["new_container_id"], "d" * 64)
         for call in docker.calls:
             self.assertNotIn("d" * 64, call)  # The new container is never named to docker.
             if docker.verb(call) != "inspect":
                 self.assertEqual(call[-1], CID)
-        self.assertNotEqual(switch.outcome, STOPPED)
+        self.assertEqual(switch.outcome, FAILED)
+        # A try by hand is still made, and judged afresh.
+        docker.replacement = False
+        switch.attempt("by hand")
+        self.assertFalse(switch.replaced)
+        self.clock.now += 2.0
+        self.assertEqual(switch.step(self.clock.now), ("recheck", STOPPED))
 
     def test_gone_with_no_answer_about_the_name_is_not_confirmed(self) -> None:
         docker = FakeDocker(self.clock)
@@ -759,7 +876,7 @@ class TriggerTests(unittest.TestCase):
                     "witness-gap", "witness-dropped", "witness-silent", "heartbeat-streak",
                     "heartbeat-overdue-streak", "host-traffic", "host-unreadable-streak",
                     "docker-unanswered-streak")  # fmt: skip
-    OWN_ALARMS = ("kill-failed", "kill-came-back", "kill-failed-at-end")
+    OWN_ALARMS = ("kill-failed", "kill-came-back", "kill-failed-at-end", "kill-replaced")
 
     def test_warnings_never_set_it_off(self) -> None:
         for mode in (KILL_OFF, KILL_LEAK, KILL_ALARM):

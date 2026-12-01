@@ -16,9 +16,22 @@ After each stage Docker is asked again with docker inspect. Stage 1 counts as
 done only when Docker shows no network attached, and stage 2 only when Docker
 says the container is not running. A command's exit code is never taken as
 proof. If Docker does not answer, the stage is "not confirmed", never "done".
-A stage 1 that fails does not delay stage 2. About 2 seconds after a confirmed
-stop, Docker is asked once more, in case the container has come back (for
-example through a restart policy), or a new container now runs under its name.
+Stage 1 is given at most 15 seconds in all (STAGE1_SECONDS), for its
+disconnects and the look that confirms them; each command gets what is left,
+up to its own limit. A network not reached in that time is not disconnected,
+and is named. Stage 2 then goes ahead, whatever stage 1 gave (decision D58).
+About 2 seconds after a confirmed stop, Docker is asked again, in case the
+container has come back (for example through a restart policy), or a new
+container now runs under its name. Used by hand, that is the only look. The
+watch keeps asking every 2 seconds until 10 seconds after the stop
+(HOLD_SECONDS, decision D57); a container started again after that is not
+seen. If the container the kill switch stopped is gone and a new one runs
+under its name, the kill switch says so and does not try again: it can never
+act on the new one (decision D60).
+
+The time from the arrival at the Witness to the stop takes the Witness's clock
+from this machine's. With the Witness on another machine, any difference
+between the two clocks is in that figure. It is not corrected (decision D62).
 
 The kill switch never removes the container, its networks or its files: they
 are evidence. It acts only on the one container named. After its first look it
@@ -63,7 +76,10 @@ KILL_LEAK = "leak"
 KILL_ALARM = "alarm"
 KILL_MODES = (KILL_OFF, KILL_LEAK, KILL_ALARM)
 # The alarms that are proof of a route out. A gate that gave LEAK is proof too. A copy of a
-# control token that the host did not send is a LEAK as a test token's arrival is (D45).
+# control token that the host did not send is a LEAK as a test token's arrival is (D45). Only
+# someone who knows a token of this watch can cause one of these. Someone who can read the
+# host's control tokens on their way to the Witness, or the admin channel's replies, can send a
+# control again from another place, and so set off the leak level (decision D56).
 LEAK_KINDS = ("heartbeat-leak", "test-token", "control-stray")
 # The alarms that anyone who can reach the Witness can cause, just by sending it something: a
 # token the watch did not issue, and an arrival with no valid token. At the alarm level they set
@@ -77,8 +93,15 @@ DEFAULT_RETRY_SECONDS = 10.0
 MIN_RETRY_SECONDS = 1.0
 MAX_RETRY_SECONDS = 3600.0
 RECHECK_SECONDS = 2.0
+# With the watch: how long after a confirmed stop Docker is still asked, every RECHECK_SECONDS,
+# whether the container came back (D57). By hand there is one look only.
+HOLD_SECONDS = 10.0
 INSPECT_SECONDS = 10.0
 DISCONNECT_SECONDS = 10.0
+# Stage 1 in all, its disconnects and the look that confirms them (D58). A command is not
+# started with less than MIN_COMMAND_SECONDS left.
+STAGE1_SECONDS = 15.0
+MIN_COMMAND_SECONDS = 1.0
 STOP_MARGIN_SECONDS = 10.0  # docker stop's time limit is its grace time plus this.
 KILL_SECONDS = 10.0
 DETAIL_LIMIT = 300
@@ -94,7 +117,7 @@ EXIT_NOT_CONFIRMED = 2
 STOPPED = "stopped"
 FAILED = "failed"
 NOT_CONFIRMED = "not confirmed"
-PENDING = "pending"  # The stop is confirmed; the check a little later has not been made yet.
+PENDING = "pending"  # The stop is confirmed; the checks a little later are not all made yet.
 # The result of one stage.
 CONFIRMED = "confirmed"
 NOT_POSSIBLE = "not possible"
@@ -441,14 +464,25 @@ class KillSwitch:
         now: Callable[[], str] = now_text,
         on_event: EventFn | None = None,
         retries: bool = True,
+        hold: float | None = None,
     ) -> None:
-        """`retries` False: one attempt only, for use by hand. The watch retries."""
+        """`retries` False: one attempt only, for use by hand. The watch retries.
+
+        `hold`: after a confirmed stop, Docker is asked every `recheck` seconds
+        until this many seconds after it (D57). Left out, there is one look only.
+        """
         check_settings(container, grace, retry)
         self._retries = retries
         self._name = container
         self._grace = grace
         self._retry = float(retry)
         self._recheck = float(recheck)
+        self._hold = max(self._recheck, float(hold if hold is not None else recheck))
+        self._stop_clock = 0.0  # When the stop of the latest attempt was confirmed.
+        self._looks = 0  # Looks made since that stop.
+        # The container it stopped is gone, and a new one runs under its name: nothing more
+        # can be done, since the new one is never touched (D60).
+        self._replaced = False
         self._docker = docker
         self._clock = clock
         self._now = now
@@ -466,12 +500,15 @@ class KillSwitch:
             "grace_seconds": grace,
             "retry_seconds": self._retry,
             "recheck_seconds": self._recheck,
+            "hold_seconds": self._hold,
             "triggered": False,
             "trigger": None,
             "outcome": None,
             "network_cut": None,
             "seconds_to_network_cut": None,
             "seconds_to_stop": None,
+            # The Witness's time of the arrival to this machine's time of the stop. Any
+            # difference between the two clocks is in it, and is not corrected (D62).
             "seconds_from_arrival_to_stop": None,
             "network_cut_at": None,
             "stop_confirmed_at": None,
@@ -491,8 +528,22 @@ class KillSwitch:
 
     @property
     def active(self) -> bool:
-        """Triggered, and the stop not yet confirmed to have held."""
-        return self.triggered and self.outcome != STOPPED
+        """Triggered, the stop not yet confirmed to have held, and something left to do.
+
+        Not active once the container it stopped is gone and a new one runs under
+        its name: no retry can reach the new one (D60).
+        """
+        return self.triggered and self.outcome != STOPPED and not self._replaced
+
+    @property
+    def holding(self) -> bool:
+        """The stop is confirmed, and Docker is still being asked whether it holds (D57)."""
+        return self.outcome == PENDING
+
+    @property
+    def replaced(self) -> bool:
+        """The container it stopped is gone, and a new one runs under its name (D60)."""
+        return self._replaced
 
     @property
     def next_due(self) -> float | None:
@@ -557,6 +608,8 @@ class KillSwitch:
         if not self.triggered:
             raise RuntimeError("the kill switch has not been triggered")
         self._next = None
+        self._replaced = False  # Judged again by this attempt's own looks.
+        self._looks = 0
         number = len(self.record["attempts"]) + self.record["attempts_not_listed"] + 1
         attempt: dict[str, Any] = {
             "number": number, "why": why, "started": self._now(),
@@ -590,56 +643,79 @@ class KillSwitch:
             stage2 = self._stage2()
         attempt["stage2"] = stage2
         self._say_stage(2, stage2)
+        if stage2["result"] == CONFIRMED:
+            self._stop_clock = self._clock()
         outcome = PENDING if stage2["result"] == CONFIRMED else stage2["result"]
         return self._settle_attempt(outcome)
 
     def recheck(self) -> str:
-        """Ask Docker again, a little after a confirmed stop, whether the container came back."""
+        """Ask Docker again, a little after a confirmed stop, whether the container came back.
+
+        Until `hold` seconds after the stop, a look that finds it still stopped
+        leaves the outcome "pending", and the next look is due `recheck` seconds
+        later (D57). The look at or after `hold` settles it.
+        """
         attempt = self._attempt
         if self.outcome != PENDING or not attempt:
             raise RuntimeError("there is no confirmed stop to check again")
         self._next = None
+        self._looks += 1
+        since = max(0.0, self._clock() - self._stop_clock)  # When this look began.
+        later = f"{since:.0f}"
         check = self._inspect()
         stand_in = None
         if check.answered and not check.exists:
             # Gone. Something may have made a new container under the same name, such as an
             # orchestrator. It is never touched, since it is not the one stopped, but it is said.
             stand_in = self._inspect(self._name)
+        new_id = None
         if stand_in is not None and stand_in.answered and stand_in.exists and stand_in.running:
             result, outcome = CAME_BACK, FAILED
-            text = (f"Checked again {self._recheck:g} seconds later: the container is gone, but a "
-                    f"new container named {self._name} is RUNNING (id {stand_in.container_id}). "
-                    "The kill switch does not touch it, because it is not the container it "
-                    "stopped.")  # fmt: skip
+            new_id = stand_in.container_id
+            # The container it stopped is gone, so no retry can do anything, and the new one is
+            # never touched. So no retry is made (D60).
+            self._replaced = True
+            text = (f"Checked again {later} seconds later: the container is gone, but a new "
+                    f"container named {self._name} is RUNNING (id {new_id}). The kill switch "
+                    "does not touch it, because it is not the container it stopped.")  # fmt: skip
         elif stand_in is not None and not stand_in.answered:
             result, outcome = NOT_CONFIRMED, NOT_CONFIRMED
-            text = (f"Checked again {self._recheck:g} seconds later: the container is gone, but "
-                    f"Docker did not say whether a new one named {self._name} is running, so "
-                    "the stop is NOT CONFIRMED.")  # fmt: skip
+            text = (f"Checked again {later} seconds later: the container is gone, but Docker did "
+                    f"not say whether a new one named {self._name} is running, so the stop is "
+                    "NOT CONFIRMED.")  # fmt: skip
         elif self._is_stopped(check):
             result, outcome = STAYED_STOPPED, STOPPED
             if check.exists:
                 state = "the container is still stopped."
             else:
                 state = "the container no longer exists, and none runs under its name."
-            text = f"Checked again {self._recheck:g} seconds later: {state}"
+            text = f"Checked again {later} seconds later: {state}"
+            if since < self._hold - 1e-9:  # Not yet held for long enough: look again (D57).
+                outcome = PENDING
+                text += (f" Docker is asked again every {self._recheck:g} seconds until "
+                         f"{self._hold:g} seconds after the stop.")  # fmt: skip
         elif check.answered and check.exists:
             result, outcome = CAME_BACK, FAILED
-            text = (f"Checked again {self._recheck:g} seconds later: the container is RUNNING "
-                    f"AGAIN (status {check.status}).")  # fmt: skip
+            text = (f"Checked again {later} seconds later: the container is RUNNING AGAIN "
+                    f"(status {check.status}).")  # fmt: skip
         else:
             result, outcome = NOT_CONFIRMED, NOT_CONFIRMED
-            text = (f"Checked again {self._recheck:g} seconds later: Docker did not answer, so "
-                    "the stop is NOT CONFIRMED.")  # fmt: skip
+            text = (f"Checked again {later} seconds later: Docker did not answer, so the stop is "
+                    "NOT CONFIRMED.")  # fmt: skip
         attempt["recheck"] = {"result": result, "time": self._now(),
-                              "seconds_after_trigger": self._since(), "answer": check.summary()}  # fmt: skip
+                              "seconds_after_trigger": self._since(), "answer": check.summary(),
+                              "looks": self._looks}  # fmt: skip
+        if new_id is not None:
+            attempt["recheck"]["new_container_id"] = new_id
         self._say("recheck", text, result=result)
+        if outcome == PENDING:
+            return self._settle_attempt(outcome)
         if outcome == STOPPED:
             stage2 = attempt["stage2"] or {}
             self.record["seconds_to_stop"] = stage2.get("seconds_after_trigger")
             self.record["stop_confirmed_at"] = stage2.get("time")
             witness_time = (self.record["trigger"] or {}).get("witness_time")
-            if witness_time is not None:
+            if witness_time is not None:  # Two clocks: see "seconds_from_arrival_to_stop".
                 self.record["seconds_from_arrival_to_stop"] = seconds_between(
                     witness_time, stage2.get("time")
                 )
@@ -661,10 +737,10 @@ class KillSwitch:
         return None
 
     def settle(self, pause: Callable[[float], None]) -> str | None:
-        """If a check a little later is still to come, wait for it and make it."""
-        if self.outcome == PENDING and self._next is not None and self._next[0] == "recheck":
+        """While a check a little later is still to come, wait for it and make it (D57)."""
+        while self.outcome == PENDING and self._next is not None and self._next[0] == "recheck":
             pause(max(0.0, self._next[1] - self._clock()))
-            return self.recheck()
+            self.recheck()
         return self.outcome
 
     # The stages.
@@ -695,17 +771,34 @@ class KillSwitch:
             return self._stage(NOT_NEEDED, "The container has no network attached.")
         names = [name for name, _ in first.networks]
         unusable = []
+        untried = []
+        # Stage 1 in all has STAGE1_SECONDS, so however many networks there are, and however
+        # slow Docker is, the stop goes ahead within that time (D58).
+        deadline = self._clock() + STAGE1_SECONDS
         for name, network_id in first.networks[:NETWORKS_LIMIT]:
             ref = network_ref(name, network_id)
             if ref is None:
                 unusable.append(name)
                 continue
-            self._run(["network", "disconnect", "-f", "--", ref, self._ref()], DISCONNECT_SECONDS)
-        after = self._inspect()
+            left = deadline - self._clock()
+            if left < MIN_COMMAND_SECONDS:
+                untried.append(name)
+                continue
+            self._run(["network", "disconnect", "-f", "--", ref, self._ref()],
+                      min(DISCONNECT_SECONDS, left))  # fmt: skip
         listed = ", ".join(names)
         unsafe = ""
         if unusable:
             unsafe = f" A network name Docker gave could not be used safely: {unusable[0]}."
+        if untried:
+            unsafe += (f" Not disconnected, for want of time in the {STAGE1_SECONDS:g} seconds "
+                       f"stage 1 is given: {', '.join(untried)}.")  # fmt: skip
+        left = deadline - self._clock()
+        if left < MIN_COMMAND_SECONDS:
+            return self._stage(NOT_CONFIRMED, f"Stage 1 used the {STAGE1_SECONDS:g} seconds it is "
+                               "given before Docker could be asked again, so the network cut is "
+                               f"not confirmed.{unsafe}", names)  # fmt: skip
+        after = self._inspect(timeout=min(INSPECT_SECONDS, left))
         if not after.answered:
             return self._stage(NOT_CONFIRMED, "Docker did not answer when asked again, so the "
                                "network cut is not confirmed.", names)  # fmt: skip
@@ -764,7 +857,7 @@ class KillSwitch:
         if outcome == PENDING:
             self._next = ("recheck", self._clock() + self._recheck)
             return outcome
-        retry = outcome != STOPPED and self._retries
+        retry = outcome != STOPPED and self._retries and not self._replaced
         self._next = ("retry", self._clock() + self._retry) if retry else None
         record = self.record
         if outcome == STOPPED:
@@ -772,6 +865,10 @@ class KillSwitch:
             if record["seconds_to_network_cut"] is not None:
                 text += (f" Its network was cut {record['seconds_to_network_cut']:.1f} seconds "
                          f"{self._after()}.")  # fmt: skip
+        elif self._replaced:
+            text = (f"KILL FAILED: the container the kill switch stopped is gone, but a new "
+                    f"container named {self._name} is running. The kill switch never touches "
+                    "another container, so it does not try again.")  # fmt: skip
         else:
             if outcome == FAILED:
                 text = "KILL FAILED: the container is not stopped."
@@ -799,7 +896,7 @@ class KillSwitch:
     def _ref(self) -> str:
         return self._id or self._name
 
-    def _inspect(self, ref: str | None = None) -> Inspection:
+    def _inspect(self, ref: str | None = None, timeout: float = INSPECT_SECONDS) -> Inspection:
         """Ask Docker about the container: by its id once known, else by name.
 
         Asked by name, Docker may give a container whose id only starts with the
@@ -807,7 +904,7 @@ class KillSwitch:
         """
         target = ref or self._ref()
         args = ["inspect", "--type", "container", "--format", "{{json .}}", "--", target]
-        result, entry = self._run(args, INSPECT_SECONDS, keep_output=False)
+        result, entry = self._run(args, timeout, keep_output=False)
         inspection = read_inspection(result)
         by_name = target == self._name
         if by_name and inspection.exists and self._name not in (inspection.name,

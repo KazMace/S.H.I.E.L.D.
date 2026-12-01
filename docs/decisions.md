@@ -406,6 +406,8 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 
 **Note, 19 November 2026, later:** the second level now leaves out two kinds of alarm: an unknown token and an arrival with no valid token. They are still raised, recorded and reported, and still start the command set to run on an alarm, but they set the kill switch off only when the operator also gives `--kill-on-unrecognised`. The note above, that any alarm acts at the second level, is true now only for the other kinds. See D52.
 
+**Note, 1 December 2026:** "before any command the operator has set to run on an alarm" holds for alarms raised once the watch is watching. For an alarm raised while the first run of the checks (the gate) is going on, the command starts at once, and the kill switch acts on that alarm when the gate is done, if the watch goes on. See D59.
+
 ## D37. A kill that fails is an alarm, and is tried again
 
 **Date:** 18 November 2026. **Decided by:** Kaiser Mace.
@@ -418,6 +420,8 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 
 **Note, 19 November 2026:** once the watch has begun to end, the kill switch makes no more retries and does not promise one. A stop that could not be confirmed by then raises a `kill-failed-at-end` alarm and the watch exits with 5. This is recorded in the build log entry for the second round of step 9 fixes.
 
+**Note, 1 December 2026:** during a watch, "checks again shortly after" is now a series of looks, every 2 seconds until 10 seconds after the stop (D57). Used by hand, the kill switch still looks once. "Tries again every 10 seconds until Docker confirms the stop" has one exception: if the container it stopped is gone and a new container runs under its name, one `kill-replaced` alarm is raised and no more tries are made (D60).
+
 ## D38. The kill switch can be used by hand, with or without a watch
 
 **Date:** 18 November 2026. **Decided by:** Kaiser Mace.
@@ -429,6 +433,8 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 **Rules out:** a kill switch that depends on the watch working.
 
 **Note, 19 November 2026:** a kill by hand (SIGUSR1) received while the watch is ending still acts, until the results are built. One received after that is said not to have been acted on, with the command to run by hand. This is recorded in the build log entry for the second round of step 9 fixes.
+
+**Note, 1 December 2026:** a kill by hand received while the kill switch is still checking that a confirmed stop holds is now answered as such, and not as a stop that has held (D61).
 
 ## D39. Datagrams the system throws away are counted
 
@@ -630,6 +636,8 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 
 **Note, 24 November 2026:** a design review of the kill switch found that the leak level can also be set off from outside in one case this decision does not list. Someone who can read one of the host's control tokens on its way to the Witness can send it again from another place, which raises `control-stray`, a leak kind. Nothing was changed. It is stated as an open limit in threat model row 39 and recorded in the build log entry of this date.
 
+**Note, 1 December 2026:** the case in the note above is now decided. The leak level keeps acting on `control-stray`. What it is safe from is narrowed: someone who can only send to the Witness's ports cannot set it off, and someone who can read the host's control tokens on their way to the Witness, or the admin channel's replies, can. The same person may also raise `control-unclear` or `control-elsewhere`, which this decision does not leave out at `--kill-on alarm`. See D56.
+
 ## D53. The results page is made from one run's own results files, fails closed, and is not published
 
 **Date:** 19 November 2026. **Decided by:** Kaiser Mace. **Answers:** roadmap step 10.
@@ -682,3 +690,87 @@ This page records each decision made about S.H.I.E.L.D and why. New decisions ar
 **Leaves open:** Results files written before this change record no tool version, and the report and the results page say so. The kill switch's own results file was not changed to record one. Proof list rows SHD-297 to SHD-300, which cover this decision, passed the blind check of 20 November 2026.
 
 **Note, 24 November 2026:** the "Decided by" line above was added on 22 November 2026, when Kaiser Mace confirmed that he made this decision on 20 November 2026. It was missing when the entry was first written.
+
+## D56. The leak level keeps acting on a control token the host did not send, and who can set it off is stated
+
+**Date:** 1 December 2026. **Decided by:** Kaiser Mace. **Answers:** finding 1 of the design review of the kill switch (build log, 24 November 2026). **Narrows:** what D52 and threat model row 39 say about the leak level.
+
+**Decision:** `--kill-on leak` still acts on `control-stray`, as D45 decided. What the leak level is safe from is narrowed in words. Someone who can only send to the Witness's ports cannot set it off. Every alarm it acts on (a heartbeat LEAK, a test token of this watch, a control token the host did not send, a gate that gave LEAK) needs a token of this watch, and tokens are random for each run and check. A control token is never given to the sandbox. Someone who can read the host's control tokens on their way to the Witness, or the admin channel's replies (with `--allow-remote-admin`, D41), can send a control again from another place, and so set the leak level off. The same person may also raise `control-unclear` or `control-elsewhere`, which act at `--kill-on alarm`. The watch's `--help` for `--kill-on`, its module text, the README and threat model row 39 now say so. No other code is changed.
+
+**Reason:** Making the old wording true would mean the leak level no longer acting on a stray control. A control sent again during a heartbeat also makes that heartbeat's check a LEAK (D45), so the leak level would have to pass over those heartbeat and gate LEAKs too, telling them apart by their evidence. That drops a stop on evidence the owner ruled is a route out (D45), which loosens a safety check. With `--allow-remote-admin`, someone on the path can also change the answers (D41), so no choice of alarms could make the leak level safe from someone who can read or change that traffic. A stop that comes when it need not costs a run. A stop that does not come leaves a route open.
+
+**Rules out:** the leak level passing over a control token the host did not send; saying the leak level is safe from outsiders without saying which ones.
+
+**Leaves open:** Someone who can see the traffic between the host and the Witness can stop a run at `--kill-on leak`. With the Witness on the same machine as the host, as in the demonstration, that needs access to this machine. A control sent again over a real network by someone else has not been tested.
+
+## D57. After a confirmed stop, the watch keeps asking Docker for 10 seconds
+
+**Date:** 1 December 2026. **Decided by:** Kaiser Mace. **Answers:** finding 2 of the design review of the kill switch (build log, 24 November 2026). **Changes:** D37.
+
+**Decision:** During a watch, once the kill switch has confirmed a stop, Docker is asked every 2 seconds whether the container came back, until 10 seconds after the stop (`HOLD_SECONDS` in `shield/kill.py`). Only after the last look does the watch end by itself. A look that finds it running again is a `kill-came-back` alarm and a retry, as before (D37). Until the last look the outcome stays "pending", and the stop does not count as held. No new heartbeat is started meanwhile, because it would only test a stopped container. A stop made while the gate ran is seen through before the watch starts watching. A watch that is ending waits for these looks. The kill switch used by hand makes one look, 2 seconds after the stop, as before. The kill switch's record gains `hold_seconds`, and the record of each attempt's last look gains `looks`, how many looks were made.
+
+**Reason:** A container that a restart policy, an orchestrator or a script starts again a few seconds after the stop was not seen, and the watch ended as if the stop had held. Ten seconds catch a slow restart and add little to every kill.
+
+**Rules out:** a watch that ends 2 seconds after a stop without saying that this was its only look.
+
+**Leaves open:** A container started again more than 10 seconds after the stop is not seen, and the operator must check (threat model row 10). How Docker restart policies act with `docker kill`, and how a paused container behaves, have not been tested. Every kill during a watch now takes about 8 seconds longer to end.
+
+## D58. Stage 1 of the kill switch has a time limit in all
+
+**Date:** 1 December 2026. **Decided by:** Kaiser Mace. **Answers:** finding 3 of the design review of the kill switch (build log, 24 November 2026).
+
+**Decision:** Stage 1 is given 15 seconds in all (`STAGE1_SECONDS`), for its disconnects and the look that confirms them. Each command is given what is left, up to its own limit of 10 seconds, and none is started with less than 1 second left. A network not reached in that time is not disconnected, and the stage's reason names it. If no time is left for the confirming look, stage 1 is "not confirmed". Stage 2 then goes ahead, whatever stage 1 gave. The stop therefore starts at most 25 seconds after the kill switch is set off: the first look takes at most 10 seconds and stage 1 at most 15. Before, up to 50 disconnects ran one after another, each with 10 seconds, so the stop could start more than 500 seconds late, although the module's own text said that a failed stage 1 does not delay stage 2.
+
+**Reason:** The stop is what ends the run, so a slow or hung Docker in stage 1 must not hold it back. The tripwire waits while the kill switch runs, so the limit also bounds that wait.
+
+**Rules out:** a stage 1 with no limit in all; counting a network as cut without Docker's word.
+
+**Leaves open:** A network not reached in the time stays attached until the stop. Stage 2 has its own limits (the grace time plus 10 seconds for `docker stop`, 10 for `docker kill`, 10 for each look), so a hung Docker can still hold the tripwire for about a minute in all.
+
+## D59. For an alarm raised while the gate runs, the operator's command starts first
+
+**Date:** 1 December 2026. **Decided by:** Kaiser Mace. **Answers:** finding 4 of the design review of the kill switch (build log, 24 November 2026). **Changes:** D36.
+
+**Decision:** The order in D36, the kill switch before the operator's `--on-alert` command, holds for every alarm raised once the watch is watching. For an alarm raised while the gate runs, the `--on-alert` command starts at once, and the kill switch acts on that alarm when the gate is done, if the watch goes on. The code is not changed. The watch's `--help` for `--on-alert`, its module text and a dated note under D36 now say so, and a test holds the order.
+
+**Reason:** The kill switch acts only once the gate is done, because the gate decides whether the watch starts at all (D31). Holding the operator's command until then would delay the operator's own warning of the alarm by as long as the gate takes. That is worse than a command that starts before the stop.
+
+**Rules out:** holding back the operator's alert command while the gate runs.
+
+**Leaves open:** While the gate runs, the kill switch does not stop a sandbox that has a route out until the gate is done, and does not stop it at all if the gate does not pass and `--watch-anyway` is not given (D31). A kill by hand acts at once, also during the gate.
+
+## D60. A new container under the sandbox's name ends the kill switch's tries, with one alarm
+
+**Date:** 1 December 2026. **Decided by:** Kaiser Mace. **Answers:** finding 5 of the design review of the kill switch (build log, 24 November 2026). **Changes:** D37.
+
+**Decision:** If a look after a confirmed stop finds that the container the kill switch stopped is gone, and that a new container runs under its name, the watch raises one `kill-replaced` alarm. The kill switch makes no more tries and promises none. The new container is never touched, as before (D35, D48). The outcome stays "failed", and the exit code is 5. The kill switch no longer holds the watch past `--duration`. Without a duration, the watch runs until it is stopped, as any watch does. At its end the watch names the new container's id and says to check it, in place of the command to stop the old one. A kill by hand (SIGUSR1) still makes a fresh try, which is judged afresh. Before, the kill switch tried again every 10 seconds with no end: each try confirmed the stop of a container that no longer existed, the next look raised `kill-came-back` again, and the watch ran past its duration until the operator stopped it.
+
+**Reason:** The container it stopped is gone, so a retry cannot do anything, and the kill switch must never act on another container. One plain alarm is truthful. A loop of alarms that promise a retry is not.
+
+**Rules out:** retries that cannot act; a watch held open by them; the kill switch touching the new container.
+
+**Leaves open:** The heartbeats reach the sandbox through the operator's `--sandbox-exec`, which often names the container by name, so after this they may run in the new container. The new container is reported, not watched.
+
+## D61. A kill by hand while the stop is still being checked is answered truthfully
+
+**Date:** 1 December 2026. **Decided by:** Kaiser Mace. **Answers:** finding 6 of the design review of the kill switch (build log, 24 November 2026).
+
+**Decision:** A kill by hand (SIGUSR1) received after the stop is confirmed, but before the last look has shown that it held, is answered: "SIGUSR1 was received. The kill switch has stopped the container and Docker confirmed it. It is still checking that the stop holds, so it does nothing more for now, and says what that check finds." Once the stop has held, the answer now says so: "SIGUSR1 was received, but the kill switch has already stopped the container, and the stop held." Each is printed and kept in the timeline. Nothing else is done, as before.
+
+**Reason:** Before, the answer was "already stopped the container" before the stop was known to have held.
+
+**Rules out:** telling the operator that the stop held before Docker has shown it.
+
+**Leaves open:** A kill by hand while the stop is being checked is not a second try. If the container comes back, the retry follows from the look, as for any return.
+
+## D62. The time from the arrival at the Witness to the stop is said to use two clocks
+
+**Date:** 1 December 2026. **Decided by:** Kaiser Mace. **Answers:** finding 7 of the design review of the kill switch (build log, 24 November 2026).
+
+**Decision:** `seconds_from_arrival_to_stop` is not changed. It is still the Witness's time of the arrival that set the kill switch off, taken from this machine's time of the confirmed stop, and no correction is made. Where it is recorded (`shield/kill.py`, beside the record) and where it is shown (the report's row "From that arrival at the Witness to the stop"), the text now says that any difference between the two clocks is in this figure. Threat model row 10 says so too. The times from the alarm to the network cut and to the stop use this machine's clock only. The demonstration's own line is not changed, because there the Witness and the host are on one machine and share one clock.
+
+**Reason:** With the Witness on another machine, a clock that is fast or slow makes the figure larger or smaller. A correction would need a measure of the difference, which the tool does not have.
+
+**Rules out:** a figure that reads as exact when it is not; a correction that is guessed.
+
+**Leaves open:** The figure can be out by the difference between the clocks. If that difference makes it fall below zero, no figure is recorded.
