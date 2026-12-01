@@ -1285,6 +1285,8 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 - SHD-075: the test now looks for the whole sentence "It does not show that the sandbox could not reach the internet." The fault the blind check planted was planted again by the builder: the test failed, and passed once the file was restored. The row keeps its mark of partly until a blind check marks it again.
 - Not changed, and why: the long status paragraph under "Project status and build order" in the README, and the build log's mentions of a request declined by an AI content filter, are true as written. Old `.gitignore` commits name private files that were never committed; Kaiser Mace decided on 1 December 2026 to leave the history alone.
 
+*Note, later on 1 December 2026: the repository is public.* Kaiser Mace made the repository public on 1 December 2026, at https://github.com/KazMace/shield. It was then looked at with no login: the front page, the README, the funder page, the quick start, prior work, the results page, the proof list, the licence and the security policy all opened, and the clone command in the quick start worked with no login. The tests workflow passed on commit 722cf62 before the change (1,268 tests, 9 skipped). GitHub private vulnerability reporting was switched on the same day and GitHub reports it as enabled. Where entries above say the repository is still private, that was true when they were written.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)
