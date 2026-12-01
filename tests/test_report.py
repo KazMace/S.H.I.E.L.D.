@@ -2768,6 +2768,22 @@ class KillReportTests(ReportTestCase):
                       "only for Docker containers", "sharing another container's network"):  # fmt: skip
             self.assertIn(words, report.KILL_SENTENCE)
 
+    def test_an_unreadable_kill_record_is_not_called_not_triggered(self) -> None:
+        # SHD-292: the file does not record whether the kill switch was set off, so the kill
+        # section must not say "not triggered", and it must not name a container "none".
+        for junk in ("oops", ["a"], 7):
+            with self.subTest(kill=junk):
+                body = section(render_html(watch_results(kill=junk), "watch.json"), "Kill switch")
+                self.assertIn("<dt>Triggered by</dt><dd>not recorded</dd>", body)
+                self.assertNotIn("not triggered", body)
+                self.assertIn("<dt>Container</dt><dd>not recorded</dd>", body)
+                self.assertIn("<dt>Container id</dt><dd>not recorded</dd>", body)
+        # A readable record that says it was not set off still says so.
+        armed = watch_results(kill={"mode": "alarm", "container": "box", "triggered": False,
+                                      "trigger": None, "outcome": None, "attempts": []})
+        self.assertIn("<dt>Triggered by</dt><dd>not triggered</dd>",
+                      section(render_html(armed, "watch.json"), "Kill switch"))
+
     def test_by_hand_says_so(self) -> None:
         page = render_html(killed_results(by="hand"))
         self.assertEqual(kill_line(page), "The kill switch stopped the sandbox 2.5 seconds after "

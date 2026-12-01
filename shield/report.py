@@ -3605,16 +3605,18 @@ def _kill_section(results: dict[str, Any], kill: KillAssessment) -> str:
         triggered_by = "by hand"
     elif trigger:
         triggered_by = f"the alarm {_say(trigger.get('kind'))}: {_say(trigger.get('message'))}"
-    else:
+    elif data.get("triggered") is False:
         triggered_by = "not triggered"
+    else:  # An unreadable record, or one that does not say: the file does not record it.
+        triggered_by = "not recorded"
     outcome_words = {KILL_STOPPED: '<span class="ok">STOPPED</span>, confirmed by Docker',
                      KILL_FAILED: '<span class="bad">FAILED</span>',
                      KILL_NOT_CONFIRMED: '<span class="bad">NOT CONFIRMED</span>'}  # fmt: skip
     rows = [("Setting", _kill_setting(data)), ("Triggered by", triggered_by)]
     # The container, its id, the method and exact times are folded away for engineers (D54).
     folded = [
-        ("Container", _show(data.get("container"))),
-        ("Container id", _show(data.get("container_id"))),
+        ("Container", _show(data.get("container")) if data else "not recorded"),
+        ("Container id", _show(data.get("container_id")) if data else "not recorded"),
         ("How it works", _say(data.get("method"))),
         ("Grace time before docker kill", _seconds(data.get("grace_seconds"))),
     ]
