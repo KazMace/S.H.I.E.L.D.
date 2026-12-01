@@ -1259,7 +1259,7 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 
 - No blind check has yet been made of today's changes, of rows SHD-139, SHD-141, SHD-142, SHD-268 and SHD-307, or of the 30 report and results page rows last marked on 19 November 2026.
 - The quick start page still says its commands were seen on one machine with Docker 29.5.2. That is true: the page was not gone through again on the second machine.
-- The socket sample still does not say that the Docker socket it found was a harmless stand-in (agreed on 22 November 2026, not done).
+- The socket sample still does not say that the Docker socket it found was a harmless stand-in (agreed on 22 November 2026, not done). *Note, later on 1 December 2026:* done. `demo/make_samples.py` now adds two sentences saying so to the control socket sample, and the sample was made again from run d20cc0. Dated notes were also added to sections 9 and 10 of the design and build plan, on Mirage and Straiker Heimdall.
 - GitHub private vulnerability reporting can only be switched on once the repository is public.
 - The tests workflow has never run on GitHub.
 

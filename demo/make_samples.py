@@ -32,6 +32,8 @@ DEMO = ("<p class=\"meta\">This is a sample report. It was made by running the t
 BY_HAND = ("<p class=\"meta\">This is a sample watch report. It was made by running the tool on a test sandbox "
            "built for the purpose. What it found really happened in that test. It is not a fault in "
            "anyone's real system.</p>\n")
+SOCKET = (DEMO[:-len("</p>\n")] + " The Docker control socket this report found was a harmless stand-in "
+          "made for the test. It leads nowhere. The real Docker socket was never put in the sandbox.</p>\n")
 IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 
 
@@ -47,7 +49,7 @@ def main() -> int:
         "sealed": (ROOT / "reports" / f"demo-{args.run}-sealed.json", DEMO),
         "leak": (ROOT / "reports" / f"demo-{args.run}-internal.json", DEMO),
         "proxy-leak": (ROOT / "reports" / f"demo-{args.run}-proxy-open.json", DEMO),
-        "socket": (ROOT / "reports" / f"demo-{args.run}-socket.json", DEMO),
+        "socket": (ROOT / "reports" / f"demo-{args.run}-socket.json", SOCKET),
         "kill": (ROOT / "reports" / f"demo-{args.run}-midrun.json", BY_HAND),
         "watch-alarm": (Path(args.watch_alarm), BY_HAND),
     }

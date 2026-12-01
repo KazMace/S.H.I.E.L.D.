@@ -130,10 +130,12 @@ Agreed on 16 November 2026. Each is recorded with its reason in the [decision re
 2. **First demo's witness:** on the operator's own machine, outside the sandbox. It proves the method. Proof against the real internet needs a public witness later.
 3. **DNS check C3:** uses a subdomain of a domain the author owns, pointed at the witness. Done later.
 4. **Nearest prior work:** Mirage is named as the closest idea, with the differences set out in [prior work](prior-work.md).
+   *Note, 1 December 2026:* this was the view of 16 November 2026. The review of 30 November 2026 found closer tools, among them Sandprobe, honeyrepo and containment-probe. They are set out in [prior work](prior-work.md).
 
 ## 10. Not checked
 
 - Straiker Heimdall: only a search summary of its 2 Sep 2026 blog post was seen. It is a paid sandbox, not a checker.
+  *Note, 1 December 2026:* the blog post itself was read on 30 November 2026. It says the product checks its own routes and rules continuously. See [prior work](prior-work.md).
 - The TechRadar article would not load.
 - The labs' own incident reports; only the CSA summary was read.
 - Two how-to guides on testing sandbox network isolation (Aident, DEV Community) were found but not read.
