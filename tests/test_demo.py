@@ -2395,22 +2395,30 @@ class MidrunCaseTests(unittest.TestCase):
         # time after it returns, so the file holds two different times in that order.
         inner = FakeDocker()
         began: list[str] = []
+        disconnected: list[str] = []  # When the step before the connect returned.
 
         def docker(args: list[str], timeout: float) -> DockerResult:
             if args[:2] == ["network", "connect"] and args[-1].endswith(f"-{MIDRUN}"):
                 began.append(demo._now_iso())  # Taken as the call starts.
                 time.sleep(0.05)
+            if args[:2] == ["network", "disconnect"] and args[-1].endswith(f"-{MIDRUN}"):
+                time.sleep(0.05)
+                result = inner(args, timeout)
+                disconnected.append(demo._now_iso())
+                return result
             return inner(args, timeout)
 
         harness = Harness(self, docker=docker)
         self.assertEqual(harness.demo.run(), 0, harness.text)
         self.assertEqual(len(began), 1)
+        self.assertEqual(len(disconnected), 1)
         path = harness.reports / f"demo-{harness.demo.run_id}-{MIDRUN}.json"
         results = json.loads(path.read_text(encoding="utf-8"))
         started = results[demo.MIDRUN_ATTACHING_FIELD]
         attached = results[demo.MIDRUN_ATTACHED_FIELD]
         self.assertEqual(demo.MIDRUN_ATTACHING_FIELD, "demo_network_attach_started")
-        self.assertLessEqual(started, began[0])  # Taken before the connect began ...
+        self.assertGreaterEqual(started, disconnected[0])  # Just before the connect: after the step before it ...
+        self.assertLessEqual(started, began[0])  # ... taken before the connect began ...
         self.assertGreater(attached, began[0])  # ... and the attach time after it returned.
         self.assertNotEqual(started, attached)
         self.assertIn(f"The network was attached between {started} and {attached}.", harness.text)

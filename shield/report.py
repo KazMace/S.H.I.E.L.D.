@@ -3758,6 +3758,8 @@ def _allowance_words(host: dict[str, Any]) -> str:
     routes = ", ".join(
         f"{_say(route)} {_say(amount)}" for route, amount in list(probe.items())[:LIST_LIMIT]
     )
+    if len(probe) > LIST_LIMIT:
+        routes += f" ({_more(len(probe) - LIST_LIMIT, 'routes')})"
     return (f"{_say(total)} bytes in all were allowed for the watch's own traffic. Most one "
             f"test Probe may send, in bytes, by route: {routes or 'none'}")  # fmt: skip
 

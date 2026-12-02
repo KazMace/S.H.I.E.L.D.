@@ -2093,6 +2093,33 @@ class BindEverywhereTests(unittest.TestCase):
             witness._bind_everywhere(0, "tcp", bind, lambda s: s.number, lambda s: setattr(s, "closed", True))
         self.assertEqual([s.closed for s in made], [True])
 
+    def test_any_number_of_addresses_every_socket_of_a_failed_try_is_closed(self) -> None:
+        # From 2 to 12 addresses, with the last one failing: every socket already open in that
+        # try is closed, whether the failure is a held number (tried again) or an interrupt.
+        for count in range(2, 13):
+            addresses = tuple(f"10.0.0.{n}" for n in range(1, count + 1))
+            with self.subTest(count=count, failure="held"):
+                result, made, _asked = self.run_bind(addresses, 0, refuse=lambda h, n: (
+                    errno.EADDRINUSE if h == addresses[-1] and n == 40001 else None))  # fmt: skip
+                self.assertEqual([(s.host, s.closed) for s in made if s.number == 40001],
+                                 [(h, True) for h in addresses[:-1]])  # fmt: skip
+                self.assertEqual(len(result), count)
+            with self.subTest(count=count, failure="interrupt"):
+                witness = self.witness_for(*addresses)
+                opened: list[Any] = []
+
+                def bind(host: str, number: int) -> Any:
+                    if host == addresses[-1]:
+                        raise KeyboardInterrupt
+                    sock = self.Socket(host, 41000)
+                    opened.append(sock)
+                    return sock
+
+                with self.assertRaises(KeyboardInterrupt):
+                    witness._bind_everywhere(0, "tcp", bind, lambda s: s.number,
+                                             lambda s: setattr(s, "closed", True))  # fmt: skip
+                self.assertEqual([s.closed for s in opened], [True] * (count - 1))
+
     def test_the_message_names_the_route_the_addresses_and_says_to_set_the_port(self) -> None:
         for route in ("http", "https", "tcp", "udp", "dns"):
             with self.subTest(route=route):
