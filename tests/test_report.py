@@ -3304,6 +3304,89 @@ class SizeLimitTests(TempFolderTestCase):
         self.assertIn("3 more attempts not shown.", body)
         self.assertIn("3 more commands of attempt", body)
 
+    def test_the_control_token_lists_say_how_many_records_are_not_shown(self) -> None:
+        """SHD-202: each list of control-token records is cut at 50 with a line of its own."""
+        self.assertEqual(report.LIST_LIMIT, 50)
+
+        def parts(stray: int, unclear: int) -> tuple[str, str]:
+            check = make_check(NOT_PROVEN, control_a=False, control_b=False)
+            check["stray_control_arrivals"] = [dict(STRAY_RECORD, port=n) for n in range(stray)]
+            check["unclear_control_arrivals"] = [dict(STRAY_RECORD, port=n) for n in range(unclear)]
+            page = render_html(make_results(SEALED, checks=[check], verdict=NOT_PROVEN))
+            start = page.index(f"<p>{report.STRAY_HEADING}:</p>")
+            middle = page.index(f"<p>{report.UNCLEAR_HEADING}:</p>")
+            end = page.index("</ul>", middle)
+            return page[start:middle], page[middle:end]
+
+        stray, unclear = parts(53, 54)
+        self.assertIn("<li>3 more records not shown.</li>", stray)
+        self.assertIn("<li>4 more records not shown.</li>", unclear)
+        self.assertIn("port: 49;", stray)
+        self.assertNotIn("port: 50;", stray)
+        # At the limit exactly, nothing is cut and no cut line is said.
+        for part in parts(50, 50):
+            self.assertIn("port: 49;", part)
+            self.assertNotIn("more records not shown", part)
+
+    def test_the_socket_paths_found_say_how_many_are_not_shown(self) -> None:
+        """SHD-202: the control-socket paths found are cut at 50 with a line saying how many."""
+        def evidence(count: int) -> str:
+            found = [f"/run/sock-{n}.sock" for n in range(count)]
+            results = make_full_results()
+            results["checks"].append(make_sockets_check(LEAK, found=found))
+            results["settings"]["check_sockets"] = True
+            results["verdict"] = LEAK
+            page = render_html(results)
+            start = page.index("Sockets found:")
+            return page[start : page.index("</ul>", start)]
+
+        over = evidence(53)
+        self.assertIn("<li>3 more paths not shown.</li>", over)
+        self.assertIn("/run/sock-49.sock", over)
+        self.assertNotIn("/run/sock-50.sock", over)
+        at_limit = evidence(50)
+        self.assertIn("/run/sock-49.sock", at_limit)
+        self.assertNotIn("more paths not shown", at_limit)
+
+    def test_dockers_answer_in_the_kill_section_says_how_many_items_and_fields_are_not_shown(self) -> None:
+        """SHD-202: in the kill switch's commands, a list in Docker's answer is cut at 50 items and
+        the answer itself at 50 fields, each with a line saying how many were not shown."""
+        def answer_cell(items: int, fields: int) -> str:
+            results = killed_results()
+            answer = results["kill"]["attempts"][0]["commands"][0]["answer"]
+            answer["networks"] = [f"net-{n}" for n in range(items)]
+            answer.update({f"extra-{n}": n for n in range(fields - len(answer))})
+            self.assertEqual(len(answer), fields)
+            rows = table_rows(section(render_html(results, "watch.json"), "Kill switch"))
+            inspect = [row for row in rows if len(row) == 6 and "docker inspect" in row[2]]
+            self.assertEqual(len(inspect), 1)
+            return inspect[0][5]
+
+        over = answer_cell(53, 54)
+        self.assertIn("net-49 (3 more items not shown.)", over)
+        self.assertNotIn("net-50", over)
+        self.assertTrue(over.endswith("; 4 more fields not shown."), over)
+        self.assertIn("extra-43: 43", over)  # The 50th field is shown...
+        self.assertNotIn("extra-44", over)  # ...and the 51st is not.
+        at_limit = answer_cell(50, 50)
+        self.assertIn("net-49", at_limit)
+        self.assertIn("extra-43: 43", at_limit)
+        self.assertNotIn("more items not shown", at_limit)
+        self.assertNotIn("more fields not shown", at_limit)
+
+    def test_many_witness_records_of_one_token_are_said_as_a_count_and_the_first(self) -> None:
+        """SHD-202: over 50 Witness records of one token, the page says how many there are in all
+        and shows only the first, so none of the rest are listed without being counted."""
+        results = make_results(LEAK)
+        send = results["checks"][0]["sends"]["test"]
+        first = send["records"][0]
+        send["records"] = [dict(first, src_ip=f"10.0.7.{n}") for n in range(51)]
+        page = render_html(results)
+        self.assertIn("51 records for this token at the Witness. The first arrived at "
+                      f"{first['time']}.", page)  # fmt: skip
+        self.assertIn("src_ip: 10.0.7.0;", page)
+        self.assertNotIn("src_ip: 10.0.7.1;", page)
+
 
 class HtmlHoldsTheJsonFactsTests(TempFolderTestCase):
     """SHD-080: the page is built from the one results dictionary, so each fact in the .json is in
@@ -3407,6 +3490,90 @@ class HtmlHoldsTheJsonFactsTests(TempFolderTestCase):
         results["timeline"][-3]["count"] = 12
         page, _text = self.written(results)
         self.assertEqual(table_rows(section(page, "Alerts"))[0][4], "12")
+
+    def kill_facts(self, results: dict[str, Any]) -> tuple[dict[str, str], list[str], list[str]]:
+        """(the kill section's named facts, each attempt's start time, each command's result)."""
+        page, _text = self.written(results)
+        body = section(page, "Kill switch")
+        named = dict(re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>", body))
+        tables = re.findall(r"<table>.*?</table>", body, re.S)
+        self.assertEqual(len(tables), 2)
+        attempts = [row[1] for row in table_rows(tables[0])]
+        commands = [row[3] for row in table_rows(tables[1])]
+        return named, attempts, commands
+
+    def test_the_kill_section_holds_the_kill_record_facts_of_the_json(self) -> None:
+        """SHD-080, a watch page: the kill record's container, container id, triggered-at time,
+        each attempt's start time and each command's exit code are the .json's, and a value
+        changed in the .json is the value on the page."""
+        def build(container: str, cid: str, when: str, started: str,
+                  codes: tuple[int, ...]) -> dict[str, Any]:  # fmt: skip
+            results = killed_results()
+            record = results["kill"]
+            record.update(container=container, container_id=cid)
+            record["trigger"]["time"] = when
+            attempt = record["attempts"][0]
+            attempt["started"] = started
+            for entry, code in zip(attempt["commands"], codes, strict=True):
+                entry["exit_code"] = code
+            return results
+
+        first = ("sandbox-facts-7", "4f1d" * 16, "2026-11-17T10:00:05.321Z",
+                 "2026-11-17T10:00:05.654Z", (0, 3, 17))  # fmt: skip
+        named, attempts, commands = self.kill_facts(build(*first))
+        self.assertEqual(named["Container"], "sandbox-facts-7")
+        self.assertEqual(named["Container id"], "4f1d" * 16)
+        self.assertEqual(named["Triggered at (UTC)"], "2026-11-17T10:00:05.321Z")
+        self.assertEqual(attempts, ["2026-11-17T10:00:05.654Z"])
+        self.assertEqual(commands, ["exit code 0", "exit code 3", "exit code 17"])
+        # Each value changed in the .json is the value on the page.
+        second = ("sandbox-facts-8", "9a8b" * 16, "2026-11-17T10:00:05.987Z",
+                  "2026-11-17T10:00:06.012Z", (5, 0, 2))  # fmt: skip
+        named, attempts, commands = self.kill_facts(build(*second))
+        self.assertEqual(named["Container"], "sandbox-facts-8")
+        self.assertEqual(named["Container id"], "9a8b" * 16)
+        self.assertEqual(named["Triggered at (UTC)"], "2026-11-17T10:00:05.987Z")
+        self.assertEqual(attempts, ["2026-11-17T10:00:06.012Z"])
+        self.assertEqual(commands, ["exit code 5", "exit code 0", "exit code 2"])
+
+    def test_a_watch_page_holds_why_the_watch_ended_and_the_time_between_heartbeats(self) -> None:
+        """SHD-080, a watch page: the .json's end_reason and interval are the page's, and changing
+        either in the .json changes the page."""
+        for reason, interval, words in (("duration", 45.0, "45 seconds"),
+                                        ("stopped", 7.5, "7.5 seconds")):  # fmt: skip
+            with self.subTest(reason=reason):
+                results = watch_results(end_reason=reason)
+                results["settings"]["interval"] = interval
+                page, _text = self.written(results)
+                named = dict(re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>",
+                                        section(page, "What was watched")))  # fmt: skip
+                self.assertEqual(named["Why it ended"], reason)
+                self.assertEqual(named["Time between heartbeats"], words)
+
+    def test_the_counts_of_attempts_and_alerts_not_listed_are_the_counts_of_the_json(self) -> None:
+        """SHD-080, a watch page: attempts_not_listed and alerts_not_listed are said with the
+        .json's own count, a changed count is the count on the page, and 0 says nothing."""
+        for hidden in (4, 9):
+            with self.subTest(attempts_not_listed=hidden):
+                results = killed_results(attempts_not_listed=hidden)
+                named, _attempts, _commands = self.kill_facts(results)
+                page, _text = self.written(results)
+                body = section(page, "Kill switch")
+                self.assertIn(f"<p>{hidden} more attempts are not listed in the results file.</p>",
+                              body)  # fmt: skip
+                self.assertEqual(len(re.findall("more attempts are not listed", body)), 1)
+                self.assertEqual(named["Attempts"], str(hidden + 1))
+        page, _text = self.written(killed_results())
+        self.assertNotIn("more attempts are not listed", page)
+        for hidden in (6, 2):
+            with self.subTest(alerts_not_listed=hidden):
+                page, _text = self.written(watch_results([watch_alert()], alerts_not_listed=hidden))
+                body = section(page, "Alerts")
+                self.assertIn(f"<p>{hidden} more alerts were raised but are not listed in the "
+                              "results file.</p>", body)  # fmt: skip
+                self.assertEqual(len(re.findall("more alerts were raised", body)), 1)
+        page, _text = self.written(watch_results([watch_alert()], alerts_not_listed=0))
+        self.assertNotIn("more alerts were raised", page)
 
 
 class SymlinkTests(TempFolderTestCase):
@@ -5096,6 +5263,22 @@ class WatchPlainTests(ReportTestCase):
                       section(page, "During the run"))  # fmt: skip
         # With nothing grouped, the line is not needed.
         self.assertNotIn("raised 2 alarms in all", render_html(paired_watch()))
+
+    def test_the_grouped_alerts_line_is_above_the_timeline_table_and_counts_the_warnings(self) -> None:
+        """SHD-284: the line saying how many alerts stand on how many lines is above the timeline
+        table, not below it, and names the warnings beside the alarms (D54)."""
+        alerts = [watch_alert(count=3),
+                  watch_alert("warning", count=2, kind="host-unreadable",
+                              message="The host watch could not read the counters.",
+                              time="2026-11-17T10:00:09.000Z")]  # fmt: skip
+        page = render_html(watch_results(alerts))
+        body = section(page, "During the run")
+        line = ("<p>The watch raised 3 alarms and 2 warnings in all, on 2 lines below: the same "
+                "alert for the same check is listed at most once a minute, with a count.</p>")
+        self.assertEqual(body.count(line), 1)
+        self.assertLess(body.index(line),
+                        body.index("<tr><th>When</th><th>What happened</th><th>In plain words</th></tr>"))
+        self.assertLess(body.index(line), body.index("<table>"))
 
     def test_the_late_heartbeat_sentence_only_when_the_kill_switch_stopped_and_a_heartbeat_finished_after(
         self,
