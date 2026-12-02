@@ -124,6 +124,12 @@ OLDER_ATTACH_WORDS = (
     "before the demonstration recorded it, an older format, do not, so whether the alarm came "
     "in time after attaching cannot be shown."
 )
+# Point 3, for a recorded start of the attaching that run_demo.attach_start_usable refuses.
+ATTACH_START_WORDS = (
+    "the time the attaching of the network started is not recorded as a readable time at or "
+    f"before the time it was attached, and no more than {demo.DOCKER_NETWORK_SECONDS:g} s before "
+    "it (the longest docker network connect is allowed to take)"
+)
 # The Witness ports a case file's settings name. All the files of one run name the same ones.
 WITNESS_PORTS = ("http_port", "https_port", "tcp_ports", "udp_port", "dns_port")
 # The settings the Controller's plan of checks is made from. For points 1 and 2 they must be the
@@ -673,19 +679,27 @@ def judge_alarm(data: dict[str, Any], events: list[dict[str, Any]]) -> tuple[boo
     if demo.MIDRUN_ATTACHED_FIELD not in data:
         return False, "the file does not record when the network was attached", None
     attached = data[demo.MIDRUN_ATTACHED_FIELD]
+    # The time the attaching started, if the file records one. A file from before that field has
+    # none, and is judged by the attach time alone, as before.
+    attaching = data.get(demo.MIDRUN_ATTACHING_FIELD) if attached is not None else None
     if attached is not None:
         moment = _moment_of(attached)
         if moment is None or moment.tzinfo is None:  # As the watch writes times: with a zone.
             return False, "the time the network was attached is not recorded as a readable time", None
+        if attaching is not None:
+            started = _moment_of(attaching)
+            if not demo.attach_start_usable(moment, started):  # The demonstration's own rule.
+                return False, ATTACH_START_WORDS, None
         gates = [e for e in events if e.get("kind") == "gate"]
-        after_gate = _seconds(gates[0].get("time"), attached) if gates else None
+        first = attaching if attaching is not None else attached
+        after_gate = _seconds(gates[0].get("time"), first) if gates else None
         if after_gate is None or after_gate <= 0:
             return False, "the network was not attached after the gate", None
         since_start = _seconds(data.get("started"), attached)
         to_finish = _seconds(attached, data.get("finished"))
         if since_start is None or to_finish is None or since_start < 0 or to_finish < 0:
             return False, "the time the network was attached is not within the watch's start and finish", None
-    outcome = demo.midrun_outcome(events, attached)
+    outcome = demo.midrun_outcome(events, attached, attaching)
     return outcome.met, outcome.problem, outcome.seconds
 
 
@@ -1008,6 +1022,11 @@ def midrun_point(source: Source) -> Point:
     attached = source.data.get(demo.MIDRUN_ATTACHED_FIELD)
     attached_text = ("not recorded" if not recorded else "recorded as never attached"
                      if attached is None else say(attached))  # fmt: skip
+    # The start of the attaching, if the file records one that differs, so the window allowed
+    # for the alarm is shown. Shown as recorded, even when it is refused (see judge_alarm).
+    attaching = source.data.get(demo.MIDRUN_ATTACHING_FIELD) if attached is not None else None
+    if attaching is not None and attaching != attached:
+        attached_text = f"between {say(attaching)} and {say(attached)}"
     body = [
         cells("Gate before the run", f"{say(gate.get('verdict'))}, passed: {yes_no(gate.get('passed'))}"),
         cells("Network attached, as the demonstration recorded it", attached_text),

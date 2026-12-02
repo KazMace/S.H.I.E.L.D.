@@ -1040,6 +1040,28 @@ class ByHandTests(KillTestCase):
         self.assertEqual(len(record["attempts"]), 1)
         self.assertFalse(any("Trying again" in line for line in lines))
 
+    def test_by_hand_a_replaced_container_is_said_to_be_replaced_not_still_running(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.removed_on_stop = True
+        docker.replacement = True
+        code, record, lines = self.by_hand(docker)
+        self.assertEqual(code, 1)  # Failed: exit code 1 by hand.
+        self.assertEqual(record["outcome"], FAILED)
+        self.assertIn("Result: KILL FAILED. The container that was stopped is gone, but a new "
+                      "container named box is running. The kill switch does not touch it, "
+                      "because it is not the container it stopped.", lines)  # fmt: skip
+        self.assertNotIn("Result: KILL FAILED. Docker says the container is still running.", lines)
+        for call in docker.calls:
+            self.assertNotIn("d" * 64, call)  # The new container is never touched.
+
+    def test_by_hand_a_container_still_running_keeps_the_old_sentence(self) -> None:
+        docker = FakeDocker(self.clock)
+        docker.stop_works = docker.kill_works = False
+        code, _record, lines = self.by_hand(docker)
+        self.assertEqual(code, 1)  # Failed: exit code 1 by hand.
+        self.assertIn("Result: KILL FAILED. Docker says the container is still running.", lines)
+        self.assertFalse(any("new container" in line for line in lines))
+
     def test_the_grace_time_is_passed_to_docker_stop(self) -> None:
         docker = FakeDocker(self.clock)
         self.by_hand(docker, grace=0)

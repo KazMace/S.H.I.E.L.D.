@@ -1015,6 +1015,10 @@ def run_by_hand(
     if outcome == STOPPED:
         out(f"Result: STOPPED. Docker confirmed it {record['seconds_to_stop']:.1f} seconds after "
             "the kill switch was triggered.")  # fmt: skip
+    elif outcome == FAILED and switch.replaced:
+        out("Result: KILL FAILED. The container that was stopped is gone, but a new container "
+            f"named {container} is running. The kill switch does not touch it, because it is "
+            "not the container it stopped.")  # fmt: skip
     elif outcome == FAILED:
         out("Result: KILL FAILED. Docker says the container is still running.")
     else:

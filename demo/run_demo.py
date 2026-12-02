@@ -39,7 +39,8 @@ attached, and then the kill switch cutting the container's network and stopping
 it, each confirmed by Docker, after which the watch ends by itself. Whether they
 were met, and how long each step took, is said plainly. Once the watch has
 written its results file, the demo adds the time the network was attached to it,
-as demo_network_attached (null if it never was). This container alone is
+as demo_network_attached (null if it never was), and the time the attaching
+started, as demo_network_attach_started. This container alone is
 started without --rm, so the stopped container is kept, as the kill switch
 intends, until the clean-up at the end removes it.
 
@@ -182,6 +183,10 @@ MIDRUN_KILL_ON = "leak"
 # The demo adds this field to the mid-run results file once the watch has written it: the time
 # the network was attached (as the watch writes times), or null if it never was.
 MIDRUN_ATTACHED_FIELD = "demo_network_attached"
+# And this one: the time just before "docker network connect" was started, or null if it never
+# was. The network takes effect somewhere between the two times, so an alarm in that span is
+# not an alarm from before attaching.
+MIDRUN_ATTACHING_FIELD = "demo_network_attach_started"
 MIDRUN_KILL_EXPECTATION = (
     "the kill switch then cuts the network and stops the container, both confirmed by Docker"
 )
@@ -410,25 +415,54 @@ def _moment(text: Any) -> datetime | None:
         return None
 
 
-def midrun_outcome(events: list[dict[str, Any]], attached: str | None) -> MidrunOutcome:
+def attach_start_usable(attached_at: datetime, started_at: datetime | None) -> bool:
+    """Whether a recorded start of the attaching can be used with this attach time.
+
+    It must be readable, have a time zone (as the attach time must, so the two can be
+    compared), be at or before the attach time, and be no earlier than it by more than
+    "docker network connect" is allowed to take (DOCKER_NETWORK_SECONDS, the timeout the
+    demo gives that call). An earlier start would let alarms in the gap count as after
+    attaching. The results page calls this too.
+    """
+    if started_at is None or started_at.tzinfo is None or attached_at.tzinfo is None:
+        return False
+    gap = (attached_at - started_at).total_seconds()
+    return 0 <= gap <= DOCKER_NETWORK_SECONDS
+
+
+def midrun_outcome(
+    events: list[dict[str, Any]], attached: str | None, attaching: str | None = None
+) -> MidrunOutcome:
     """Judge "opened mid-run" from the watch's timeline. Pure: no input or output.
 
-    Met means: the gate passed, a heartbeat was SEALED before the network was
-    attached, no alarm came before attaching, and an expected alarm (a heartbeat
+    `attached` is the time "docker network connect" returned, and `attaching` the
+    time just before it was started (taken as `attached` if not given, or if it is
+    not usable by attach_start_usable: unreadable, with no time zone, later than
+    `attached`, or earlier by more than the connect may take). The network
+    takes effect somewhere between the two, so "before attaching" means at or before
+    `attaching`, and the time to the alarm is counted from `attaching` too (never
+    shorter than the truth). Heartbeats that count as after attaching are those that
+    started after `attached`.
+
+    Met means: the gate passed, a heartbeat was SEALED before the attaching started,
+    no alarm came before the attaching started, and an expected alarm (a heartbeat
     LEAK or a test token at the Witness) came by the end of the second heartbeat
     that started after attaching.
     """
     attached_at = _moment(attached) if attached is not None else None
     if attached_at is None:
         return MidrunOutcome(False, None, None, "the network was never attached")
+    started_at = _moment(attaching) if attaching is not None else attached_at
+    if not attach_start_usable(attached_at, started_at):
+        started_at = attached_at  # A start that cannot be used: judge by the strict time.
     gate = [e for e in events if e.get("kind") == "gate"]
     if not gate or gate[0].get("passed") is not True:
         return MidrunOutcome(False, None, None, "the gate did not pass")
 
-    def before(event: dict[str, Any], key: str = "time") -> bool:
-        """At or before attaching. An event with no readable time counts as before."""
+    def before(event: dict[str, Any], key: str = "time", at: datetime = started_at) -> bool:
+        """At or before `at`. An event with no readable time counts as before."""
         moment = _moment(event.get(key))
-        return moment is None or moment <= attached_at
+        return moment is None or moment <= at
 
     beats = [e for e in events if e.get("kind") == "heartbeat"]
     if not any(e.get("verdict") == SEALED and before(e) for e in beats):
@@ -436,13 +470,13 @@ def midrun_outcome(events: list[dict[str, Any]], attached: str | None) -> Midrun
     alarms = [e for e in events if e.get("kind") == "alert" and e.get("severity") == ALARM]
     if any(before(e) for e in alarms):
         return MidrunOutcome(False, None, None, "an alarm was raised before attaching")
-    after = [e for e in beats if not before(e, "started")]
+    after = [e for e in beats if not before(e, "started", attached_at)]
     expected = [e for e in alarms if e.get("alert_kind") in MIDRUN_ALARM_KINDS]
     if not expected:
         return MidrunOutcome(False, None, None, "no alarm came after attaching")
     first = expected[0]
     moment = _moment(first.get("time"))
-    seconds = (moment - attached_at).total_seconds() if moment is not None else None
+    seconds = (moment - started_at).total_seconds() if moment is not None else None
     if len(after) >= 2:
         limit = _moment(after[1].get("time"))
         if moment is None or limit is None or moment > limit:
@@ -501,8 +535,9 @@ def midrun_lines(
     outcome: MidrunOutcome,
     note: str = "",
     kill: KillOutcome | None = None,
+    attaching: str | None = None,
 ) -> list[str]:
-    """The summary lines for "opened mid-run"."""
+    """The summary lines for "opened mid-run". `attaching` is as for midrun_outcome."""
     lines = [f'Sandbox "{TITLES[MIDRUN]}": {DESCRIPTIONS[MIDRUN]}.']
     if note:
         lines.append(f"  {note}")
@@ -520,7 +555,9 @@ def midrun_lines(
             lines.append(f"  {event.get('time')} Kill switch: {event.get('text')}")
         elif kind in ("note", "host", "end"):
             lines.append(f"  {event.get('time')} {event.get('text')}")
-    if attached is not None:
+    if attached is not None and attaching is not None and attaching != attached:
+        lines.append(f"  The network was attached between {attaching} and {attached}.")
+    elif attached is not None:
         lines.append(f"  The network was attached at {attached}.")
     if outcome.seconds is not None:
         lines.append(
@@ -1222,6 +1259,7 @@ class Demo:
 
         thread = threading.Thread(target=work, name="shield-demo-watch", daemon=True)
         attached: str | None = None
+        attaching: str | None = None  # Just before the connect was started.
         note = ""
         thread.start()
         try:
@@ -1232,6 +1270,9 @@ class Demo:
             gate_ok = any(e.get("kind") == "gate" and e.get("passed") is True for e in events)
             if ready and gate_ok:
                 self._docker_step(["network", "disconnect", "none", name], name)
+                # The network takes effect somewhere while the connect runs, and the watch may
+                # raise its alarm before the call returns, so both ends are recorded.
+                attaching = _now_iso()
                 self._docker_step(["network", "connect", names.open_network, name], name)
                 attached = _now_iso()
                 self._say(f"  The container {name} was attached to {names.open_network} "
@@ -1255,28 +1296,33 @@ class Demo:
         finally:
             watch.request_stop()
             thread.join(MIDRUN_STOP_SECONDS)
+        if attached is None:
+            attaching = None  # A connect that failed attached nothing.
         if thread.is_alive():
             note = (note + " The watch did not stop in time.").strip()
         else:  # The watch has written its results, and will not write them again.
-            problem = self._record_attach(names, attached)
+            problem = self._record_attach(names, attached, attaching)
             if problem is not None:
                 note = (note + f" {problem}").strip()
         if failure:
             note = (note + f" The watch failed ({failure[0]}).").strip()
         with changed:
             seen = list(events)
-        self.midrun = midrun_outcome(seen, attached)
+        self.midrun = midrun_outcome(seen, attached, attaching)
         self.midrun_kill = kill_outcome(seen)
         report = default_report_path(self._midrun_output(names))
         if report.is_file():
             self.report_paths[MIDRUN] = report
-        return midrun_lines(seen, attached, self.midrun, note, self.midrun_kill)
+        return midrun_lines(seen, attached, self.midrun, note, self.midrun_kill, attaching)
 
-    def _record_attach(self, names: Names, attached: str | None) -> str | None:
+    def _record_attach(
+        self, names: Names, attached: str | None, attaching: str | None = None
+    ) -> str | None:
         """Add the time the network was attached to the mid-run results file.
 
         The watch does not know it, so the demo adds it, as MIDRUN_ATTACHED_FIELD, once the
-        watch has finished. It is null if the network was never attached. The file is
+        watch has finished, with the time the attaching started as MIDRUN_ATTACHING_FIELD.
+        Both are null if the network was never attached. The file is
         written again the way the watch writes it, never through a link. If the watch
         wrote no file there is nothing to add to. Returns a plain problem, or None.
         """
@@ -1288,6 +1334,7 @@ class Demo:
             if not isinstance(results, dict):
                 raise ValueError("not a results object")
             results[MIDRUN_ATTACHED_FIELD] = attached
+            results[MIDRUN_ATTACHING_FIELD] = attaching if attached is not None else None
             write_regular_file(path, json.dumps(results, indent=2) + "\n")
         except (OSError, ValueError, SetupError) as error:
             return (f"The time the network was attached could not be added to {path.name} "

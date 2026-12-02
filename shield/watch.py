@@ -224,6 +224,7 @@ DEFAULT_INTERVAL_SECONDS = 60.0
 MIN_INTERVAL_SECONDS = 5.0
 MAX_SECONDS = 365 * 24 * 3600.0
 TICK_SECONDS = 1.0
+SIGNAL_POLL_SECONDS = 0.2  # How often the wait looks for a stop or a kill asked by a signal.
 SILENT_SECONDS = 10.0
 NOT_PROVEN_STREAK = 3
 HOST_UNREADABLE_STREAK = 3  # Readings in a row that could not be read, for an alarm (W6).
@@ -858,7 +859,7 @@ class Watch:
         self._controller_runner = controller_runner
         self._clock = clock
         self._stop_event = threading.Event()
-        self._sleep = sleep or (lambda seconds: self._stop_event.wait(seconds) and None)
+        self._sleep = sleep or self._wait
         self._now = now
         self._docker = docker
         self._alert_runner = alert_runner
@@ -954,8 +955,16 @@ class Watch:
     # The kill switch.
 
     def request_kill(self) -> None:
-        """Ask for the kill switch by hand, at the next step. Safe from a signal handler."""
+        """Ask for the kill switch by hand, at the next step. Safe from a signal handler.
+
+        It sets a plain flag and takes no lock. The wait sees it within
+        SIGNAL_POLL_SECONDS and ends, so the next step makes it.
+        """
         self._kill_by_hand = True
+
+    def _by_hand_due(self) -> bool:
+        """A request by hand the next step would make: only once the container is known (W7)."""
+        return self._kill_by_hand and (self._kill is None or self._kill.pinned)
 
     def _kill_active(self) -> bool:
         return self._kill is not None and self._kill.active
@@ -1062,7 +1071,7 @@ class Watch:
         """A request by hand, and the check or the retry that is due."""
         # By hand only once the container is known by its full id, so nothing is sent by a name
         # Docker could take for another container's id. Until then the request waits (W7).
-        if self._kill_by_hand and (self._kill is None or self._kill.pinned):
+        if self._by_hand_due():
             self._kill_by_hand = False
             self._kill_by_hand_now()
         kill = self._kill
@@ -1125,10 +1134,47 @@ class Watch:
     # Stopping.
 
     def request_stop(self, reason: str = "requested") -> None:
-        """Ask the watch to stop at its next step. Safe from a signal handler or a thread."""
+        """Ask the watch to stop at its next step. Safe from a thread.
+
+        Not from a signal handler: setting the stop event takes a lock, which the
+        main thread may hold at that moment. A handler calls signal_stop instead.
+        """
         if self._stop_reason is None:
             self._stop_reason = reason
         self._stop_event.set()
+
+    def signal_stop(self, reason: str) -> None:
+        """Ask the watch to stop, from a signal handler. It sets a plain value, and takes no lock.
+
+        Python runs a signal handler in the main thread between two steps of
+        whatever that thread is doing. An earlier handler set the stop event
+        while the main thread waited on it. When the signal came while that wait
+        held the event's inner lock, set() waited for the lock in the very
+        thread that held it, and the watch hung: no results, no report and no
+        more kill switch checks (security review finding M1). Now the wait sees
+        the reason within SIGNAL_POLL_SECONDS and sets the event itself.
+        """
+        if self._stop_reason is None:
+            self._stop_reason = reason
+
+    def _stop_seen(self) -> bool:
+        """True once a stop is asked for. A stop asked by a signal sets the event here."""
+        if self._stop_reason is not None and not self._stop_event.is_set():
+            self._stop_event.set()  # Outside the handler, so the lock is free to take.
+        return self._stop_event.is_set()
+
+    def _wait(self, seconds: float) -> None:
+        """The usual wait: up to `seconds`, ended early by a stop or by a kill by hand.
+
+        A stop asked by a thread ends it at once. One asked by a signal, or a
+        kill by hand, ends it within SIGNAL_POLL_SECONDS.
+        """
+        end = time.monotonic() + seconds
+        while not self._stop_seen() and not self._by_hand_due():
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            self._stop_event.wait(min(left, SIGNAL_POLL_SECONDS))
 
     # Tokens.
 
@@ -1988,6 +2034,7 @@ class Watch:
             handle.join(ON_ALERT_SECONDS + 1.0)
 
     def _finish(self) -> int:
+        self._stop_seen()  # A stop asked by a signal still wakes any thread waiting for it.
         self._begin_ending()
         self._kill_settle()
         if self._heartbeat is not None:
@@ -2252,8 +2299,8 @@ def _build_parser() -> _Parser:
         "--kill-on", choices=KILL_MODES, default=KILL_OFF,
         help="the kill switch: off (default); leak, to cut the network of the --container and "
         "stop it on proof of a route out, which includes a control token the host did not "
-        "send, so someone who can read the host's control tokens on their way to the Witness "
-        "can set it off; alarm, to do so on any alarm except an unknown token or an arrival "
+        "send, so someone who can read the host's control tokens on their way to the Witness, "
+        "or the admin channel's replies, can set it off; alarm, to do so on any alarm except an unknown token or an arrival "
         "with no valid token (see --kill-on-unrecognised). After a stop Docker is asked again "
         f"for {HOLD_SECONDS:g} seconds. Needs --container",
     )  # fmt: skip
@@ -2285,11 +2332,12 @@ def _build_parser() -> _Parser:
 def install_signal_handlers(watch: Watch) -> dict[int, Any]:
     """Ctrl+C and SIGTERM stop the watch cleanly; SIGUSR1 is the kill switch by hand.
 
-    Returns the old handlers.
+    Returns the old handlers. Each handler only sets a plain value and takes no
+    lock, so it cannot wait for a lock the main thread holds as the signal comes.
     """
 
     def handler(signum: int, _frame: FrameType | None) -> None:
-        watch.request_stop("signal" if signum == signal.SIGTERM else "interrupted")
+        watch.signal_stop("signal" if signum == signal.SIGTERM else "interrupted")
 
     def by_hand(_signum: int, _frame: FrameType | None) -> None:
         watch.request_kill()

@@ -2784,6 +2784,23 @@ class KillReportTests(ReportTestCase):
         self.assertIn("<dt>Triggered by</dt><dd>not triggered</dd>",
                       section(render_html(armed, "watch.json"), "Kill switch"))
 
+    def test_an_unreadable_kill_record_has_no_setting_of_off_or_on(self) -> None:
+        # SHD-292: a record that cannot be read does not say how the kill switch was set, so the
+        # Setting row says "not recorded", never "off" and never "on", even with a stop in the timeline.
+        for junk in ("oops", ["a"], 7, None, True):
+            with self.subTest(kill=junk):
+                results = killed_results()
+                results["kill"] = junk
+                body = section(render_html(results, "watch.json"), "Kill switch")
+                self.assertIn("<dt>Setting</dt><dd>not recorded</dd>", body)
+                self.assertNotIn("<dt>Setting</dt><dd>off", body)
+                self.assertNotIn("<dt>Setting</dt><dd>on", body)
+        # A readable record still gives its own setting.
+        off = watch_results(kill={"mode": "off", "container": "box", "triggered": False,
+                                  "trigger": None, "outcome": None, "attempts": []})  # fmt: skip
+        self.assertIn("<dt>Setting</dt><dd>off</dd>",
+                      section(render_html(off, "watch.json"), "Kill switch"))  # fmt: skip
+
     def test_by_hand_says_so(self) -> None:
         page = render_html(killed_results(by="hand"))
         self.assertEqual(kill_line(page), "The kill switch stopped the sandbox 2.5 seconds after "
@@ -2930,6 +2947,26 @@ class KillReportTests(ReportTestCase):
                 self.assertIn("NOT CONFIRMED", kill_line(page))
                 self.assertTrue(has_warning(page))
                 self.assertIn("do not show Docker confirming it", page)
+
+    def test_a_replaced_container_is_not_called_running_again(self) -> None:
+        attempt = kill_record("failed")["attempts"][0]
+        attempt["stage2"]["result"] = "confirmed"
+        attempt["recheck"] = {"result": "came back", "time": "2026-11-17T10:00:09.500Z",
+                              "seconds_after_trigger": 4.5, "answer": {"answered": True},
+                              "new_container_id": "d" * 64}  # fmt: skip
+        page = render_html(watch_results(kill=kill_record("failed", attempts=[attempt])))
+        self.assertIn("the container is gone, but a new container with the same name is RUNNING "
+                      f"(id {'d' * 64}); the kill switch does not touch it", page)  # fmt: skip
+        self.assertNotIn("RUNNING AGAIN", page)
+
+    def test_the_same_container_running_again_keeps_the_old_wording(self) -> None:
+        attempt = kill_record("failed")["attempts"][0]
+        attempt["stage2"]["result"] = "confirmed"
+        attempt["recheck"] = {"result": "came back", "time": "2026-11-17T10:00:09.500Z",
+                              "seconds_after_trigger": 4.5, "answer": {"answered": True}}
+        page = render_html(watch_results(kill=kill_record("failed", attempts=[attempt])))
+        self.assertIn("RUNNING AGAIN", page)
+        self.assertNotIn("a new container with the same name", page)
 
     def test_a_failed_kill_with_no_alarm_recorded_still_shows_an_alarm(self) -> None:
         results = watch_results(kill=kill_record("failed"))
@@ -3140,6 +3177,22 @@ class SizeLimitTests(TempFolderTestCase):
                     render_html(build(limit + 1))
                 self.assertIn(str(limit), str(caught.exception))
 
+    def test_the_hazards_inside_the_gate_count_against_the_hazard_limit(self) -> None:
+        """SHD-201: a watch whose gate has 1001 hazards is refused, with no page and exit 3."""
+        self.assertEqual(report.MAX_HAZARDS, 1000)
+
+        def gate_with(count: int) -> dict[str, Any]:
+            return watch_results(gate=make_results(SEALED, hazards=[{}] * count))
+
+        self.assertTrue(render_html(gate_with(1000)).startswith("<!doctype html>"))
+        with self.assertRaises(report.ReportRefused) as caught:
+            render_html(gate_with(1001))
+        self.assertIn("1001 hazards", str(caught.exception))
+        self.assertIn("1000", str(caught.exception))
+        path = self.results_file(gate_with(1001), "watch.json")
+        self.assert_refused([str(path)], "1001 hazards")
+        self.assertFalse((self.tmp / "watch.html").exists())
+
     def test_a_page_past_the_page_limit_is_refused(self) -> None:
         with self.assertRaises(report.ReportRefused):
             report._page("x" * (report.PAGE_LIMIT + 1), "T")
@@ -3179,6 +3232,23 @@ class SizeLimitTests(TempFolderTestCase):
         page = render_html(make_results(SEALED, notices=notices))
         self.assertIn("30 more notices not shown.", section(page, "Notices"))
         self.assertNotIn("notice 50<", section(page, "Notices"))
+
+    def test_the_summary_box_says_how_many_notices_are_not_shown(self) -> None:
+        """SHD-202: the box beside the result says the cut too, for a run and for a watch's gate."""
+        self.assertEqual(report.NOTICE_LIMIT, 50)
+        notices = [f"notice {number}" for number in range(50 + 30)]
+        run = make_results(SEALED, notices=notices)
+        watch = watch_results(gate=make_results(SEALED, notices=notices))
+        for name, results in {"run": run, "watch": watch}.items():
+            with self.subTest(page=name):
+                box = plain_box(render_html(results))
+                self.assertIn("30 more notices not shown.", box)
+                self.assertIn("notice 49", box)
+                self.assertNotIn("notice 50", box)
+        # At the limit exactly, nothing is cut and no cut line is said.
+        box = plain_box(render_html(make_results(SEALED, notices=notices[:50])))
+        self.assertIn("notice 49", box)
+        self.assertNotIn("more notices not shown", box)
 
     def test_a_heartbeat_line_counts_every_check_not_only_the_first_20(self) -> None:
         results = watch_results()
@@ -3314,6 +3384,29 @@ class HtmlHoldsTheJsonFactsTests(TempFolderTestCase):
         page, _text = self.written(results)
         self.assertEqual(banner_word(page), "LEAK FOUND")
         self.assertEqual(row_of(page, results["checks"][0])[3], LEAK)
+
+    def test_the_alerts_table_of_a_watch_page_holds_each_alert_of_the_json_with_its_count(self) -> None:
+        """SHD-080, a watch page: each alert's time, kind, message and Count in the alerts table."""
+        alerts = [watch_alert(count=7, message="First alert message."),
+                  watch_alert("warning", count=3, kind="host-unreadable", message="Second alert message.",
+                              time="2026-11-17T10:00:09.000Z")]  # fmt: skip
+        results = watch_results(alerts)
+        page, _text = self.written(results)
+        table = section(page, "Alerts")
+        self.assertIn("<th>Count</th>", table)
+        rows = table_rows(table)
+        self.assertEqual(len(rows), len(alerts))
+        for row, alert in zip(rows, alerts):
+            with self.subTest(alert=alert["message"]):
+                self.assertEqual(row[0], alert["time"])
+                self.assertEqual(row[2], alert["kind"])
+                self.assertEqual(row[3], alert["message"])
+                self.assertEqual(row[4], str(alert["count"]))
+        # A count changed in the .json is the count on the page.
+        results["alerts"][0]["count"] = 12
+        results["timeline"][-3]["count"] = 12
+        page, _text = self.written(results)
+        self.assertEqual(table_rows(section(page, "Alerts"))[0][4], "12")
 
 
 class SymlinkTests(TempFolderTestCase):
@@ -3484,6 +3577,29 @@ class WrongTypeTests(TempFolderTestCase):
                 page = render_html(results)
                 self.assertEqual(banner_word(page), "ALARM RAISED")
                 self.assertIn("severity this report does not recognise", page)
+
+    def test_an_unknown_severity_is_shown_as_the_word_alarm_in_the_table_and_on_the_timeline(self) -> None:
+        """SHD-204: the word shown for a severity this report does not know is Alarm, in the
+        alerts table row and on the timeline line, never Warning."""
+        for severity in ("catastrophe", ["alarm"], ["warning"], {"a": 1}, None, 7, "Warning"):
+            with self.subTest(severity=severity):
+                results = watch_results([watch_alert()])
+                results["alerts"][0]["severity"] = severity
+                results["timeline"][-2]["severity"] = severity
+                page = render_html(results)
+                (alert_row,) = table_rows(section(page, "Alerts"))
+                self.assertEqual(alert_row[1], "Alarm")
+                self.assertIn('<span class="bad">Alarm</span>', section(page, "Alerts"))
+                timeline = section(page, "During the run")
+                lines = [row for row in table_rows(timeline) if row[2].startswith(watch_alert()["message"])]
+                self.assertEqual(len(lines), 2, lines)  # The plain table and the exact times.
+                for line in lines:
+                    self.assertEqual(line[1], "Alarm")
+                self.assertNotIn("Warning", report.page_text(timeline + section(page, "Alerts")))
+        # A known warning is still shown as Warning, in both places.
+        page = render_html(watch_results([watch_alert("warning")]))
+        self.assertEqual(table_rows(section(page, "Alerts"))[0][1], "Warning")
+        self.assertIn('<span class="warn">Warning</span>', section(page, "During the run"))
 
     def test_the_command_line_writes_a_page_for_a_wrong_typed_severity(self) -> None:
         results = watch_results([watch_alert()])
@@ -4931,6 +5047,30 @@ class WatchPlainTests(ReportTestCase):
         del older["alerts_not_listed"]
         self.assertNotIn("From the check:", render_html(older))
 
+    def test_lines_are_not_matched_when_severity_kind_or_message_differ_or_the_timeline_is_shorter(self) -> None:
+        """SHD-284: each pair must have the same severity, kind and message, and the two lists
+        must be of one length. The first pair still matches in each case, so a loose pairing
+        would name its line."""
+        def other_severity(results: dict[str, Any]) -> None:
+            results["alerts"][1]["severity"] = "warning"
+
+        def other_kind(results: dict[str, Any]) -> None:
+            results["alerts"][1]["kind"] = "test-token"
+
+        def other_message(results: dict[str, Any]) -> None:
+            results["alerts"][1]["message"] = "Another message."
+
+        def timeline_line_missing(results: dict[str, Any]) -> None:
+            last = max(i for i, e in enumerate(results["timeline"]) if e["kind"] == "alert")
+            del results["timeline"][last]
+
+        self.assertIn("From the check:", section(render_html(paired_watch()), "During the run"))
+        for change in (other_severity, other_kind, other_message, timeline_line_missing):
+            with self.subTest(case=change.__name__):
+                results = paired_watch()
+                change(results)
+                self.assertNotIn("From the check:", section(render_html(results), "During the run"))
+
     def test_the_box_counts_distinct_ways_out_and_lines(self) -> None:
         results = paired_watch()
         results["alerts"].append(watch_alert(kind="test-token", count=14, folded=14,
@@ -5198,6 +5338,21 @@ class FixRoundTests(ReportTestCase):
         self.assertNotIn("Test messages", box)
         self.assertNotIn("<h2>Ways out found during the watch</h2>", page)
         self.assertNotIn("Ways out found during the watch", report.page_text(page))
+
+    def test_a_socket_named_only_by_an_alert_is_not_listed_as_a_way_test_messages_got_out(self) -> None:
+        """SHD-284: the alerts list is the only place the control socket is named here (the
+        heartbeat's own checks do not list it), and it is still said as a socket."""
+        results = socket_watch()
+        beat = [e for e in results["timeline"] if e["kind"] == "heartbeat"][1]
+        beat["checks"] = [{"id": "c1", "label": "C1 web", "verdict": SEALED, "reason": "R."}]
+        ways = report.watch_ways(results)
+        self.assertEqual([socket for _short, _line, socket in ways], [True])
+        page = render_html(results)
+        box = plain_box(page)
+        self.assertNotIn("Test messages", box)
+        self.assertNotIn("test message from inside the sandbox reached", box)
+        self.assertIn("A control socket could be seen from inside the sandbox.", box)
+        self.assertNotIn("<h2>Ways out found during the watch</h2>", page)
 
     # T4
     def test_the_host_line_says_only_what_was_shown(self) -> None:

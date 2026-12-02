@@ -1333,6 +1333,45 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 
 *Note, later on 1 December 2026:* after the last five tests the whole suite was run again, every test module side by side on the same machine: 1,321 tests, 0 failures, 6 skipped, each module exit code 0. Run this way it took about seven and a half minutes; run as one job it took about sixteen.
 
+*Note, 2 December 2026:* four of the open issues above are closed in the entry of 2 December 2026 below: the attach time in the demonstration, the wording for a replaced container, the `--kill-on` help text, and the HTTPS test for SHD-237. Tests for the seven partly rows in Reports and Results page were added the same day.
+
+## 2 December 2026: stop signals that could hang the Witness and the watch, the open issues of 1 December, and a security review
+
+**Date:** 2 December 2026
+
+**Step:** After step 10. The open issues of the entry of 1 December 2026, a fault found in the whole-suite runs of that evening, and the findings of a security review of the changes. Asked for by Kaiser Mace.
+
+**What was done:** AI helpers did the building, each given one part by the main session; a separate AI helper that wrote none of the code did the security review.
+
+- Witness stop fault. In two whole-suite runs on 1 December a Witness started from the command line did not stop within 15 seconds of SIGTERM or SIGINT. The cause was in the Witness, not the test. The signal handler set a `threading.Event` that the main thread was waiting on. Python runs a signal handler in the main thread, between two steps of what that thread is doing. When the signal came while the wait held the Event's inner lock, the handler waited for a lock its own thread held, and the Witness never stopped. With 32 processes side by side, 26 of 1,280 starts hung, and every stack dump showed the main thread at that place. Now the handler only sets a plain flag and takes no lock (`_StopSignals` in `shield/witness.py`), and the main thread looks at the flag every 0.25 seconds. A stop is therefore seen within 0.25 seconds, where before it was at once.
+- The watch had the same fault (security review finding M1, medium). Its Ctrl+C and SIGTERM handler set the stop event the main loop waits on. A signal at the wrong moment would have hung the watch: no results file, no report and no more kill switch checks. It was proven in the real watch code by a test that calls the real handler at each step of the real wait; the old code hung at the fourth step. Now the handler sets a plain value (`Watch.signal_stop`), and the wait (`Watch._wait`) sees it within 0.2 seconds and sets the event itself. Two timings changed: a stop asked by a signal ends the wait within about 0.2 seconds, where before it was at once; a kill by hand (SIGUSR1) ends the wait within about 0.2 seconds, where before it waited for the next one-second tick. No exit code, alert or output text changed. The SIGUSR1 handler did not have the fault.
+- The demonstration's attach time (open issue of 1 December). `demo/run_demo.py` now also records the time just before `docker network connect` starts, as `demo_network_attach_started`, and judges "an alarm was raised before attaching" against that start. The results page uses the recorded start in the same way. See the note of this date under decision D53.
+- The security review found that the start was accepted however long before the attach time it was (finding L1, low: in the reviewer's test a start 24 seconds early turned a fail into a pass), and that a start with no time zone raised an error (L2, low). Both are fixed: one shared rule, `attach_start_usable`, accepts a start only from 0 to 30 seconds before the attach time (30 seconds is the longest `docker network connect` is allowed to take), the page gives "not met" for any other start and shows both times when they differ, and a start with no time zone is not used and raises nothing.
+- A replaced container (open issue of 1 December). A kill by hand now says "KILL FAILED. The container that was stopped is gone, but a new container named X is running. The kill switch does not touch it, because it is not the container it stopped." The report's last look says the container is gone, that a new container with the same name is RUNNING, and gives its id. The case of the same container still running keeps the old words. Exit codes are unchanged.
+- The `--kill-on` help text now names the admin channel's replies (open issue of 1 December; row SHD-308).
+- Tests for the parts of eight rows that the blind checks of 1 December said no test protected: SHD-080, SHD-201, SHD-202, SHD-204, SHD-268, SHD-284 and SHD-292, and SHD-237 over HTTPS. No code needed changing for these.
+- Proof list: rows SHD-315 to SHD-320 added for the changes above, unmarked until a blind check.
+
+**How it was checked:**
+
+- Witness: the new test `CommandLineTests.test_a_stop_signal_at_any_step_of_the_wait_still_stops_it` calls the stop handler at each of 150 steps of the wait. With the old code put back it failed four times out of four. With the fix, 96 of 96 side-by-side copies of the command-line tests passed and 1,280 starts gave no hang.
+- Watch: three new tests in `SignalWaitTests`. With the old handler and wait put back all three failed. Then 192 real watches, 32 at a time, were each sent SIGTERM or SIGINT at a different moment; none hung and each wrote its results file. That run cannot by itself show the fault is gone, because a real signal almost never lands in the moment the lock is held; the step-by-step test is the proof.
+- Demonstration and results page: seven new tests for the 30-second limit, the shown start and the start with no time zone; five planted faults, each caught. Pages built for the twelve runs kept in `reports/` were the same byte for byte before and after, since none of those files records a start.
+- The eight rows: eleven new tests; nineteen faults planted in a copy of the repository, each caught.
+- Security review of the changes to `shield/` and `demo/`: no high finding, one medium (M1) and three low (L1 to L3). M1, L1 and L2 are fixed as above. The fixes for M1, L1 and L2 have not been reviewed a second time.
+- Whole suite on the final tree, every module side by side: 1,350 tests, 0 failures, 6 skipped, each module exit code 0.
+
+**Result:** The Witness and the watch can no longer hang on a stop signal at any step the tests reach. The four open issues of 1 December named above are closed.
+
+**Open issues:**
+
+- None of the tests added today had been blind-checked when this entry was written. Rows SHD-315 to SHD-320 are unmarked, and the rows marked partly keep that mark until a blind check.
+- Security review finding L3 (low, not fixed): SIGHUP, or a SIGTERM that arrives before the handlers are installed, ends a Witness started from the command line without its clean stop. The reviewer found nothing is lost.
+- No real demonstration run has recorded `demo_network_attach_started` yet, so the "between X and Y" line on the results page has been seen only in tests.
+- `AdminLimitTests.test_the_16th_admin_connection_is_handled_and_the_17th_is_closed` failed once when six full copies of the Witness tests ran at the same time, and passed in every other run. Not looked into.
+- An older blind-check note on SHD-268 says "imports no network module" holds only for the script's own imports. The row's wording is unchanged.
+- The stop-signal fixes were checked on Python 3.12 only.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)

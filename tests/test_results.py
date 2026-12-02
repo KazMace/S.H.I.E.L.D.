@@ -16,7 +16,7 @@ import os
 import re
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable
@@ -402,6 +402,29 @@ class PageTests(PageTestCase):
         rows = {r[0]: r[1] for r in table_rows(page) if len(r) == 2}
         self.assertEqual(rows["Network attached, as the demonstration recorded it"], "recorded as never attached")
 
+    def test_the_recorded_start_of_the_attaching_is_shown_when_it_differs(self) -> None:
+        row = "Network attached, as the demonstration recorded it"
+        field = demo.MIDRUN_ATTACHING_FIELD
+        _code, page = self.page_for(mutate=lambda f: f["midrun"].update({field: stamp(50.5)}))
+        rows = {r[0]: r[1] for r in table_rows(page) if len(r) == 2}
+        self.assertEqual(rows[row], f"between {stamp(50.5)} and {ATTACHED}")
+        # Escaped like every other value from a file, even one the page refuses to judge by.
+        _code, page = self.page_for(mutate=lambda f: f["midrun"].update({field: "<b>soon</b>"}))
+        self.assertIn("between &lt;b&gt;soon&lt;/b&gt; and", page)
+        self.assertNotIn("<b>soon</b>", page)
+
+    def test_a_start_equal_to_the_attach_time_or_none_leaves_the_page_as_for_an_older_file(self) -> None:
+        # The fixture is an older file: it has no start field. Its page is the same, byte for byte,
+        # as with a recorded null start or a start equal to the attach time.
+        field = demo.MIDRUN_ATTACHING_FIELD
+        _code, older = self.page_for()
+        rows = {r[0]: r[1] for r in table_rows(older) if len(r) == 2}
+        self.assertEqual(rows["Network attached, as the demonstration recorded it"], ATTACHED)
+        for value in (None, ATTACHED):
+            with self.subTest(value=value):
+                _code, page = self.page_for(mutate=lambda f: f["midrun"].update({field: value}))
+                self.assertEqual(page, older)
+
     def test_the_page_says_it_cannot_tell_the_two_proxy_files_apart(self) -> None:
         _code, page = self.page_for()
         observations = page[page.index("<h2>Observations</h2>"):page.index("<h2>What this does not show</h2>")]
@@ -544,7 +567,67 @@ class ReuseTests(unittest.TestCase):
         real = demo.midrun_outcome
         with mock.patch.object(demo, "midrun_outcome", side_effect=real) as outcome:
             self.assertEqual(rp.judge_alarm(data, data["timeline"]), (True, None, 0.5))
-        outcome.assert_called_once_with(data["timeline"], ATTACHED)
+        outcome.assert_called_once_with(data["timeline"], ATTACHED, None)
+
+    def test_the_alarm_decision_uses_the_recorded_start_of_the_attaching(self) -> None:
+        # The network takes effect while "docker network connect" runs. The demonstration records
+        # when the connect started as well as when it returned, and the page judges as it does.
+        field = demo.MIDRUN_ATTACHING_FIELD
+        timeline = make_midrun()["timeline"]
+        alarm = next(e for e in timeline if e.get("severity") == "alarm")
+        gate = next(e for e in timeline if e.get("kind") == "gate")
+        # An attach that returned just after the alarm: not met by the attach time alone.
+        late = (demo._moment(alarm["time"]) + timedelta(milliseconds=50)).isoformat()
+        data = make_midrun()
+        data[demo.MIDRUN_ATTACHED_FIELD] = late
+        self.assertEqual(rp.judge_alarm(data, data["timeline"])[:2],
+                         (False, "an alarm was raised before attaching"))  # fmt: skip
+        # With the start recorded before the alarm, it is met, as in the demonstration.
+        data[field] = ATTACHED
+        outcome = demo.midrun_outcome(data["timeline"], late, ATTACHED)
+        self.assertTrue(outcome.met)
+        self.assertEqual(rp.judge_alarm(data, data["timeline"]), (True, None, outcome.seconds))
+        # A start the page cannot rely on is refused, not used.
+        words = ("the time the attaching of the network started is not recorded as a readable time "
+                 "at or before the time it was attached, and no more than 30 s before it (the longest "
+                 "docker network connect is allowed to take)")  # fmt: skip
+        self.assertEqual(words, rp.ATTACH_START_WORDS)
+        after = (demo._moment(late) + timedelta(seconds=1)).isoformat()
+        for bad in ("soon", 5, "2026-11-16T10:00:50.900", after):
+            with self.subTest(bad=bad):
+                data[field] = bad
+                self.assertEqual(rp.judge_alarm(data, data["timeline"]), (False, words, None))
+        # A start at or before the gate is not after the gate.
+        data[field] = gate["time"]
+        self.assertEqual(rp.judge_alarm(data, data["timeline"]),
+                         (False, "the network was not attached after the gate", None))  # fmt: skip
+
+    def attach_late(self, start: str) -> dict[str, Any]:
+        """The fixture with the connect returning at 81.0 s, after the alarm (51.4 s), and the
+        recorded start of the attaching at `start`."""
+        data = make_midrun()
+        data["finished"] = stamp(90)
+        data[demo.MIDRUN_ATTACHED_FIELD] = stamp(81.0)
+        data[demo.MIDRUN_ATTACHING_FIELD] = start
+        return data
+
+    def test_a_recorded_start_as_early_as_the_connect_may_take_is_used(self) -> None:
+        # DOCKER_NETWORK_SECONDS is the timeout the demonstration gives "docker network connect".
+        self.assertEqual(demo.DOCKER_NETWORK_SECONDS, 30.0)
+        data = self.attach_late(stamp(51.0))  # Exactly 30 s before the attach time.
+        outcome = demo.midrun_outcome(data["timeline"], stamp(81.0), stamp(51.0))
+        self.assertTrue(outcome.met, outcome.problem)
+        self.assertEqual(rp.judge_alarm(data, data["timeline"]), (True, None, outcome.seconds))
+
+    def test_a_recorded_start_earlier_than_the_connect_may_take_is_refused(self) -> None:
+        # The reviewer's case: an early start turned a fail into a pass. More than 30 s is refused.
+        for start in (stamp(50.999), stamp(40.0), stamp(31.0)):
+            with self.subTest(start=start):
+                data = self.attach_late(start)
+                self.assertEqual(rp.judge_alarm(data, data["timeline"]), (False, rp.ATTACH_START_WORDS, None))
+                self.assertFalse(rp.judge_midrun(data).met)
+                # The demonstration's own rule judges it by the attach time alone: not met either.
+                self.assertFalse(demo.midrun_outcome(data["timeline"], stamp(81.0), start).met)
 
     def test_an_alarm_just_before_the_attach_is_not_met_as_in_the_demo(self) -> None:
         # Before the attach time was recorded, the page used the last clean heartbeat (50.4 s) in
@@ -1784,6 +1867,17 @@ class PagePublishesNothingTests(PageTestCase):
                         __import__(module), attribute)()))  # fmt: skip
                     with self.assertRaises(OSError):
                         self.run_page()
+
+    def test_the_page_says_it_is_published_with_the_repository(self) -> None:
+        """Publication is the owner's decision; he said yes on 22 November 2026, and the page
+        says so in its status line, and nowhere that it is not published."""
+        code, page = self.page_for()
+        self.assertEqual(code, 0)
+        status = re.search(r'<p class="status">(.*?)</p>', page, re.S)
+        assert status, "no status line"
+        text = " ".join(re.sub(r"<[^>]+>", " ", status.group(1)).split())
+        self.assertTrue(text.endswith("It is published with the repository."), text)
+        self.assertNotIn("not published", " ".join(page.split()))
 
 
 # ---------------------------------------------------------------------------

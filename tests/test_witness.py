@@ -2029,6 +2029,23 @@ def send_tls(port: int, data: bytes) -> bytes:
     return bytes(reply)
 
 
+def send_tls_then_reply(port: int, parts: list[bytes], pause: float = 0.0) -> tuple[bytes, float]:
+    """As send_then_reply, over TLS: send each part, `pause` apart, without closing; return the
+    reply and how long it took from the end of the handshake."""
+    reply = bytearray()
+    with socket.create_connection((HOST, port), timeout=5) as raw:
+        with tls_client_context().wrap_socket(raw) as conn:
+            started = time.monotonic()
+            for index, part in enumerate(parts):
+                if index:
+                    time.sleep(pause)
+                conn.sendall(part)
+            with contextlib.suppress(OSError):
+                while chunk := conn.recv(4096):
+                    reply += chunk
+    return bytes(reply), time.monotonic() - started
+
+
 @unittest.skipUnless(openssl_works(), OPENSSL_SKIP)
 class HttpsTests(WitnessTestCase):
     @classmethod
@@ -2065,6 +2082,58 @@ class HttpsTests(WitnessTestCase):
         self.assertTrue(wait_until(lambda: len(witness.records) == 2))
         for record in witness.records:
             self.assertEqual((record["token"], record["tokens"]), (MADE_UP, [MADE_UP, GOOD_TOKEN]))
+
+    def test_over_tls_headers_that_come_soon_after_the_request_line_are_waited_for_and_read(self) -> None:
+        """SHD-237 on the HTTPS route."""
+        witness = self.https_witness()
+        port = witness.https_port
+        assert port is not None
+        line = f"GET /t/{MADE_UP} HTTP/1.1\r\n".encode()
+        pause = witness_module.HTTP_QUIET_SECONDS / 2  # Within the quiet limit.
+        reply, _ = send_tls_then_reply(port, [line, f"X-Real: {GOOD_TOKEN}\r\n\r\n".encode()], pause=pause)
+        self.assertEqual(reply, witness_module.HTTP_204)
+        self.assertTrue(wait_until(lambda: len(witness.records) == 1))
+        self.assertEqual(witness.records[0]["route"], "https")
+        self.assertEqual(witness.records[0]["tokens"], [MADE_UP, GOOD_TOKEN])
+
+    def test_over_tls_a_body_of_stated_length_is_waited_for_and_read(self) -> None:
+        """SHD-237 on the HTTPS route."""
+        witness = self.https_witness()
+        port = witness.https_port
+        assert port is not None
+        body = f"x={GOOD_TOKEN}".encode()
+        head = f"POST /t/{MADE_UP} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        pause = witness_module.HTTP_QUIET_SECONDS / 2  # Within the quiet limit.
+        reply, _ = send_tls_then_reply(port, [head, body], pause=pause)
+        self.assertEqual(reply, witness_module.HTTP_204)
+        self.assertTrue(wait_until(lambda: len(witness.records) == 1))
+        self.assertEqual(witness.records[0]["route"], "https")
+        self.assertEqual(witness.records[0]["tokens"], [MADE_UP, GOOD_TOKEN])
+        self.assertEqual(witness.records[0]["bytes"], len(head) + len(body))
+
+    def test_over_tls_a_request_that_is_whole_is_answered_at_once(self) -> None:
+        """SHD-237 on the HTTPS route: with the quiet and total limits made long, only seeing that
+        the headers (and a body of stated length) are all in can end the read at once."""
+        witness = self.https_witness()
+        port = witness.https_port
+        assert port is not None
+        body = f"x={GOOD_TOKEN}"
+        cases = {
+            "headers only": http_payload(GOOD_TOKEN),
+            "headers and body": (f"POST /t/{MADE_UP} HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n"
+                                 f"{body}").encode(),  # fmt: skip
+        }
+        with mock.patch.object(witness_module, "HTTP_QUIET_SECONDS", 3.0), \
+                mock.patch.object(witness_module, "HTTP_MORE_SECONDS", 4.0):  # fmt: skip
+            for name, request in cases.items():
+                with self.subTest(case=name):
+                    before = len(witness.records)
+                    reply, took = send_tls_then_reply(port, [request])
+                    self.assertEqual(reply, witness_module.HTTP_204)
+                    self.assertLess(took, 1.0)
+                    self.assertTrue(wait_until(lambda: len(witness.records) > before))
+                    self.assertEqual(witness.records[before]["route"], "https")
+                    self.assertIn(GOOD_TOKEN, witness.records[before]["tokens"])
 
     def test_over_tls_the_token_still_counts_only_in_the_request_line_path(self) -> None:
         witness = self.https_witness()
@@ -2362,6 +2431,42 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(process.returncode, 0, err)
                 self.assertEqual(out.splitlines()[-1], "S.H.I.E.L.D Witness stopped.")
                 self.assertNotIn("Traceback", err)
+
+    def test_a_stop_signal_at_any_step_of_the_wait_still_stops_it(self) -> None:
+        # A signal handler runs in the main thread between two steps of whatever that thread is
+        # doing. Here a trace hook plays the signal: it calls the stop handler at line 1 of the
+        # wait, then (in a fresh run) at line 2, and so on, through several turns of the wait
+        # loop. The handler once set a threading.Event while the wait held that Event's lock, and
+        # the Witness hung for ever. Each run is in its own thread so a hang shows as a failure.
+        def run_once(step: int) -> tuple[bool, bool]:
+            stop_signals = witness_module._StopSignals()
+            seen = [0]
+            fired = [False]
+
+            def hook(frame: Any, event: str, arg: Any) -> Any:
+                if event == "line":
+                    seen[0] += 1
+                    if seen[0] == step and not fired[0]:
+                        fired[0] = True
+                        stop_signals.request(signal.SIGTERM, None)
+                return hook
+
+            def wait() -> None:
+                sys.settrace(hook)
+                try:
+                    stop_signals.wait(0)
+                finally:
+                    sys.settrace(None)
+
+            thread = threading.Thread(target=wait, daemon=True)
+            thread.start()
+            thread.join(5)
+            return fired[0], not thread.is_alive()
+
+        for step in range(1, 151):
+            fired, stopped = run_once(step)
+            self.assertTrue(fired, f"the wait ended before line {step}")
+            self.assertTrue(stopped, f"a stop asked for at line {step} of the wait was never seen")
 
     def test_a_busy_port_from_the_command_line_exits_1_with_a_message(self) -> None:
         for flag, kind in (("--http-port", socket.SOCK_STREAM), ("--udp-port", socket.SOCK_DGRAM)):

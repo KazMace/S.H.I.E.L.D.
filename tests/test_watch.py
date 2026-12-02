@@ -3142,11 +3142,12 @@ class KillReviewTests(KillWatchTestCase):
 
     def test_the_help_says_who_can_set_off_the_leak_level(self) -> None:
         # D56. The leak level acts on a control token the host did not send, so someone who can
-        # read the host's control tokens can set it off; the help says so.
+        # read the host's control tokens, or the admin channel's replies, can set it off; the
+        # help says so.
         text = " ".join(watch_module._build_parser().format_help().split())
         self.assertIn("which includes a control token the host did not send, so someone who can "
-                      "read the host's control tokens on their way to the Witness can set it off",
-                      text)  # fmt: skip
+                      "read the host's control tokens on their way to the Witness, or the admin "
+                      "channel's replies, can set it off", text)  # fmt: skip
         self.assertIn("except for an alarm raised while the gate runs", text)
         doc = " ".join((watch_module.__doc__ or "").split())
         self.assertIn("Someone who can only send to the Witness's ports cannot set that level off",
@@ -3999,6 +4000,114 @@ class GateInterruptTests(WatchTestCase):
         self.assertLess(self.admin.calls, 40)  # About 14: one a tick, and two more.
         assert watch.results is not None
         self.assertEqual(watch.results["end_reason"], "interrupted")
+
+
+class SignalWaitTests(WatchTestCase):
+    """A signal at any moment of the watch's wait is seen, and never hangs the watch.
+
+    Python runs a signal handler in the main thread between two steps of
+    whatever that thread is doing. The handler for Ctrl+C and SIGTERM once set
+    the threading.Event the main loop waited on. When the signal came while
+    that wait held the Event's inner lock, set() waited for the lock in the
+    very thread that held it, and the watch hung: no results, no report and no
+    more kill switch checks (security review finding M1).
+    """
+
+    def plain_watch(self) -> Watch:
+        """A watch with the real wait: no fake clock and no fake sleep. It is never run."""
+        config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"])
+        settings = WatchSettings(interval=10.0, output=self.tmp / "watch.json",
+                                 alerts_file=self.tmp / "alerts.jsonl")  # fmt: skip
+        return Watch(config, settings, self.admin, secret=SECRET, docker=FakeDocker(),
+                     out=self.lines.append, watch_id="0123456789ab")  # fmt: skip
+
+    def handler_for(self, watch: Watch, number: int) -> Callable[[int, Any], None]:
+        """The handler the watch sets up for this signal, as main() sets it up."""
+        previous = install_signal_handlers(watch)
+        try:
+            return signal.getsignal(number)  # type: ignore[return-value]
+        finally:
+            restore_signal_handlers(previous)
+
+    def signal_at_step(self, number: int, step: int) -> tuple[Watch, bool, bool]:
+        # A trace hook plays the signal: it calls the real handler at line `step` of the real
+        # wait the main loop does. The wait is far longer than the test, so it can end only by
+        # seeing the signal. It runs in its own thread so a hang shows as a failure.
+        watch = self.plain_watch()
+        handler = self.handler_for(watch, number)
+        seen = [0]
+        fired = [False]
+
+        def hook(frame: Any, event: str, arg: Any) -> Any:
+            if event == "line":
+                seen[0] += 1
+                if seen[0] == step and not fired[0]:
+                    fired[0] = True
+                    handler(number, None)
+            return hook
+
+        def wait() -> None:
+            sys.settrace(hook)
+            try:
+                watch._sleep(600.0)
+            finally:
+                sys.settrace(None)
+
+        thread = threading.Thread(target=wait, daemon=True)
+        thread.start()
+        thread.join(5)
+        return watch, fired[0], not thread.is_alive()
+
+    def test_a_stop_signal_at_any_step_of_the_wait_still_stops_it(self) -> None:
+        # Each step in a fresh run, through several turns of the wait's look for a signal. The
+        # look is made more often here so the steps come quickly; the code is the same.
+        with mock.patch.object(watch_module, "SIGNAL_POLL_SECONDS", 0.01, create=True):
+            for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted")):
+                for step in range(1, 151):
+                    watch, fired, ended = self.signal_at_step(number, step)
+                    where = f"{reason}, line {step} of the wait"
+                    self.assertTrue(fired, f"the wait ended before the signal ({where})")
+                    self.assertTrue(ended, f"a stop asked for at {where} was never seen")
+                    self.assertEqual(watch._stop_reason, reason)
+                    # Other threads that wait for the stop are woken too.
+                    self.assertTrue(watch._stop_event.is_set(), where)
+
+    def test_a_kill_by_hand_at_any_step_of_the_wait_is_seen_and_kept(self) -> None:
+        # SIGUSR1 only sets a plain flag, so it never could hang the wait. It must still end
+        # the wait, so the kill switch acts within a moment, and the request must be kept for
+        # the next step to make. It is not a stop.
+        with mock.patch.object(watch_module, "SIGNAL_POLL_SECONDS", 0.01, create=True):
+            for step in range(1, 151):
+                watch, fired, ended = self.signal_at_step(signal.SIGUSR1, step)
+                self.assertTrue(fired, f"the wait ended before the signal (line {step})")
+                self.assertTrue(ended, f"a kill by hand asked for at line {step} was never seen")
+                self.assertTrue(watch._kill_by_hand, f"line {step}")
+                self.assertIsNone(watch._stop_reason, f"line {step}")
+                self.assertFalse(watch._stop_event.is_set(), f"line {step}")
+
+    def test_a_real_signal_ends_the_wait_within_a_moment(self) -> None:
+        # Real signals to this process, sent from another thread while the main thread waits.
+        # The wait looks for one every SIGNAL_POLL_SECONDS (a quarter of a second at most).
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
+            with self.subTest(signal=signal.Signals(number).name):
+                watch = self.plain_watch()
+                previous = install_signal_handlers(watch)
+                try:
+                    sent: list[float] = []
+
+                    def send(which: int = number) -> None:
+                        sent.append(time.monotonic())
+                        os.kill(os.getpid(), which)
+
+                    timer = threading.Timer(0.2, send)
+                    timer.start()
+                    watch._sleep(30.0)
+                    ended = time.monotonic()
+                    timer.join()
+                finally:
+                    restore_signal_handlers(previous)
+                self.assertEqual(len(sent), 1)
+                self.assertLess(ended - sent[0], 1.0)
 
 
 # ---------------------------------------------------------------------------

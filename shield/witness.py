@@ -1729,6 +1729,34 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _StopSignals:
+    """SIGINT and SIGTERM ask a Witness started from the command line to stop.
+
+    The handler only sets a plain flag and takes no lock. Python runs a signal
+    handler in the main thread between two steps of whatever that thread is
+    doing. An earlier version set a threading.Event here while the main thread
+    waited on the same Event. When the signal came while that wait held the
+    Event's inner lock, set() waited for the lock in the very thread that held
+    it, and the Witness never stopped. A stop sent just after start-up hit
+    this now and then, under load.
+    """
+
+    def __init__(self) -> None:
+        self.requested = False
+
+    def install(self) -> None:
+        signal.signal(signal.SIGINT, self.request)
+        signal.signal(signal.SIGTERM, self.request)
+
+    def request(self, _signum: int, _frame: FrameType | None) -> None:
+        self.requested = True
+
+    def wait(self, poll_seconds: float = POLL_SECONDS) -> None:
+        """Return once a stop is asked for: at most `poll_seconds` after it."""
+        while not self.requested:
+            time.sleep(poll_seconds)  # A signal runs the handler, then the sleep goes on.
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
@@ -1754,13 +1782,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"S.H.I.E.L.D Witness: bad setting: {error}", file=sys.stderr)
         return 2
 
-    stop_requested = threading.Event()
-
-    def request_stop(_signum: int, _frame: FrameType | None) -> None:
-        stop_requested.set()
-
-    signal.signal(signal.SIGINT, request_stop)
-    signal.signal(signal.SIGTERM, request_stop)
+    stop_signals = _StopSignals()
+    stop_signals.install()
 
     try:
         witness.start()
@@ -1791,8 +1814,7 @@ def main(argv: list[str] | None = None) -> int:
                 "Notice: the S.H.I.E.L.D Witness admin API is reachable from other machines.",
                 flush=True,
             )
-        while not stop_requested.wait(0.5):
-            pass
+        stop_signals.wait()
     finally:
         witness.stop()
     print("S.H.I.E.L.D Witness stopped.", flush=True)

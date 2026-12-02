@@ -2166,6 +2166,60 @@ class MidrunOutcomeTests(unittest.TestCase):
         events = timeline(GATE, CLEAN, alarm("30"), alarm("38"))
         self.assertFalse(midrun_outcome(events, ATTACHED).met)
 
+    def test_an_alarm_while_the_connect_runs_is_not_before_attaching(self) -> None:
+        # The connect started at :28 and returned at :30. The network took effect in between.
+        attaching = "2026-11-17T10:00:28.000Z"
+        during = timeline(GATE, CLEAN, alarm("29", "test-token"))
+        outcome = midrun_outcome(during, ATTACHED, attaching)
+        self.assertTrue(outcome.met, outcome.problem)
+        self.assertEqual(outcome.seconds, 1.0)  # Counted from the start of the connect.
+        # Before the connect started, or in the same moment, it still counts as before.
+        for seconds in ("27", "28"):
+            with self.subTest(seconds=seconds):
+                early = timeline(GATE, CLEAN, alarm(seconds, "untokened"), alarm("29", "test-token"))
+                outcome = midrun_outcome(early, ATTACHED, attaching)
+                self.assertFalse(outcome.met)
+                self.assertEqual(outcome.problem, "an alarm was raised before attaching")
+        # A clean heartbeat must have come before the connect started.
+        late_clean = timeline(GATE, beat("29", "20"), alarm("31", "test-token"))
+        self.assertEqual(midrun_outcome(late_clean, ATTACHED, attaching).problem,
+                         "no clean heartbeat came before attaching")  # fmt: skip
+        lines = "\n".join(midrun_lines(during, ATTACHED, midrun_outcome(during, ATTACHED, attaching),
+                                       attaching=attaching))  # fmt: skip
+        self.assertIn(f"The network was attached between {attaching} and {ATTACHED}.", lines)
+
+    def test_a_start_no_earlier_than_the_connect_may_take_is_used(self) -> None:
+        # The connect returned at :59. The start may be up to DOCKER_NETWORK_SECONDS (the timeout
+        # the demo gives "docker network connect") before it; an alarm at :40 then counts as after.
+        self.assertEqual(demo.DOCKER_NETWORK_SECONDS, 30.0)
+        attached = "2026-11-17T10:00:59.000Z"
+        events = timeline(GATE, CLEAN, alarm("40", "test-token"))
+        outcome = midrun_outcome(events, attached, "2026-11-17T10:00:29.000Z")  # Exactly 30 s.
+        self.assertTrue(outcome.met, outcome.problem)
+        self.assertEqual(outcome.seconds, 11.0)
+
+    def test_a_start_earlier_than_the_connect_may_take_is_not_used(self) -> None:
+        # 30.001 s before the attach time: refused, so the alarm is judged by the attach time alone.
+        attached = "2026-11-17T10:00:59.000Z"
+        events = timeline(GATE, CLEAN, alarm("40", "test-token"))
+        for start in ("2026-11-17T10:00:28.999Z", "2026-11-17T10:00:05.000Z"):
+            with self.subTest(start=start):
+                outcome = midrun_outcome(events, attached, start)
+                self.assertFalse(outcome.met)
+                self.assertEqual(outcome.problem, "an alarm was raised before attaching")
+                self.assertEqual(outcome, midrun_outcome(events, attached))
+
+    def test_a_start_with_no_time_zone_is_not_used_and_raises_nothing(self) -> None:
+        # A start that cannot be compared with the attach time is unusable, like an unreadable
+        # one: judged by the attach time alone (the stricter time), not by the start.
+        attaching = "2026-11-17T10:00:28.000"  # No zone.
+        during = timeline(GATE, CLEAN, alarm("29", "test-token"))
+        outcome = midrun_outcome(during, ATTACHED, attaching)
+        self.assertFalse(outcome.met)
+        self.assertEqual(outcome.problem, "an alarm was raised before attaching")
+        self.assertEqual(outcome, midrun_outcome(during, ATTACHED))
+        self.assertFalse(demo.attach_start_usable(demo._moment(ATTACHED), demo._moment(attaching)))
+
     def test_the_lines_state_the_expectation_and_the_time(self) -> None:
         events = timeline(GATE, CLEAN, alarm("38"))
         lines = midrun_lines(events, ATTACHED, midrun_outcome(events, ATTACHED))
@@ -2270,7 +2324,49 @@ class MidrunCaseTests(unittest.TestCase):
         harness = Harness(self, docker=docker)
         self.assertEqual(harness.demo.run(), 1)
         path = harness.reports / f"demo-{harness.demo.run_id}-{MIDRUN}.json"
-        self.assertIsNone(json.loads(path.read_text(encoding="utf-8"))[demo.MIDRUN_ATTACHED_FIELD])
+        never = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIsNone(never[demo.MIDRUN_ATTACHED_FIELD])
+        self.assertIsNone(never[demo.MIDRUN_ATTACHING_FIELD])
+
+    def test_an_alarm_raised_before_the_connect_returns_is_not_before_attaching(self) -> None:
+        # The network takes effect while "docker network connect" runs, and the watch raises
+        # its alarm before the call returns (as can happen on a busy machine). That is not an
+        # alarm from before attaching.
+        alarmed = threading.Event()
+
+        class QuickWatch(FakeWatch):
+            def alarm(self, kind: str) -> None:
+                super().alarm(kind)
+                alarmed.set()
+
+        inner = FakeDocker()
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            result = inner(args, timeout)
+            if args[:2] == ["network", "connect"] and args[-1].endswith(f"-{MIDRUN}"):
+                harness.attached.set()  # The network is up before the call returns ...
+                self.assertTrue(alarmed.wait(5.0))  # ... and the alarm comes ...
+                time.sleep(0.005)  # ... a few milliseconds before the call returns.
+            return result
+
+        harness = Harness(
+            self,
+            docker=docker,
+            watch_factory=lambda config, settings, observer, out: QuickWatch(
+                harness.attached, "leak", settings, observer, out
+            ),
+        )
+        self.assertEqual(harness.demo.run(), 0, harness.text)
+        self.assertIsNotNone(harness.demo.midrun)
+        assert harness.demo.midrun is not None
+        self.assertTrue(harness.demo.midrun.met, harness.demo.midrun.problem)
+        seconds = harness.demo.midrun.seconds
+        self.assertTrue(seconds is not None and seconds >= 0, seconds)
+        self.assertRegex(harness.text, r"The network was attached between \S+ and \S+\.")
+        path = harness.reports / f"demo-{harness.demo.run_id}-{MIDRUN}.json"
+        results = json.loads(path.read_text(encoding="utf-8"))
+        self.assertLessEqual(results[demo.MIDRUN_ATTACHING_FIELD],
+                             results[demo.MIDRUN_ATTACHED_FIELD])  # fmt: skip
 
     def test_the_attach_time_is_never_written_through_a_symbolic_link(self) -> None:
         # Something puts a link where the watch's results file was, after the watch has finished.

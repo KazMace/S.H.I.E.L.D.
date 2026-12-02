@@ -3483,6 +3483,11 @@ def _stage_words(stage: Any, by_hand: bool) -> str:
     if not isinstance(result, str) or not result:
         return NOT_RECORDED
     word = KILL_STAGE_WORDS.get(result, escape(result))
+    new_id = data.get("new_container_id")
+    if result == "came back" and isinstance(new_id, str) and new_id:
+        # The stopped container is gone and a new one has its name (D60): not "running again".
+        word = ("the container is gone, but a new container with the same name is RUNNING (id "
+                f"{_say(new_id)}); the kill switch does not touch it")  # fmt: skip
     style = "ok" if result in ("confirmed", "stayed stopped") else (
         "bad" if result in ("failed", "came back", "not confirmed") else ""
     )
