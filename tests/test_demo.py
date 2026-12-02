@@ -1972,9 +1972,14 @@ class ForwardProxyTests(unittest.TestCase):
     def ask(self, port: int, data: bytes, half_close: bool = False) -> bytes:
         reply = bytearray()
         with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
-            conn.sendall(data)
-            if half_close:
-                conn.shutdown(socket.SHUT_WR)
+            try:
+                conn.sendall(data)
+                if half_close:
+                    conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                # The proxy stops reading at its cap and closes, with a reset if bytes were left
+                # unread, perhaps before these calls. What it passed on is checked by the caller.
+                pass
             try:
                 while chunk := conn.recv(65536):
                     reply += chunk
@@ -2404,6 +2409,30 @@ class MidrunCaseTests(unittest.TestCase):
                                        attaching=earlier))  # fmt: skip
         self.assertIn(f"The network was attached between {earlier} and {ATTACHED}.", differ)
         self.assertNotIn(f"attached at {ATTACHED}", differ)
+
+    def test_a_start_that_is_not_used_is_not_named_in_the_summary(self) -> None:
+        # No zone, more than 30 s early, or later than the attach time: the judgement uses the
+        # attach time alone, so the summary names that time alone and counts from it.
+        during = timeline(GATE, CLEAN, alarm("38"))
+        for attaching in ("2026-11-17T10:00:28.000", "2026-11-17T09:59:59.999Z",
+                          "2026-11-17T10:00:31.000Z"):  # fmt: skip
+            with self.subTest(attaching=attaching):
+                outcome = midrun_outcome(during, ATTACHED, attaching)
+                self.assertEqual(outcome, midrun_outcome(during, ATTACHED))
+                text = "\n".join(midrun_lines(during, ATTACHED, outcome, attaching=attaching))
+                self.assertIn(f"The network was attached at {ATTACHED}.", text)
+                self.assertNotIn("between", text)
+                self.assertNotIn(attaching, text)
+                self.assertIn("Time from attaching the network to the first alarm: 8.0 s.", text)
+
+    def test_a_start_later_than_the_attach_time_is_refused(self) -> None:
+        attached = demo._moment(ATTACHED)
+        self.assertTrue(demo.attach_start_usable(attached, attached))
+        later = demo._moment("2026-11-17T10:00:30.001Z")
+        self.assertFalse(demo.attach_start_usable(attached, later))
+        # Before the fix an alarm at 30.0 would then count as after attaching; now it is before.
+        during = timeline(GATE, CLEAN, alarm("30"))
+        self.assertFalse(midrun_outcome(during, ATTACHED, "2026-11-17T10:00:31.000Z").met)
 
     def test_the_attach_time_is_never_written_through_a_symbolic_link(self) -> None:
         # Something puts a link where the watch's results file was, after the watch has finished.

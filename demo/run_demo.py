@@ -555,7 +555,10 @@ def midrun_lines(
             lines.append(f"  {event.get('time')} Kill switch: {event.get('text')}")
         elif kind in ("note", "host", "end"):
             lines.append(f"  {event.get('time')} {event.get('text')}")
-    if attached is not None and attaching is not None and attaching != attached:
+    attached_at = _moment(attached) if attached is not None else None
+    if (attached_at is not None and attaching is not None and attaching != attached
+            and attach_start_usable(attached_at, _moment(attaching))):  # fmt: skip
+        # Only a start that midrun_outcome uses is named, so the summary says the same as the judgement.
         lines.append(f"  The network was attached between {attaching} and {attached}.")
     elif attached is not None:
         lines.append(f"  The network was attached at {attached}.")

@@ -1419,9 +1419,12 @@ class AdminLimitTests(WitnessTestCase):
         self.assertEqual(witness_module.ADMIN_REQUEST_SECONDS, 10.0)
 
     def test_the_16th_admin_connection_is_handled_and_the_17th_is_closed(self) -> None:
+        # All 16 are opened before the 17th and asked only after it. A connection that has
+        # had its answer holds its place until the Witness has finished with it, so asking
+        # on the 16th first would leave the 17th racing that place being given back.
         held = [self.connect_admin() for _ in range(15)]
-        self.assertEqual(self.admin("/health")[0], 200)  # The 16th place is free and works.
-        held.append(self.connect_admin())  # Now all 16 places are in use.
+        sixteenth = self.connect_admin()  # Now all 16 places are in use.
+        held.append(sixteenth)
         extra = self.connect_admin()
         extra.settimeout(2)
         extra.sendall(b"GET /health HTTP/1.1\r\n\r\n")
@@ -1430,6 +1433,12 @@ class AdminLimitTests(WitnessTestCase):
         except TimeoutError:
             closed = False
         self.assertTrue(closed, "the 17th admin connection was not closed at once")
+        sixteenth.sendall(f"GET /health HTTP/1.1\r\nAuthorization: Bearer {self.witness.admin_secret}"
+                          "\r\n\r\n".encode())  # fmt: skip
+        reply = bytearray()
+        while chunk := sixteenth.recv(65536):
+            reply += chunk
+        self.assertTrue(reply.startswith(b"HTTP/1.0 200 "), "the 16th admin connection was not handled")
         for conn in held:
             conn.close()
         self.assertTrue(wait_until(self.admin_answers))
