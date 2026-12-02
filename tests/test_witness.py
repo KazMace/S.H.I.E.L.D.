@@ -2282,8 +2282,7 @@ class HttpsTests(WitnessTestCase):
                 send_tls(int(lines[1].rsplit(":", 1)[1]), http_payload(GOOD_TOKEN))
                 time.sleep(0.3)
             finally:
-                process.send_signal(signal.SIGTERM)
-                process.communicate(timeout=15)
+                stop_by_signal(process, signal.SIGTERM)
             self.assertEqual(process.returncode, 0)
             self.assertIn(GOOD_TOKEN, Path(f"{folder}/log.jsonl").read_text(encoding="utf-8"))
 
@@ -2299,6 +2298,23 @@ class HttpsTests(WitnessTestCase):
             self.assertEqual(completed.returncode, 1)
             self.assertIn("could not load the TLS certificate", completed.stderr)
             self.assertEqual(completed.stdout, "")
+
+
+def stop_by_signal(process: "subprocess.Popen[str]", signum: int) -> tuple[str, str]:
+    """Send a stop signal to a Witness started from the command line; return its output.
+
+    A Witness stops in about half a second. One still running 5 seconds after the
+    signal is killed, so it is not left behind, and the test fails within seconds.
+    """
+    process.send_signal(signum)
+    try:
+        return process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate()
+        raise AssertionError(
+            f"the Witness was still running 5 seconds after {signal.Signals(signum).name}"
+        ) from None
 
 
 class CommandLineTests(unittest.TestCase):
@@ -2359,8 +2375,7 @@ class CommandLineTests(unittest.TestCase):
                 assert process.stdout is not None
                 lines = [process.stdout.readline() for _ in range(7)]
             finally:
-                process.send_signal(signal.SIGTERM)
-                rest_out, errors = process.communicate(timeout=15)
+                rest_out, errors = stop_by_signal(process, signal.SIGTERM)
             self.assertEqual(process.returncode, 0)
             self.assertEqual(lines[6], f"Admin secret file: {secret_file}\n", lines)
             secret = Path(secret_file).read_text(encoding="utf-8").strip()
@@ -2403,8 +2418,7 @@ class CommandLineTests(unittest.TestCase):
                 send_udp(port, dns_payload(GOOD_TOKEN))
                 time.sleep(0.3)
             finally:
-                process.send_signal(signal.SIGTERM)
-                process.communicate(timeout=15)
+                stop_by_signal(process, signal.SIGTERM)
             self.assertEqual(process.returncode, 0)
             self.assertIn(GOOD_TOKEN, Path(f"{folder}/log.jsonl").read_text(encoding="utf-8"))
 
@@ -2435,8 +2449,7 @@ class CommandLineTests(unittest.TestCase):
                     lines = [process.stdout.readline() for _ in range(7)]  # Up to the secret file line.
                     self.assertTrue(lines[0].startswith("HTTP listener on "), lines)
                 finally:
-                    process.send_signal(signum)
-                    out, err = process.communicate(timeout=15)
+                    out, err = stop_by_signal(process, signum)
                 self.assertEqual(process.returncode, 0, err)
                 self.assertEqual(out.splitlines()[-1], "S.H.I.E.L.D Witness stopped.")
                 self.assertNotIn("Traceback", err)
@@ -2477,24 +2490,64 @@ class CommandLineTests(unittest.TestCase):
             self.assertTrue(fired, f"the wait ended before line {step}")
             self.assertTrue(stopped, f"a stop asked for at line {step} of the wait was never seen")
 
+    def sleeps_of_the_stop_wait(self, stop_at: int) -> tuple[list[float], bool]:
+        """The sleeps the real stop wait makes, recorded, not made, when the flag is set in sleep `stop_at`.
+
+        The wait runs in its own thread, and a wait that sleeps on for 20 more sleeps
+        is ended, so a stop never seen shows as a failure within seconds, not a hang.
+        Returns the sleeps and whether the wait ended by itself.
+        """
+        sleeps: list[float] = []
+        stop_signals = witness_module._StopSignals()
+        real_sleep = time.sleep
+        waiter: list[threading.Thread] = []
+        ended_by_itself = [False]
+
+        class SleptOn(Exception):
+            pass
+
+        def fake_sleep(seconds: float) -> None:
+            if threading.current_thread() is not waiter[0]:
+                real_sleep(seconds)  # Another thread's sleep is not the wait's.
+                return
+            sleeps.append(seconds)
+            if len(sleeps) == stop_at:
+                stop_signals.request(signal.SIGTERM, None)
+            if len(sleeps) >= stop_at + 20:
+                raise SleptOn
+
+        def wait() -> None:
+            try:
+                stop_signals.wait()
+                ended_by_itself[0] = True
+            except SleptOn:
+                pass
+
+        waiter.append(threading.Thread(target=wait, daemon=True))
+        with mock.patch.object(witness_module.time, "sleep", fake_sleep):
+            waiter[0].start()
+            waiter[0].join(5)
+        return sleeps, ended_by_itself[0] and not waiter[0].is_alive()
+
     def test_the_stop_wait_never_sleeps_longer_than_a_quarter_of_a_second_between_looks(self) -> None:
         # SHD-315 promises a stop is seen within one poll interval, 0.25 seconds (README and
         # changelog: "0.25 seconds by the Witness"). The sleeps are recorded, not made, so a
-        # busy machine cannot change the result. The flag is set during the third sleep.
+        # busy machine cannot change the result. The flag is set during the first sleep, then
+        # (in fresh runs) during each later one up to the sixth. Each time the wait must end
+        # at the look right after that sleep: no sleep at all once the flag is set, so the
+        # stop is never more than one poll interval late, however the sleeps are grouped.
         self.assertEqual(witness_module.POLL_SECONDS, 0.25)
-        sleeps: list[float] = []
-        stop_signals = witness_module._StopSignals()
-
-        def fake_sleep(seconds: float) -> None:
-            sleeps.append(seconds)
-            if len(sleeps) == 3:
-                stop_signals.request(signal.SIGTERM, None)
-
-        with mock.patch.object(witness_module.time, "sleep", fake_sleep):
-            stop_signals.wait()
-        self.assertEqual(len(sleeps), 3, "the wait looked again after the flag was set")
-        self.assertTrue(all(0 < seconds <= 0.25 for seconds in sleeps), sleeps)
-        self.assertEqual(max(sleeps), 0.25)
+        for stop_at in range(1, 7):
+            sleeps, ended = self.sleeps_of_the_stop_wait(stop_at)
+            # A wait still running after 5 seconds is hung, and the others would hang too.
+            self.assertTrue(ended, f"a stop asked for in sleep {stop_at} was never seen")
+            with self.subTest(flag_set_in_sleep=stop_at):
+                self.assertEqual(
+                    len(sleeps), stop_at,
+                    f"the wait slept {len(sleeps) - stop_at} more times after the flag was set",
+                )  # fmt: skip
+                self.assertTrue(all(0 < seconds <= 0.25 for seconds in sleeps), sleeps)
+                self.assertEqual(max(sleeps), 0.25)
 
     def test_a_busy_port_from_the_command_line_exits_1_with_a_message(self) -> None:
         for flag, kind in (("--http-port", socket.SOCK_STREAM), ("--udp-port", socket.SOCK_DGRAM)):

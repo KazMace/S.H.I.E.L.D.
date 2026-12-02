@@ -2929,6 +2929,35 @@ class KillByHandTests(KillWatchTestCase):
         self.assertTrue(any("after it was triggered by hand" in line for line in self.lines))
         self.assertIs(signal.getsignal(signal.SIGUSR1), previous[signal.SIGUSR1])
 
+    def test_a_sigterm_after_the_kill_switch_ended_the_watch_keeps_killed_and_its_exit_code(self) -> None:
+        # The kill switch stops the sandbox and asks the watch to end as "killed"; a SIGTERM
+        # comes the moment after. The watch still ends as killed, with the killed exit code.
+        watch = self.make_kill(kill_on="off", duration=None)
+        previous = install_signal_handlers(watch)
+        asked = watch.request_stop
+        signal_stops: list[str] = []
+        real_signal_stop = watch.signal_stop
+
+        def stop_then_sigterm(reason: str = "requested") -> None:
+            asked(reason)
+            if reason == "killed" and not signal_stops:
+                signal.raise_signal(signal.SIGTERM)
+
+        def record(reason: str) -> None:
+            signal_stops.append(reason)
+            real_signal_stop(reason)
+
+        watch.request_stop = stop_then_sigterm  # type: ignore[method-assign]
+        watch.signal_stop = record  # type: ignore[method-assign]
+        try:
+            self.clock.at(12.0, lambda: signal.raise_signal(signal.SIGUSR1))
+            self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        finally:
+            restore_signal_handlers(previous)
+        self.assertEqual(signal_stops, ["signal"])  # The SIGTERM came and was handled.
+        assert watch.results is not None
+        self.assertEqual(watch.results["end_reason"], "killed")
+
     def test_sigusr1_without_a_container_stops_nothing_and_the_watch_carries_on(self) -> None:
         watch = self.make(duration=15.0)
         previous = install_signal_handlers(watch)
@@ -4085,39 +4114,131 @@ class SignalWaitTests(WatchTestCase):
                 self.assertIsNone(watch._stop_reason, f"line {step}")
                 self.assertFalse(watch._stop_event.is_set(), f"line {step}")
 
-    def waits_until(self, act: Callable[[Watch], None]) -> list[float]:
+    def waits_until(self, act: Callable[[Watch], None], act_at: int = 3) -> tuple[list[float], bool]:
         """The timeouts the real wait gives the stop event, recorded, not waited for.
 
-        The third look is where `act` runs, as a signal would. Returns the timeouts.
+        Slice `act_at` is where `act` runs, as a signal would. The wait runs in its own
+        thread, and a wait that goes on for 20 more slices is ended, so a signal never
+        seen shows as a failure within seconds, not a hang. Returns the timeouts and
+        whether the wait ended by itself.
         """
         watch = self.plain_watch()
         timeouts: list[float] = []
+        ended_by_itself = [False]
+
+        class WaitedOn(Exception):
+            pass
 
         def fake_wait(timeout: float | None = None) -> bool:
             timeouts.append(timeout)  # type: ignore[arg-type]
-            if len(timeouts) == 3:
+            if len(timeouts) == act_at:
                 act(watch)
+            if len(timeouts) >= act_at + 20:
+                raise WaitedOn
             return False
 
+        def wait() -> None:
+            try:
+                watch._wait(600.0)
+                ended_by_itself[0] = True
+            except WaitedOn:
+                pass
+
         with mock.patch.object(watch._stop_event, "wait", fake_wait):
-            watch._wait(600.0)
-        return timeouts
+            thread = threading.Thread(target=wait, daemon=True)
+            thread.start()
+            thread.join(5)
+        return timeouts, ended_by_itself[0] and not thread.is_alive()
 
     def test_the_wait_looks_for_a_signal_every_two_tenths_of_a_second(self) -> None:
         # SHD-320 promises a stop or a kill by hand is seen within 0.2 seconds. The slices are
         # recorded, not waited for, so a busy machine cannot change the result. The signal
-        # arrives in the third slice; the wait must end at the next look and make no fourth.
+        # arrives in the first slice, then (in fresh runs) in each later one up to the sixth.
+        # Each time the wait must end at the look right after that slice and wait no more, so
+        # the signal is never more than one slice late, however the slices are grouped.
         self.assertEqual(watch_module.SIGNAL_POLL_SECONDS, 0.2)
         for name, act in (
             ("a stop by SIGTERM", lambda watch: watch.signal_stop("signal")),
             ("a stop by Ctrl+C", lambda watch: watch.signal_stop("interrupted")),
             ("a kill by hand", lambda watch: watch.request_kill()),
         ):
-            with self.subTest(name):
-                timeouts = self.waits_until(act)
-                self.assertEqual(len(timeouts), 3, "the wait went on after the signal")
-                self.assertTrue(all(0 < each <= 0.2 for each in timeouts), timeouts)
-                self.assertEqual(max(timeouts), 0.2)
+            for act_at in range(1, 7):
+                timeouts, ended = self.waits_until(act, act_at)
+                # A wait still running after 5 seconds is hung, and the others would hang too.
+                self.assertTrue(ended, f"{name} in slice {act_at} was never seen")
+                with self.subTest(name, signal_in_slice=act_at):
+                    self.assertEqual(
+                        len(timeouts), act_at,
+                        f"the wait went on for {len(timeouts) - act_at} more slices after "
+                        f"{name}",
+                    )  # fmt: skip
+                    self.assertTrue(all(0 < each <= 0.2 for each in timeouts), timeouts)
+                    self.assertEqual(max(timeouts), 0.2)
+
+    def locks_of(self, watch: Watch) -> list[Any]:
+        """Every lock the watch holds directly: plain and reentrant locks, conditions, and the lock inside each event."""
+        lock_types = (type(threading.Lock()), type(threading.RLock()), threading.Condition)
+        found: list[Any] = []
+        for value in vars(watch).values():
+            if isinstance(value, lock_types):
+                found.append(value)
+            elif isinstance(value, threading.Event):
+                found.append(value._cond)  # type: ignore[attr-defined]
+        return found
+
+    def test_each_signal_handler_returns_while_its_thread_holds_every_lock_of_the_watch(self) -> None:
+        # A real handler runs in the main thread, which may at that moment hold the watch's own
+        # lock (in _register and elsewhere) or be inside a wait on the stop event. A handler
+        # that took any of these locks would wait for its own thread for ever: the hang of
+        # finding M1. Here one thread takes every lock of the watch and then calls the real
+        # handler, as a signal would. It runs in its own thread so a hang shows as a failure.
+        for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted"),
+                               (signal.SIGUSR1, None)):  # fmt: skip
+            with self.subTest(signal=signal.Signals(number).name):
+                watch = self.plain_watch()
+                handler = self.handler_for(watch, number)
+                locks = self.locks_of(watch)
+                self.assertIn(watch._lock, locks)
+                self.assertIn(watch._stop_event._cond, locks)  # type: ignore[attr-defined]
+                returned = [False]
+
+                def call(handler: Callable[[int, Any], None] = handler, locks: list[Any] = locks,
+                         number: int = number) -> None:  # fmt: skip
+                    for lock in locks:
+                        lock.acquire()
+                    try:
+                        handler(number, None)
+                        returned[0] = True
+                    finally:
+                        for lock in reversed(locks):
+                            lock.release()
+
+                thread = threading.Thread(target=call, daemon=True)
+                thread.start()
+                thread.join(5)
+                self.assertTrue(returned[0] and not thread.is_alive(),
+                                "the handler waited for a lock its own thread held")  # fmt: skip
+                self.assertEqual(watch._stop_reason, reason)
+                self.assertEqual(watch._kill_by_hand, number == signal.SIGUSR1)
+
+    def test_a_stop_signal_after_another_end_reason_keeps_the_first(self) -> None:
+        # The end of the watch goes by the first reason: "killed" ends it without watching on,
+        # and the results and report say why it ended. A Ctrl+C or SIGTERM that comes after
+        # the kill switch, the set duration or another stop must not replace it, neither in
+        # the handler nor when the wait next looks.
+        for first in ("killed", "duration", "requested", "signal", "interrupted"):
+            for number in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(first=first, signal=signal.Signals(number).name):
+                    watch = self.plain_watch()
+                    handler = self.handler_for(watch, number)
+                    watch.request_stop(first)
+                    handler(number, None)
+                    self.assertEqual(watch._stop_reason, first)
+                    thread = threading.Thread(target=watch._wait, args=(600.0,), daemon=True)
+                    thread.start()
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive(), "the wait did not end on the stop")
+                    self.assertEqual(watch._stop_reason, first)
 
     def test_a_real_signal_ends_the_wait_within_a_moment(self) -> None:
         # Real signals to this process, sent from another thread while the main thread waits.
@@ -4135,7 +4256,7 @@ class SignalWaitTests(WatchTestCase):
 
                     timer = threading.Timer(0.2, send)
                     timer.start()
-                    watch._sleep(30.0)
+                    watch._sleep(5.0)  # Short, so a signal never seen fails within seconds.
                     ended = time.monotonic()
                     timer.join()
                 finally:
