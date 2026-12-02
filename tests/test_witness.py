@@ -1910,6 +1910,42 @@ class TwoAddressTests(WitnessTestCase):
                 for sock in on_first:
                     self.assertEqual(sock.fileno(), -1)
 
+    def test_a_third_address_that_cannot_be_bound_frees_the_first_two(self) -> None:
+        # The real TCP and UDP close each socket of the failed try, not only the main address's.
+        third = "127.0.0.3"
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with self.subTest(kind=kind), socket.socket(socket.AF_INET, kind) as blocker:
+                try:
+                    blocker.bind((third, 0))
+                except OSError:
+                    self.skipTest(f"{third} cannot be bound here")
+                if kind == socket.SOCK_STREAM:
+                    blocker.listen()
+                busy = blocker.getsockname()[1]
+                settings = {"tcp_ports": [busy]} if kind == socket.SOCK_STREAM else {"udp_port": busy}
+                config = WitnessConfig(**{
+                    "bind": HOST, "http_port": 0, "tcp_ports": [0], "udp_port": 0, "dns_port": 0,
+                    "admin_bind": HOST, "admin_port": 0, "also_bind": [SECOND, third],
+                    "log_path": self.tmp / f"third{kind}.log",
+                    "admin_secret_file": self.tmp / f"third{kind}.secret", **settings,
+                })  # fmt: skip
+                witness = Witness(config)
+                opened: dict[str, list[socket.socket]] = {HOST: [], SECOND: []}
+                real_bind = socket.socket.bind
+
+                def spy(sock: socket.socket, address: Any) -> None:
+                    if address[0] in opened:
+                        opened[address[0]].append(sock)
+                    real_bind(sock, address)
+
+                with mock.patch.object(socket.socket, "bind", spy), self.assertRaises(OSError):
+                    witness.start()
+                self.assertEqual(witness._listeners, [])
+                for address, socks in opened.items():
+                    self.assertTrue(socks, address)
+                    for sock in socks:
+                        self.assertEqual(sock.fileno(), -1, address)
+
     def test_a_failed_launch_closes_the_sockets_bound_but_not_yet_launched(self) -> None:
         # The first route's first server fails to launch (as a real launch closes its own server).
         # The server on the second address was bound but never launched, so only this closes it.
