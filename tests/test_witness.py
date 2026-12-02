@@ -2038,6 +2038,17 @@ class BindEverywhereTests(unittest.TestCase):
                 self.assertEqual([s.closed for s in made if s.number not in refused],
                                  [False, False, False])  # fmt: skip
 
+    def test_with_five_addresses_every_socket_of_a_failed_try_is_closed(self) -> None:
+        # The first number is held on the last of five addresses, so four sockets are open when
+        # that try fails; every one of them is closed, and the second try's five stay open.
+        addresses = ("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5")
+        result, made, _asked = self.run_bind(addresses, 0, refuse=lambda h, n: (
+            errno.EADDRINUSE if h == "10.0.0.5" and n == 40001 else None))  # fmt: skip
+        self.assertEqual([(s.host, s.closed) for s in made if s.number == 40001],
+                         [(h, True) for h in addresses[:4]])  # fmt: skip
+        self.assertEqual([(s.host, s.number, s.closed) for s in result],
+                         [(h, 40002, False) for h in addresses])  # fmt: skip
+
     def test_after_twenty_failed_tries_nothing_is_left_open(self) -> None:
         addresses = ("10.0.0.1", "10.0.0.2", "10.0.0.3")
         _result, made, _asked = self.run_bind(addresses, 0, refuse=lambda h, n: (

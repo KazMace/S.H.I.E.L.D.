@@ -2213,6 +2213,12 @@ class MidrunOutcomeTests(unittest.TestCase):
         outcome = midrun_outcome(events, attached, "2026-11-17T10:00:29.000Z")  # Exactly 30 s.
         self.assertTrue(outcome.met, outcome.problem)
         self.assertEqual(outcome.seconds, 11.0)
+        # The summary uses the same start: it names both times and counts from the start.
+        text = "\n".join(midrun_lines(events, attached, outcome,
+                                      attaching="2026-11-17T10:00:29.000Z"))  # fmt: skip
+        self.assertIn("The network was attached between 2026-11-17T10:00:29.000Z and "
+                      f"{attached}.", text)  # fmt: skip
+        self.assertIn("Time from attaching the network to the first alarm: 11.0 s.", text)
 
     def test_a_start_earlier_than_the_connect_may_take_is_not_used(self) -> None:
         # 30.001 s before the attach time: refused, so the alarm is judged by the attach time alone.
