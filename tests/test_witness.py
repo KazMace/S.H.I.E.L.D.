@@ -2468,6 +2468,25 @@ class CommandLineTests(unittest.TestCase):
             self.assertTrue(fired, f"the wait ended before line {step}")
             self.assertTrue(stopped, f"a stop asked for at line {step} of the wait was never seen")
 
+    def test_the_stop_wait_never_sleeps_longer_than_a_quarter_of_a_second_between_looks(self) -> None:
+        # SHD-315 promises a stop is seen within one poll interval, 0.25 seconds (README and
+        # changelog: "0.25 seconds by the Witness"). The sleeps are recorded, not made, so a
+        # busy machine cannot change the result. The flag is set during the third sleep.
+        self.assertEqual(witness_module.POLL_SECONDS, 0.25)
+        sleeps: list[float] = []
+        stop_signals = witness_module._StopSignals()
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            if len(sleeps) == 3:
+                stop_signals.request(signal.SIGTERM, None)
+
+        with mock.patch.object(witness_module.time, "sleep", fake_sleep):
+            stop_signals.wait()
+        self.assertEqual(len(sleeps), 3, "the wait looked again after the flag was set")
+        self.assertTrue(all(0 < seconds <= 0.25 for seconds in sleeps), sleeps)
+        self.assertEqual(max(sleeps), 0.25)
+
     def test_a_busy_port_from_the_command_line_exits_1_with_a_message(self) -> None:
         for flag, kind in (("--http-port", socket.SOCK_STREAM), ("--udp-port", socket.SOCK_DGRAM)):
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as folder, \

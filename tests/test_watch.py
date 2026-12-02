@@ -4085,6 +4085,40 @@ class SignalWaitTests(WatchTestCase):
                 self.assertIsNone(watch._stop_reason, f"line {step}")
                 self.assertFalse(watch._stop_event.is_set(), f"line {step}")
 
+    def waits_until(self, act: Callable[[Watch], None]) -> list[float]:
+        """The timeouts the real wait gives the stop event, recorded, not waited for.
+
+        The third look is where `act` runs, as a signal would. Returns the timeouts.
+        """
+        watch = self.plain_watch()
+        timeouts: list[float] = []
+
+        def fake_wait(timeout: float | None = None) -> bool:
+            timeouts.append(timeout)  # type: ignore[arg-type]
+            if len(timeouts) == 3:
+                act(watch)
+            return False
+
+        with mock.patch.object(watch._stop_event, "wait", fake_wait):
+            watch._wait(600.0)
+        return timeouts
+
+    def test_the_wait_looks_for_a_signal_every_two_tenths_of_a_second(self) -> None:
+        # SHD-320 promises a stop or a kill by hand is seen within 0.2 seconds. The slices are
+        # recorded, not waited for, so a busy machine cannot change the result. The signal
+        # arrives in the third slice; the wait must end at the next look and make no fourth.
+        self.assertEqual(watch_module.SIGNAL_POLL_SECONDS, 0.2)
+        for name, act in (
+            ("a stop by SIGTERM", lambda watch: watch.signal_stop("signal")),
+            ("a stop by Ctrl+C", lambda watch: watch.signal_stop("interrupted")),
+            ("a kill by hand", lambda watch: watch.request_kill()),
+        ):
+            with self.subTest(name):
+                timeouts = self.waits_until(act)
+                self.assertEqual(len(timeouts), 3, "the wait went on after the signal")
+                self.assertTrue(all(0 < each <= 0.2 for each in timeouts), timeouts)
+                self.assertEqual(max(timeouts), 0.2)
+
     def test_a_real_signal_ends_the_wait_within_a_moment(self) -> None:
         # Real signals to this process, sent from another thread while the main thread waits.
         # The wait looks for one every SIGNAL_POLL_SECONDS (a quarter of a second at most).
