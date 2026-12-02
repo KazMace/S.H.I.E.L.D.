@@ -22,7 +22,7 @@ This page is for a technical person who has never seen S.H.I.E.L.D and has an Ub
 ## 3. Get the code
 
 ```
-git clone https://github.com/KazMace/shield.git
+git clone https://github.com/KazMace/S.H.I.E.L.D..git shield
 cd shield
 ```
 
