@@ -2368,6 +2368,43 @@ class MidrunCaseTests(unittest.TestCase):
         self.assertLessEqual(results[demo.MIDRUN_ATTACHING_FIELD],
                              results[demo.MIDRUN_ATTACHED_FIELD])  # fmt: skip
 
+    def test_the_recorded_start_of_attaching_is_the_time_before_the_connect_starts(self) -> None:
+        # The connect takes 50 ms. The start must be taken before it begins and the attach
+        # time after it returns, so the file holds two different times in that order.
+        inner = FakeDocker()
+        began: list[str] = []
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            if args[:2] == ["network", "connect"] and args[-1].endswith(f"-{MIDRUN}"):
+                began.append(demo._now_iso())  # Taken as the call starts.
+                time.sleep(0.05)
+            return inner(args, timeout)
+
+        harness = Harness(self, docker=docker)
+        self.assertEqual(harness.demo.run(), 0, harness.text)
+        self.assertEqual(len(began), 1)
+        path = harness.reports / f"demo-{harness.demo.run_id}-{MIDRUN}.json"
+        results = json.loads(path.read_text(encoding="utf-8"))
+        started = results[demo.MIDRUN_ATTACHING_FIELD]
+        attached = results[demo.MIDRUN_ATTACHED_FIELD]
+        self.assertEqual(demo.MIDRUN_ATTACHING_FIELD, "demo_network_attach_started")
+        self.assertLessEqual(started, began[0])  # Taken before the connect began ...
+        self.assertGreater(attached, began[0])  # ... and the attach time after it returned.
+        self.assertNotEqual(started, attached)
+        self.assertIn(f"The network was attached between {started} and {attached}.", harness.text)
+
+    def test_the_summary_names_one_time_when_the_start_and_the_attach_are_the_same(self) -> None:
+        same = "\n".join(midrun_lines([], ATTACHED, midrun_outcome([], ATTACHED, ATTACHED),
+                                      attaching=ATTACHED))  # fmt: skip
+        self.assertIn(f"The network was attached at {ATTACHED}.", same)
+        self.assertNotIn("between", same)
+        earlier = "2026-11-17T10:00:28.000Z"
+        self.assertLess(earlier, ATTACHED)
+        differ = "\n".join(midrun_lines([], ATTACHED, midrun_outcome([], ATTACHED, earlier),
+                                       attaching=earlier))  # fmt: skip
+        self.assertIn(f"The network was attached between {earlier} and {ATTACHED}.", differ)
+        self.assertNotIn(f"attached at {ATTACHED}", differ)
+
     def test_the_attach_time_is_never_written_through_a_symbolic_link(self) -> None:
         # Something puts a link where the watch's results file was, after the watch has finished.
         folder = tempfile.TemporaryDirectory()
