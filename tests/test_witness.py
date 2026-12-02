@@ -13,6 +13,7 @@ back.
 """
 
 import contextlib
+import errno
 import http.client
 import io
 import json
@@ -1891,14 +1892,23 @@ class TwoAddressTests(WitnessTestCase):
                 })  # fmt: skip
                 before = {t.ident for t in threading.enumerate()}
                 witness = Witness(config)
-                with self.assertRaises(OSError):
+                on_first: list[socket.socket] = []
+                real_bind = socket.socket.bind
+
+                def spy(sock: socket.socket, address: Any) -> None:
+                    if address[0] == HOST:
+                        on_first.append(sock)
+                    real_bind(sock, address)
+
+                with mock.patch.object(socket.socket, "bind", spy), self.assertRaises(OSError):
                     witness.start()
                 self.assertEqual({t.ident for t in threading.enumerate()}, before)
                 self.assertEqual(witness._listeners, [])
-                # The same port on the first address is free again.
-                with socket.socket(socket.AF_INET, kind) as again:
-                    again.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    again.bind((HOST, busy))
+                # Every socket the Witness opened on the first address is closed again. (Binding the
+                # same port there again would not prove it: another program may hold that port.)
+                self.assertTrue(on_first)
+                for sock in on_first:
+                    self.assertEqual(sock.fileno(), -1)
 
     def test_bad_extra_addresses_are_refused(self) -> None:
         for also in (["localhost"], [HOST], ["127.0.0.2", "127.0.0.2"], ["fe80::1%eth0"],
@@ -2015,6 +2025,68 @@ class Ipv6OnlyTests(WitnessTestCase):
         self.assertTrue(wait_until(lambda: len(witness.records) == 2))
         # IPv4 arrives at the IPv4 listener, under its own address, not as ::ffff:127.0.0.1.
         self.assertEqual({(r["src_ip"], r["dst_ip"]) for r in witness.records}, {(HOST, HOST)})
+
+    def held_on_ipv4(self, every_time: bool) -> tuple[Any, list[int], list[socket.socket]]:
+        """A stand-in for socket bind that answers "address already in use" for a port on 0.0.0.0,
+        as when another program holds it: every time, or else only on a route's first try (when
+        the bind on 0.0.0.0 before it worked, or there was none). No real socket is held, so other
+        programs cannot change what happens. It gives back the stand-in, the ports it refused,
+        and every socket the Witness bound on ::."""
+        real_bind = socket.socket.bind
+        taken: list[int] = []
+        on_main: list[socket.socket] = []
+        last_worked = [True]
+
+        def spy(sock: socket.socket, address: Any) -> None:
+            if address[0] == "::":
+                on_main.append(sock)
+            if address[0] != "0.0.0.0" or address[1] == 0:
+                real_bind(sock, address)
+                return
+            last_worked[0], refuse = False, every_time or last_worked[0]
+            if refuse:
+                taken.append(address[1])
+                raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
+            real_bind(sock, address)
+            last_worked[0] = True
+
+        return spy, taken, on_main
+
+    def test_a_port_already_held_on_the_ipv4_address_is_given_up_for_a_new_one(self) -> None:
+        # Port 0 on :: gets a number free for IPv6 only. On 0.0.0.0 something may hold it already.
+        # Here the first number of each route is refused there; the Witness picks again and starts.
+        spy, taken, _on_main = self.held_on_ipv4(every_time=False)
+        with mock.patch.object(socket.socket, "bind", spy):
+            witness = self.start_witness(bind="::", also_bind=["0.0.0.0"])
+        self.assertEqual(len(taken), 4)  # http, tcp, udp and dns each lost their first number once.
+        ports = [witness.http_port, *witness.tcp_ports, witness.udp_port, witness.dns_port]
+        listeners = self.admin("/health", witness)[1]["listeners"]
+        self.assertEqual({(item["port"], item["address"]) for item in listeners},
+                         {(port, address) for port in ports for address in ("::", "0.0.0.0")})  # fmt: skip
+        self.assertTrue(all(item["alive"] for item in listeners))
+        send_udp_to(HOST, witness.udp_port, b"x")
+        send_tcp_to(HOST, witness.tcp_ports[0], b"y")
+        self.assertTrue(wait_until(lambda: len(witness.records) == 2))
+
+    def test_when_no_port_is_free_on_every_address_start_fails_clearly_and_closes_all(self) -> None:
+        spy, taken, on_main = self.held_on_ipv4(every_time=True)
+        before = {t.ident for t in threading.enumerate()}
+        witness = Witness(WitnessConfig(
+            bind="::", also_bind=["0.0.0.0"], http_port=0, tcp_ports=[0], udp_port=0, dns_port=0,
+            admin_bind=HOST, admin_port=0, log_path=self.tmp / "nofree.log",
+            admin_secret_file=self.tmp / "nofree.secret"))  # fmt: skip
+        with mock.patch.object(socket.socket, "bind", spy):
+            with self.assertRaises(OSError) as caught:
+                witness.start()
+        self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
+        self.assertIn(f"no http port number was free on every address (::, 0.0.0.0) in "
+                      f"{witness_module.PORT_TRIES} tries", str(caught.exception))  # fmt: skip
+        self.assertEqual(len(taken), witness_module.PORT_TRIES)
+        self.assertEqual(len(on_main), witness_module.PORT_TRIES)
+        for sock in on_main:
+            self.assertEqual(sock.fileno(), -1)
+        self.assertEqual({t.ident for t in threading.enumerate()}, before)
+        self.assertEqual(witness._listeners, [])
 
 
 def tls_client_context() -> ssl.SSLContext:

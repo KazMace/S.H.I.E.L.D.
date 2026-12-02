@@ -1372,6 +1372,17 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 - An older blind-check note on SHD-268 says "imports no network module" holds only for the script's own imports. The row's wording is unchanged.
 - The stop-signal fixes were checked on Python 3.12 only.
 
+*Note, later on 2 December 2026:* blind checks were run on the work above, in seven parts, and the gaps they found were closed the same day.
+
+- Marks applied as given. Pass: SHD-201, SHD-204, SHD-213, SHD-237, SHD-292, SHD-308, SHD-313, SHD-315, SHD-316, SHD-317, SHD-319, SHD-320. SHD-315 and SHD-320 passed at the third check: the first two found that the timing figures, "takes no lock" against the watch's own lock, and keeping the first end reason were not guarded, and tests were added for each. SHD-318 passed, then was widened (below) and waits for a check.
+- Partly, with tests added since: SHD-080 (nine facts of the kill record and the watch could be left off a page), SHD-202 (the cut line of five lists) and SHD-284 (the place of the grouped-alerts line). Eight tests were added; the final blind check of these rows did not finish (the helpers' usage limit), so their marks stand at partly.
+- SHD-202 reworded on Kaiser Mace's word: the Witness records of one token are said as a count with the first record shown, so the total is still given. The "N more" code for that list cannot be reached and is left as it is.
+- SHD-268 stays partly: the row's words "imports no network module" are true of the script's own imports only; `demo/results_page.py` imports `demo/run_demo.py`, which imports `socket`. Not reworded; waiting for Kaiser Mace.
+- Demonstration: the summary named a recorded start that the judgement did not use (no time zone, later than the attach time, or more than 30 seconds early). It now names only a start that is used. Two tests; SHD-318 widened to say so.
+- Three tests that failed only when the machine was loaded were fixed. Two were faults in the tests: the Witness admin limit test assumed a place is free as soon as the client has its reply, and the proxy test helper treated the reset its own byte cap causes as a failure. The third was a fault in the Witness: given port 0 and a second address, it bound the number the system picked on the first address on the second address too, and on "::" with "0.0.0.0" that number can already be held by another program, so start could fail. Now every socket of that try is closed and a new number is picked, up to 20 tries, with a clear message after the last. Row SHD-321, not yet blind-checked or security-reviewed.
+- Whole suite after the port fix, every module side by side: 1,369 tests, 0 failures, 6 skipped, each module exit code 0.
+- Open: final blind check of SHD-080, SHD-202, SHD-284, SHD-318 and SHD-321; security review of the port fix; security review finding L3 (SIGHUP); the real-signal watch test can still hang rather than fail if the old deadlock came back.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)

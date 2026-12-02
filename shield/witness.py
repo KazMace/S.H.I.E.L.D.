@@ -94,6 +94,7 @@ ADMIN_MAX_CONNECTIONS = 16  # Admin connections handled at once. Any more are cl
 ADMIN_IDLE_SECONDS = 5.0  # An admin connection that sends nothing for this long is closed.
 ADMIN_REQUEST_SECONDS = 10.0  # And one still open this long after it was accepted.
 ACCEPT_RETRY_SECONDS = 0.05  # The pause after a failed accept, so a lasting shortage cannot spin.
+PORT_TRIES = 20  # Port numbers tried for one route when port 0 must be free on every address.
 DEFAULT_MAX_RECORDS = 100000  # Records held. When full, the oldest of the same kind is pushed out.
 UNTOKENED_SHARE = 4  # 1/4 of the room is for arrivals with no token, the rest for tokens.
 LOG_LIMIT_BYTES = 1024**3  # Most bytes one start writes to the log, so a flood cannot fill the disk.
@@ -1585,39 +1586,80 @@ class Witness:
         tls_context: ssl.SSLContext | None = None,
     ) -> _TcpServer:
         """Open one TCP listener on every address, with the main address's port number."""
-        main = self._launch_tcp(self._config.bind, port, handler, route, tls_context)
-        for address in self._config.also_bind:
-            self._launch_tcp(address, main.bound_port, handler, route, tls_context)
-        return main
+        store, stop = self._store, self._stop_event
+        assert store is not None
+
+        def bind(host: str, number: int) -> _TcpServer:
+            return _TcpServer(host, number, handler, route, store, stop)
+
+        servers = self._bind_everywhere(
+            port, route, bind, lambda server: server.bound_port, lambda server: server.server_close()
+        )
+        for index, server in enumerate(servers):
+            try:
+                server.tls_context = tls_context
+                server.serving = self._launch(server, f"witness-{route}-{server.bound_port}")
+            except BaseException:
+                for rest in servers[index + 1 :]:
+                    rest.server_close()  # Not started yet, so teardown does not know of them.
+                raise
+            self._listeners.append((route, server))
+        return servers[0]
 
     def _open_udp(self, port: int, route: str) -> _UdpListener:
         """Open one UDP listener on every address, with the main address's port number."""
-        main = self._launch_udp(self._config.bind, port, route)
-        for address in self._config.also_bind:
-            self._launch_udp(address, main.port, route)
-        return main
+        store, stop = self._store, self._stop_event
+        assert store is not None
 
-    def _launch_udp(self, host: str, port: int, route: str) -> _UdpListener:
-        assert self._store is not None
-        listener = _UdpListener(host, port, route, self._store, self._stop_event)
-        self._listeners.append((route, listener))  # Written down first, so teardown closes it.
-        listener.start()
-        return listener
+        def bind(host: str, number: int) -> _UdpListener:
+            return _UdpListener(host, number, route, store, stop)
 
-    def _launch_tcp(
+        listeners = self._bind_everywhere(
+            port, route, bind, lambda listener: listener.port, lambda listener: listener.close()
+        )
+        for listener in listeners:
+            self._listeners.append((route, listener))  # Written down first, so teardown closes it.
+        for listener in listeners:
+            listener.start()
+        return listeners[0]
+
+    def _bind_everywhere(
         self,
-        host: str,
         port: int,
-        handler: type[socketserver.BaseRequestHandler],
         route: str,
-        tls_context: ssl.SSLContext | None = None,
-    ) -> _TcpServer:
-        assert self._store is not None
-        server = _TcpServer(host, port, handler, route, self._store, self._stop_event)
-        server.tls_context = tls_context
-        server.serving = self._launch(server, f"witness-{route}-{server.bound_port}")
-        self._listeners.append((route, server))
-        return server
+        bind: Callable[[str, int], Any],
+        number_of: Callable[[Any], int],
+        close: Callable[[Any], None],
+    ) -> list[Any]:
+        """Bind one socket on every address, all with the main address's port number.
+
+        With port 0 the system picks a number that is free on the main address only. On another
+        address something else may hold it already (for "::" and "0.0.0.0" the two are counted
+        apart). Then every socket of this try is closed and a new number is picked, up to
+        PORT_TRIES times. A port that was asked for by number is tried once, as before.
+        """
+        for _try in range(PORT_TRIES):
+            bound = [bind(self._config.bind, port)]
+            try:
+                for address in self._config.also_bind:
+                    bound.append(bind(address, number_of(bound[0])))
+            except OSError as error:
+                for item in bound:
+                    close(item)
+                if port != 0 or error.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            except BaseException:
+                for item in bound:
+                    close(item)
+                raise
+            return bound
+        addresses = ", ".join([self._config.bind, *self._config.also_bind])
+        raise OSError(
+            errno.EADDRINUSE,
+            f"no {route} port number was free on every address ({addresses}) "
+            f"in {PORT_TRIES} tries; set the port by number instead of 0",
+        )
 
     def _launch(self, server: socketserver.BaseServer, name: str) -> threading.Thread:
         thread = threading.Thread(
