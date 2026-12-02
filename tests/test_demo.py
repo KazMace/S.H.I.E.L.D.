@@ -2171,6 +2171,17 @@ class MidrunOutcomeTests(unittest.TestCase):
         events = timeline(GATE, CLEAN, alarm("30"), alarm("38"))
         self.assertFalse(midrun_outcome(events, ATTACHED).met)
 
+    def test_an_alarm_at_the_moment_the_connect_returned_is_not_before_attaching(self) -> None:
+        # The start (:28) is usable and earlier than the attach time (:30). An alarm timed exactly
+        # at :30 came while the connect was running, so it is not before attaching.
+        attaching = "2026-11-17T10:00:28.000Z"
+        at_return = timeline(GATE, CLEAN, alarm("30", "test-token"))
+        outcome = midrun_outcome(at_return, ATTACHED, attaching)
+        self.assertTrue(outcome.met, outcome.problem)
+        self.assertEqual(outcome.seconds, 2.0)  # Counted from the start of the connect.
+        # Without a usable start the attach time alone is used, and then :30 is before.
+        self.assertFalse(midrun_outcome(at_return, ATTACHED).met)
+
     def test_an_alarm_while_the_connect_runs_is_not_before_attaching(self) -> None:
         # The connect started at :28 and returned at :30. The network took effect in between.
         attaching = "2026-11-17T10:00:28.000Z"

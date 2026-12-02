@@ -1910,6 +1910,34 @@ class TwoAddressTests(WitnessTestCase):
                 for sock in on_first:
                     self.assertEqual(sock.fileno(), -1)
 
+    def test_a_failed_launch_closes_the_sockets_bound_but_not_yet_launched(self) -> None:
+        # The first route's first server fails to launch (as a real launch closes its own server).
+        # The server on the second address was bound but never launched, so only this closes it.
+        on_second: list[socket.socket] = []
+        real_bind = socket.socket.bind
+
+        def spy(sock: socket.socket, address: Any) -> None:
+            if address[0] == SECOND:
+                on_second.append(sock)
+            real_bind(sock, address)
+
+        def launch(_witness: Any, server: Any, name: str) -> threading.Thread:
+            server.server_close()
+            raise RuntimeError("planted: launch failed")
+
+        config = WitnessConfig(
+            bind=HOST, also_bind=[SECOND], http_port=0, tcp_ports=[0], udp_port=0, dns_port=0,
+            admin_bind=HOST, admin_port=0, log_path=self.tmp / "launch.log",
+            admin_secret_file=self.tmp / "launch.secret")  # fmt: skip
+        witness = Witness(config)
+        with mock.patch.object(socket.socket, "bind", spy), \
+                mock.patch.object(Witness, "_launch", launch), \
+                self.assertRaisesRegex(RuntimeError, "planted"):  # fmt: skip
+            witness.start()
+        self.assertTrue(on_second)
+        for sock in on_second:
+            self.assertEqual(sock.fileno(), -1)
+
     def test_bad_extra_addresses_are_refused(self) -> None:
         for also in (["localhost"], [HOST], ["127.0.0.2", "127.0.0.2"], ["fe80::1%eth0"],
                      "127.0.0.2", [5]):  # fmt: skip
@@ -1926,6 +1954,145 @@ class TwoAddressTests(WitnessTestCase):
             ["--also-bind", SECOND, "--also-bind", "127.0.0.3"])
         self.assertEqual(args.also_bind, [SECOND, "127.0.0.3"])
         self.assertIsNone(witness_module._build_parser().parse_args([]).also_bind)
+
+
+class BindEverywhereTests(unittest.TestCase):
+    """SHD-321: port 0 on several addresses, tried again with a new number when one is held."""
+
+    class Socket:
+        def __init__(self, host: str, number: int) -> None:
+            self.host, self.number, self.closed = host, number, False
+
+    def witness_for(self, *addresses: str) -> Witness:
+        return Witness(WitnessConfig(bind=addresses[0], also_bind=list(addresses[1:])))
+
+    def run_bind(
+        self, addresses: tuple[str, ...], port: int, route: str = "http",
+        refuse: Callable[[str, int], int | None] = lambda host, number: None,
+    ) -> tuple[list[Any], list[Any], list[Any]]:
+        """Run _bind_everywhere over stand-in sockets. The system picks 40001, 40002, ... for port 0.
+        `refuse` gives an errno to fail with for a bind of a host and number, or None. Gives back
+        the result (or nothing), every stand-in made, and the (host, number) asked for, in order."""
+        witness = self.witness_for(*addresses)
+        made: list[Any] = []
+        asked: list[Any] = []
+        picked = [40000]
+
+        def bind(host: str, number: int) -> Any:
+            asked.append((host, number))
+            if number == 0:
+                picked[0] += 1
+                number = picked[0]
+            code = refuse(host, number)
+            if code is not None:
+                raise OSError(code, os.strerror(code))
+            sock = self.Socket(host, number)
+            made.append(sock)
+            return sock
+
+        def close(sock: Any) -> None:
+            sock.closed = True
+
+        try:
+            result = witness._bind_everywhere(port, route, bind, lambda sock: sock.number, close)
+        except OSError as error:
+            self.error = error
+            return [], made, asked
+        return result, made, asked
+
+    def test_the_tries_stop_at_twenty_whatever_the_constant_says(self) -> None:
+        self.assertEqual(witness_module.PORT_TRIES, 20)
+        everywhere = ("10.0.0.1", "10.0.0.2")
+        result, made, asked = self.run_bind(everywhere, 0, refuse=lambda h, n: (
+            errno.EADDRINUSE if h == "10.0.0.2" else None))  # fmt: skip
+        self.assertEqual(result, [])
+        self.assertEqual(self.error.errno, errno.EADDRINUSE)
+        self.assertEqual(len([a for a in asked if a[0] == "10.0.0.1"]), 20)
+        self.assertEqual(len([a for a in asked if a[0] == "10.0.0.2"]), 20)
+
+    def test_every_try_asks_the_main_address_for_a_new_number(self) -> None:
+        _result, made, asked = self.run_bind(("10.0.0.1", "10.0.0.2"), 0, refuse=lambda h, n: (
+            errno.EADDRINUSE if h == "10.0.0.2" else None))  # fmt: skip
+        self.assertEqual([a[1] for a in asked if a[0] == "10.0.0.1"], [0] * 20)
+        second = [a[1] for a in asked if a[0] == "10.0.0.2"]
+        self.assertEqual(len(set(second)), 20)  # A different number each time.
+
+    def test_a_held_number_is_given_up_for_a_new_one_and_the_last_try_wins(self) -> None:
+        # The first number of the main address is held on the second; the next one is free.
+        result, made, asked = self.run_bind(("10.0.0.1", "10.0.0.2"), 0, refuse=lambda h, n: (
+            errno.EADDRINUSE if h == "10.0.0.2" and n == 40001 else None))  # fmt: skip
+        self.assertEqual([(s.host, s.number) for s in result],
+                         [("10.0.0.1", 40002), ("10.0.0.2", 40002)])  # fmt: skip
+        self.assertEqual([s.closed for s in made], [True, False, False])
+
+    def test_with_three_addresses_every_socket_of_a_failed_try_is_closed(self) -> None:
+        addresses = ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+        for held in ("10.0.0.2", "10.0.0.3"):
+            with self.subTest(held=held):
+                refused = [n for n in (40001, 40002)]
+                _result, made, _asked = self.run_bind(addresses, 0, refuse=lambda h, n: (
+                    errno.EADDRINUSE if h == held and n in refused else None))  # fmt: skip
+                failed = [s for s in made if s.number in refused]
+                self.assertEqual(len(failed), 2 + (2 if held == "10.0.0.3" else 0))
+                self.assertTrue(all(s.closed for s in failed))
+                self.assertEqual([s.closed for s in made if s.number not in refused],
+                                 [False, False, False])  # fmt: skip
+
+    def test_after_twenty_failed_tries_nothing_is_left_open(self) -> None:
+        addresses = ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+        _result, made, _asked = self.run_bind(addresses, 0, refuse=lambda h, n: (
+            errno.EADDRINUSE if h == "10.0.0.3" else None))  # fmt: skip
+        self.assertEqual(len(made), 40)
+        self.assertTrue(all(s.closed for s in made))
+
+    def test_a_port_given_by_number_is_tried_once(self) -> None:
+        for count, held in ((1, "10.0.0.1"), (2, "10.0.0.2"), (3, "10.0.0.3")):
+            with self.subTest(held=held):
+                addresses = ("10.0.0.1", "10.0.0.2", "10.0.0.3")
+                _result, made, asked = self.run_bind(addresses, 5555, refuse=lambda h, n: (
+                    errno.EADDRINUSE if h == held else None))  # fmt: skip
+                self.assertEqual(self.error.errno, errno.EADDRINUSE)
+                self.assertEqual(len(asked), count)
+                self.assertEqual({a[1] for a in asked}, {5555})
+                self.assertTrue(all(s.closed for s in made))
+
+    def test_with_port_0_any_other_error_fails_on_the_first_try(self) -> None:
+        for code in (errno.EACCES, errno.EADDRNOTAVAIL):
+            for held, count in (("10.0.0.1", 1), ("10.0.0.2", 2)):
+                with self.subTest(code=code, held=held):
+                    _result, made, asked = self.run_bind(
+                        ("10.0.0.1", "10.0.0.2"), 0,
+                        refuse=lambda h, n: code if h == held else None)  # fmt: skip
+                    self.assertEqual(self.error.errno, code)
+                    self.assertEqual(len(asked), count)
+                    self.assertTrue(all(s.closed for s in made))
+
+    def test_an_error_that_is_not_an_oserror_closes_everything_and_is_raised(self) -> None:
+        witness = self.witness_for("10.0.0.1", "10.0.0.2")
+        made: list[Any] = []
+
+        def bind(host: str, number: int) -> Any:
+            if host == "10.0.0.2":
+                raise KeyboardInterrupt
+            sock = self.Socket(host, 41000)
+            made.append(sock)
+            return sock
+
+        with self.assertRaises(KeyboardInterrupt):
+            witness._bind_everywhere(0, "tcp", bind, lambda s: s.number, lambda s: setattr(s, "closed", True))
+        self.assertEqual([s.closed for s in made], [True])
+
+    def test_the_message_names_the_route_the_addresses_and_says_to_set_the_port(self) -> None:
+        for route in ("http", "https", "tcp", "udp", "dns"):
+            with self.subTest(route=route):
+                self.run_bind(("10.0.0.1", "10.0.0.2", "10.0.0.3"), 0, route, refuse=lambda h, n: (
+                    errno.EADDRINUSE if h == "10.0.0.3" else None))  # fmt: skip
+                text = str(self.error)
+                self.assertIn(f"no {route} port number was free on every address "
+                              "(10.0.0.1, 10.0.0.2, 10.0.0.3) in 20 tries", text)  # fmt: skip
+                self.assertIn("set the port by number", text)
+                for other in {"http", "https", "tcp", "udp", "dns"} - {route}:
+                    self.assertNotIn(f"no {other} port", text)
 
 
 class WildcardTests(WitnessTestCase):
