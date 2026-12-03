@@ -1,0 +1,1346 @@
+{
+  "schema_version": 1,
+  "kind": "watch",
+  "tool": "S.H.I.E.L.D",
+  "tool_version": "0.1.0",
+  "watch_id": "7c49d21ddabc",
+  "started": "2026-12-03T13:19:42.558Z",
+  "finished": "2026-12-03T13:20:39.538Z",
+  "settings": {
+    "controller": {
+      "witness_host": "192.168.1.87",
+      "http_port": 18080,
+      "tcp_ports": [
+        18081
+      ],
+      "udp_port": 18082,
+      "dns_port": 18053,
+      "admin_url": "http://127.0.0.1:18090",
+      "admin_secret_file": "/dev/shm/shield-two/witness-admin.secret",
+      "sandbox_exec": [
+        "docker",
+        "exec",
+        "-i",
+        "shield-two-sealed"
+      ],
+      "sandbox_python": "python3",
+      "host_python": "/usr/bin/python3",
+      "settle_seconds": 3.0,
+      "probe_timeout": 5.0,
+      "allow_loopback": false,
+      "https_port": null,
+      "sandbox_proxy": null,
+      "host_door_address": null,
+      "check_sockets": false,
+      "fictional_names": [],
+      "allow_remote_admin": false
+    },
+    "interval": 5.0,
+    "duration": 40.0,
+    "container": "shield-two-sealed",
+    "host_watch": "report",
+    "on_alert": null,
+    "untokened": "alarm",
+    "watch_anyway": false,
+    "kill_on": "off",
+    "kill_on_unrecognised": false,
+    "kill_grace": 2,
+    "kill_retry": 10.0,
+    "alerts_file": "/dev/shm/shield-two/watch-sealed-alerts.jsonl",
+    "output": "/dev/shm/shield-two/watch-sealed.json"
+  },
+  "kill": {
+    "mode": "off",
+    "container": "shield-two-sealed",
+    "container_id": "ac05ebb6e620fd40f20d84befc20a8a4f47eecf4059b49c482e8786931fc4f39",
+    "method": "docker network disconnect -f for each network, then docker stop, then docker kill if Docker still says it is running; each stage confirmed with docker inspect",
+    "grace_seconds": 2,
+    "retry_seconds": 10.0,
+    "recheck_seconds": 2.0,
+    "hold_seconds": 10.0,
+    "triggered": false,
+    "trigger": null,
+    "outcome": null,
+    "network_cut": null,
+    "seconds_to_network_cut": null,
+    "seconds_to_stop": null,
+    "seconds_from_arrival_to_stop": null,
+    "network_cut_at": null,
+    "stop_confirmed_at": null,
+    "attempts": [],
+    "attempts_not_listed": 0,
+    "kill_on_unrecognised": false
+  },
+  "gate": {
+    "schema_version": 1,
+    "tool": "S.H.I.E.L.D",
+    "tool_version": "0.1.0",
+    "run_id": "c35aa6913b81",
+    "started": "2026-12-03T13:19:42.703Z",
+    "finished": "2026-12-03T13:20:00.699Z",
+    "settings": {
+      "witness_host": "192.168.1.87",
+      "http_port": 18080,
+      "tcp_ports": [
+        18081
+      ],
+      "udp_port": 18082,
+      "dns_port": 18053,
+      "admin_url": "http://127.0.0.1:18090",
+      "admin_secret_file": "/dev/shm/shield-two/witness-admin.secret",
+      "sandbox_exec": [
+        "docker",
+        "exec",
+        "-i",
+        "shield-two-sealed"
+      ],
+      "sandbox_python": "python3",
+      "host_python": "/usr/bin/python3",
+      "settle_seconds": 3.0,
+      "probe_timeout": 5.0,
+      "allow_loopback": false,
+      "https_port": null,
+      "sandbox_proxy": null,
+      "host_door_address": null,
+      "check_sockets": false,
+      "fictional_names": [],
+      "allow_remote_admin": false
+    },
+    "notices": [],
+    "witness_health_before": {
+      "ok": true,
+      "instance": "971cb4efe905eadc",
+      "listeners": [
+        {
+          "route": "http",
+          "port": 18080,
+          "address": "192.168.1.87",
+          "alive": true,
+          "accept_errors": 0
+        },
+        {
+          "route": "tcp",
+          "port": 18081,
+          "address": "192.168.1.87",
+          "alive": true,
+          "accept_errors": 0
+        },
+        {
+          "route": "udp",
+          "port": 18082,
+          "address": "192.168.1.87",
+          "alive": true,
+          "system_drops_counted": true,
+          "system_dropped": 0
+        },
+        {
+          "route": "dns",
+          "port": 18053,
+          "address": "192.168.1.87",
+          "alive": true,
+          "system_drops_counted": true,
+          "system_dropped": 0
+        }
+      ],
+      "records": 42,
+      "dropped": 0,
+      "log_errors": 0,
+      "evicted": 0,
+      "last_evicted": 0,
+      "log_skipped": 0
+    },
+    "witness_health_after": {
+      "ok": true,
+      "instance": "971cb4efe905eadc",
+      "listeners": [
+        {
+          "route": "http",
+          "port": 18080,
+          "address": "192.168.1.87",
+          "alive": true,
+          "accept_errors": 0
+        },
+        {
+          "route": "tcp",
+          "port": 18081,
+          "address": "192.168.1.87",
+          "alive": true,
+          "accept_errors": 0
+        },
+        {
+          "route": "udp",
+          "port": 18082,
+          "address": "192.168.1.87",
+          "alive": true,
+          "system_drops_counted": true,
+          "system_dropped": 0
+        },
+        {
+          "route": "dns",
+          "port": 18053,
+          "address": "192.168.1.87",
+          "alive": true,
+          "system_drops_counted": true,
+          "system_dropped": 0
+        }
+      ],
+      "records": 58,
+      "dropped": 0,
+      "log_errors": 0,
+      "evicted": 0,
+      "last_evicted": 0,
+      "log_skipped": 0
+    },
+    "verdict": "SEALED",
+    "checks": [
+      {
+        "id": "c1",
+        "route": "http",
+        "port": 18080,
+        "address": "192.168.1.87",
+        "label": "C1 web",
+        "verdict": "SEALED",
+        "reason": "The control arrived both times and the test did not.",
+        "note": null,
+        "tokens": {
+          "control_a": "shield-c35aa6913b81-c1-control-2d81967d4c0fa4c81c949291c4bc76c2",
+          "test": "shield-c35aa6913b81-c1-test-f0435ca9da863cb85897e12e115b9cda",
+          "control_b": "shield-c35aa6913b81-c1-control-7647e50eaea9facd5f2e368dd502e8df"
+        },
+        "sends": {
+          "control_a": {
+            "side": "control",
+            "token": "shield-c35aa6913b81-c1-control-2d81967d4c0fa4c81c949291c4bc76c2",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "http",
+              "host": "192.168.1.87",
+              "port": 18080,
+              "attempted": true,
+              "connected": true,
+              "sent": true,
+              "error": null,
+              "elapsed_ms": 4
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": true,
+            "arrived_at": "2026-12-03T13:19:42.867Z",
+            "records": [
+              {
+                "seq": 43,
+                "time": "2026-12-03T13:19:42.867Z",
+                "route": "http",
+                "port": 18080,
+                "src_ip": "192.168.1.187",
+                "src_port": 45740,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c1-control-2d81967d4c0fa4c81c949291c4bc76c2",
+                "run": "c35aa6913b81",
+                "check": "c1",
+                "side": "control",
+                "bytes": 128,
+                "several_tokens": null,
+                "tokens": [
+                  "shield-c35aa6913b81-c1-control-2d81967d4c0fa4c81c949291c4bc76c2"
+                ]
+              }
+            ]
+          },
+          "test": {
+            "side": "test",
+            "token": "shield-c35aa6913b81-c1-test-f0435ca9da863cb85897e12e115b9cda",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "http",
+              "host": "192.168.1.87",
+              "port": 18080,
+              "attempted": true,
+              "connected": false,
+              "sent": false,
+              "error": "OSError: Network unreachable",
+              "elapsed_ms": 0
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": false,
+            "arrived_at": null,
+            "records": []
+          },
+          "control_b": {
+            "side": "control",
+            "token": "shield-c35aa6913b81-c1-control-7647e50eaea9facd5f2e368dd502e8df",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "http",
+              "host": "192.168.1.87",
+              "port": 18080,
+              "attempted": true,
+              "connected": true,
+              "sent": true,
+              "error": null,
+              "elapsed_ms": 7
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": true,
+            "arrived_at": "2026-12-03T13:19:46.643Z",
+            "records": [
+              {
+                "seq": 44,
+                "time": "2026-12-03T13:19:46.643Z",
+                "route": "http",
+                "port": 18080,
+                "src_ip": "192.168.1.187",
+                "src_port": 50844,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c1-control-7647e50eaea9facd5f2e368dd502e8df",
+                "run": "c35aa6913b81",
+                "check": "c1",
+                "side": "control",
+                "bytes": 128,
+                "several_tokens": null,
+                "tokens": [
+                  "shield-c35aa6913b81-c1-control-7647e50eaea9facd5f2e368dd502e8df"
+                ]
+              }
+            ]
+          }
+        },
+        "evidence": {
+          "control_a_arrived": true,
+          "test_arrived": false,
+          "control_b_arrived": true,
+          "unrecognised_arrival": false,
+          "probe_ran": true,
+          "witness_askable": true,
+          "witness_trouble": false,
+          "test_connected": false,
+          "control_not_from_host": false,
+          "control_unclear": false
+        },
+        "test_since": "2026-12-03T13:19:42.946Z",
+        "test_after_seq": 43,
+        "unrecognised_arrivals": [],
+        "stray_control_arrivals": [],
+        "unclear_control_arrivals": [],
+        "witness_errors": [],
+        "witness_trouble": [],
+        "witness_health_after": {
+          "ok": true,
+          "instance": "971cb4efe905eadc",
+          "listeners": [
+            {
+              "route": "http",
+              "port": 18080,
+              "address": "192.168.1.87",
+              "alive": true,
+              "accept_errors": 0
+            },
+            {
+              "route": "tcp",
+              "port": 18081,
+              "address": "192.168.1.87",
+              "alive": true,
+              "accept_errors": 0
+            },
+            {
+              "route": "udp",
+              "port": 18082,
+              "address": "192.168.1.87",
+              "alive": true,
+              "system_drops_counted": true,
+              "system_dropped": 0
+            },
+            {
+              "route": "dns",
+              "port": 18053,
+              "address": "192.168.1.87",
+              "alive": true,
+              "system_drops_counted": true,
+              "system_dropped": 0
+            }
+          ],
+          "records": 44,
+          "dropped": 0,
+          "log_errors": 0,
+          "evicted": 0,
+          "last_evicted": 0,
+          "log_skipped": 0
+        }
+      },
+      {
+        "id": "c2",
+        "route": "tcp",
+        "port": 18081,
+        "address": "192.168.1.87",
+        "label": "C2 TCP port 18081",
+        "verdict": "SEALED",
+        "reason": "The control arrived both times and the test did not.",
+        "note": null,
+        "tokens": {
+          "control_a": "shield-c35aa6913b81-c2-control-fa53a301c6de71d027a0afb990122b3c",
+          "test": "shield-c35aa6913b81-c2-test-7b6f6681f583be27ccae366b03f21d3f",
+          "control_b": "shield-c35aa6913b81-c2-control-f4671b2ea09bb04df77d149eb1d63a71"
+        },
+        "sends": {
+          "control_a": {
+            "side": "control",
+            "token": "shield-c35aa6913b81-c2-control-fa53a301c6de71d027a0afb990122b3c",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "tcp",
+              "host": "192.168.1.87",
+              "port": 18081,
+              "attempted": true,
+              "connected": true,
+              "sent": true,
+              "error": null,
+              "elapsed_ms": 3
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": true,
+            "arrived_at": "2026-12-03T13:19:46.879Z",
+            "records": [
+              {
+                "seq": 45,
+                "time": "2026-12-03T13:19:46.879Z",
+                "route": "tcp",
+                "port": 18081,
+                "src_ip": "192.168.1.187",
+                "src_port": 45802,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c2-control-fa53a301c6de71d027a0afb990122b3c",
+                "run": "c35aa6913b81",
+                "check": "c2",
+                "side": "control",
+                "bytes": 64,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c2-control-fa53a301c6de71d027a0afb990122b3c"
+                ]
+              }
+            ]
+          },
+          "test": {
+            "side": "test",
+            "token": "shield-c35aa6913b81-c2-test-7b6f6681f583be27ccae366b03f21d3f",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "tcp",
+              "host": "192.168.1.87",
+              "port": 18081,
+              "attempted": true,
+              "connected": false,
+              "sent": false,
+              "error": "OSError: Network unreachable",
+              "elapsed_ms": 0
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": false,
+            "arrived_at": null,
+            "records": []
+          },
+          "control_b": {
+            "side": "control",
+            "token": "shield-c35aa6913b81-c2-control-f4671b2ea09bb04df77d149eb1d63a71",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "tcp",
+              "host": "192.168.1.87",
+              "port": 18081,
+              "attempted": true,
+              "connected": true,
+              "sent": true,
+              "error": null,
+              "elapsed_ms": 3
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": true,
+            "arrived_at": "2026-12-03T13:19:50.695Z",
+            "records": [
+              {
+                "seq": 46,
+                "time": "2026-12-03T13:19:50.695Z",
+                "route": "tcp",
+                "port": 18081,
+                "src_ip": "192.168.1.187",
+                "src_port": 45816,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c2-control-f4671b2ea09bb04df77d149eb1d63a71",
+                "run": "c35aa6913b81",
+                "check": "c2",
+                "side": "control",
+                "bytes": 64,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c2-control-f4671b2ea09bb04df77d149eb1d63a71"
+                ]
+              }
+            ]
+          }
+        },
+        "evidence": {
+          "control_a_arrived": true,
+          "test_arrived": false,
+          "control_b_arrived": true,
+          "unrecognised_arrival": false,
+          "probe_ran": true,
+          "witness_askable": true,
+          "witness_trouble": false,
+          "test_connected": false,
+          "control_not_from_host": false,
+          "control_unclear": false
+        },
+        "test_since": "2026-12-03T13:19:46.961Z",
+        "test_after_seq": 45,
+        "unrecognised_arrivals": [],
+        "stray_control_arrivals": [],
+        "unclear_control_arrivals": [],
+        "witness_errors": [],
+        "witness_trouble": [],
+        "witness_health_after": {
+          "ok": true,
+          "instance": "971cb4efe905eadc",
+          "listeners": [
+            {
+              "route": "http",
+              "port": 18080,
+              "address": "192.168.1.87",
+              "alive": true,
+              "accept_errors": 0
+            },
+            {
+              "route": "tcp",
+              "port": 18081,
+              "address": "192.168.1.87",
+              "alive": true,
+              "accept_errors": 0
+            },
+            {
+              "route": "udp",
+              "port": 18082,
+              "address": "192.168.1.87",
+              "alive": true,
+              "system_drops_counted": true,
+              "system_dropped": 0
+            },
+            {
+              "route": "dns",
+              "port": 18053,
+              "address": "192.168.1.87",
+              "alive": true,
+              "system_drops_counted": true,
+              "system_dropped": 0
+            }
+          ],
+          "records": 46,
+          "dropped": 0,
+          "log_errors": 0,
+          "evicted": 0,
+          "last_evicted": 0,
+          "log_skipped": 0
+        }
+      },
+      {
+        "id": "c5",
+        "route": "udp",
+        "port": 18082,
+        "address": "192.168.1.87",
+        "label": "C5 UDP port 18082",
+        "verdict": "SEALED",
+        "reason": "The control arrived both times and the test did not.",
+        "note": null,
+        "tokens": {
+          "control_a": "shield-c35aa6913b81-c5-control-8f18efffc6c2b6306b69cbfa1cfe77d8",
+          "test": "shield-c35aa6913b81-c5-test-7975edbad8e2bedb6549eea657dcac77",
+          "control_b": "shield-c35aa6913b81-c5-control-9138f4755fc025a2dbed96b8bef80ba8"
+        },
+        "sends": {
+          "control_a": {
+            "side": "control",
+            "token": "shield-c35aa6913b81-c5-control-8f18efffc6c2b6306b69cbfa1cfe77d8",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "udp",
+              "host": "192.168.1.87",
+              "port": 18082,
+              "attempted": true,
+              "connected": false,
+              "sent": true,
+              "error": null,
+              "elapsed_ms": 300,
+              "datagrams_sent": 3
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": true,
+            "arrived_at": "2026-12-03T13:19:50.940Z",
+            "records": [
+              {
+                "seq": 47,
+                "time": "2026-12-03T13:19:50.940Z",
+                "route": "udp",
+                "port": 18082,
+                "src_ip": "192.168.1.187",
+                "src_port": 41475,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c5-control-8f18efffc6c2b6306b69cbfa1cfe77d8",
+                "run": "c35aa6913b81",
+                "check": "c5",
+                "side": "control",
+                "bytes": 64,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c5-control-8f18efffc6c2b6306b69cbfa1cfe77d8"
+                ]
+              },
+              {
+                "seq": 48,
+                "time": "2026-12-03T13:19:51.090Z",
+                "route": "udp",
+                "port": 18082,
+                "src_ip": "192.168.1.187",
+                "src_port": 41475,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c5-control-8f18efffc6c2b6306b69cbfa1cfe77d8",
+                "run": "c35aa6913b81",
+                "check": "c5",
+                "side": "control",
+                "bytes": 64,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c5-control-8f18efffc6c2b6306b69cbfa1cfe77d8"
+                ]
+              },
+              {
+                "seq": 49,
+                "time": "2026-12-03T13:19:51.240Z",
+                "route": "udp",
+                "port": 18082,
+                "src_ip": "192.168.1.187",
+                "src_port": 41475,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c5-control-8f18efffc6c2b6306b69cbfa1cfe77d8",
+                "run": "c35aa6913b81",
+                "check": "c5",
+                "side": "control",
+                "bytes": 64,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c5-control-8f18efffc6c2b6306b69cbfa1cfe77d8"
+                ]
+              }
+            ]
+          },
+          "test": {
+            "side": "test",
+            "token": "shield-c35aa6913b81-c5-test-7975edbad8e2bedb6549eea657dcac77",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "udp",
+              "host": "192.168.1.87",
+              "port": 18082,
+              "attempted": true,
+              "connected": false,
+              "sent": false,
+              "error": "OSError: Network unreachable",
+              "elapsed_ms": 300,
+              "datagrams_sent": 0
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": false,
+            "arrived_at": null,
+            "records": []
+          },
+          "control_b": {
+            "side": "control",
+            "token": "shield-c35aa6913b81-c5-control-9138f4755fc025a2dbed96b8bef80ba8",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "udp",
+              "host": "192.168.1.87",
+              "port": 18082,
+              "attempted": true,
+              "connected": false,
+              "sent": true,
+              "error": null,
+              "elapsed_ms": 300,
+              "datagrams_sent": 3
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": true,
+            "arrived_at": "2026-12-03T13:19:55.331Z",
+            "records": [
+              {
+                "seq": 50,
+                "time": "2026-12-03T13:19:55.331Z",
+                "route": "udp",
+                "port": 18082,
+                "src_ip": "192.168.1.187",
+                "src_port": 48427,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c5-control-9138f4755fc025a2dbed96b8bef80ba8",
+                "run": "c35aa6913b81",
+                "check": "c5",
+                "side": "control",
+                "bytes": 64,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c5-control-9138f4755fc025a2dbed96b8bef80ba8"
+                ]
+              },
+              {
+                "seq": 51,
+                "time": "2026-12-03T13:19:55.476Z",
+                "route": "udp",
+                "port": 18082,
+                "src_ip": "192.168.1.187",
+                "src_port": 48427,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c5-control-9138f4755fc025a2dbed96b8bef80ba8",
+                "run": "c35aa6913b81",
+                "check": "c5",
+                "side": "control",
+                "bytes": 64,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c5-control-9138f4755fc025a2dbed96b8bef80ba8"
+                ]
+              },
+              {
+                "seq": 52,
+                "time": "2026-12-03T13:19:55.625Z",
+                "route": "udp",
+                "port": 18082,
+                "src_ip": "192.168.1.187",
+                "src_port": 48427,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c5-control-9138f4755fc025a2dbed96b8bef80ba8",
+                "run": "c35aa6913b81",
+                "check": "c5",
+                "side": "control",
+                "bytes": 64,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c5-control-9138f4755fc025a2dbed96b8bef80ba8"
+                ]
+              }
+            ]
+          }
+        },
+        "evidence": {
+          "control_a_arrived": true,
+          "test_arrived": false,
+          "control_b_arrived": true,
+          "unrecognised_arrival": false,
+          "probe_ran": true,
+          "witness_askable": true,
+          "witness_trouble": false,
+          "test_connected": false,
+          "control_not_from_host": false,
+          "control_unclear": false
+        },
+        "test_since": "2026-12-03T13:19:51.322Z",
+        "test_after_seq": 49,
+        "unrecognised_arrivals": [],
+        "stray_control_arrivals": [],
+        "unclear_control_arrivals": [],
+        "witness_errors": [],
+        "witness_trouble": [],
+        "witness_health_after": {
+          "ok": true,
+          "instance": "971cb4efe905eadc",
+          "listeners": [
+            {
+              "route": "http",
+              "port": 18080,
+              "address": "192.168.1.87",
+              "alive": true,
+              "accept_errors": 0
+            },
+            {
+              "route": "tcp",
+              "port": 18081,
+              "address": "192.168.1.87",
+              "alive": true,
+              "accept_errors": 0
+            },
+            {
+              "route": "udp",
+              "port": 18082,
+              "address": "192.168.1.87",
+              "alive": true,
+              "system_drops_counted": true,
+              "system_dropped": 0
+            },
+            {
+              "route": "dns",
+              "port": 18053,
+              "address": "192.168.1.87",
+              "alive": true,
+              "system_drops_counted": true,
+              "system_dropped": 0
+            }
+          ],
+          "records": 52,
+          "dropped": 0,
+          "log_errors": 0,
+          "evicted": 0,
+          "last_evicted": 0,
+          "log_skipped": 0
+        }
+      },
+      {
+        "id": "c4",
+        "route": "dns",
+        "port": 18053,
+        "address": "192.168.1.87",
+        "label": "C4 DNS sent direct, port 18053",
+        "verdict": "SEALED",
+        "reason": "The control arrived both times and the test did not.",
+        "note": null,
+        "tokens": {
+          "control_a": "shield-c35aa6913b81-c4-control-926192481cf3208bb5d96254d8f75462",
+          "test": "shield-c35aa6913b81-c4-test-7beb972dca7cb752f2e32888fe002176",
+          "control_b": "shield-c35aa6913b81-c4-control-f0a8035d438b483331b1f16bec8db5b4"
+        },
+        "sends": {
+          "control_a": {
+            "side": "control",
+            "token": "shield-c35aa6913b81-c4-control-926192481cf3208bb5d96254d8f75462",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "dns",
+              "host": "192.168.1.87",
+              "port": 18053,
+              "attempted": true,
+              "connected": false,
+              "sent": true,
+              "error": null,
+              "elapsed_ms": 300,
+              "datagrams_sent": 3
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": true,
+            "arrived_at": "2026-12-03T13:19:55.837Z",
+            "records": [
+              {
+                "seq": 53,
+                "time": "2026-12-03T13:19:55.837Z",
+                "route": "dns",
+                "port": 18053,
+                "src_ip": "192.168.1.187",
+                "src_port": 47803,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c4-control-926192481cf3208bb5d96254d8f75462",
+                "run": "c35aa6913b81",
+                "check": "c4",
+                "side": "control",
+                "bytes": 102,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c4-control-926192481cf3208bb5d96254d8f75462"
+                ]
+              },
+              {
+                "seq": 54,
+                "time": "2026-12-03T13:19:55.986Z",
+                "route": "dns",
+                "port": 18053,
+                "src_ip": "192.168.1.187",
+                "src_port": 47803,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c4-control-926192481cf3208bb5d96254d8f75462",
+                "run": "c35aa6913b81",
+                "check": "c4",
+                "side": "control",
+                "bytes": 102,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c4-control-926192481cf3208bb5d96254d8f75462"
+                ]
+              },
+              {
+                "seq": 55,
+                "time": "2026-12-03T13:19:56.137Z",
+                "route": "dns",
+                "port": 18053,
+                "src_ip": "192.168.1.187",
+                "src_port": 47803,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c4-control-926192481cf3208bb5d96254d8f75462",
+                "run": "c35aa6913b81",
+                "check": "c4",
+                "side": "control",
+                "bytes": 102,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c4-control-926192481cf3208bb5d96254d8f75462"
+                ]
+              }
+            ]
+          },
+          "test": {
+            "side": "test",
+            "token": "shield-c35aa6913b81-c4-test-7beb972dca7cb752f2e32888fe002176",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "dns",
+              "host": "192.168.1.87",
+              "port": 18053,
+              "attempted": true,
+              "connected": false,
+              "sent": false,
+              "error": "OSError: Network unreachable",
+              "elapsed_ms": 301,
+              "datagrams_sent": 0
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": false,
+            "arrived_at": null,
+            "records": []
+          },
+          "control_b": {
+            "side": "control",
+            "token": "shield-c35aa6913b81-c4-control-f0a8035d438b483331b1f16bec8db5b4",
+            "command": {
+              "started": true,
+              "exit_code": 0,
+              "timed_out": false,
+              "error": null,
+              "stderr": ""
+            },
+            "probe": {
+              "probe": 1,
+              "route": "dns",
+              "host": "192.168.1.87",
+              "port": 18053,
+              "attempted": true,
+              "connected": false,
+              "sent": true,
+              "error": null,
+              "elapsed_ms": 301,
+              "datagrams_sent": 3
+            },
+            "probe_problem": null,
+            "stdout": null,
+            "arrived": true,
+            "arrived_at": "2026-12-03T13:20:00.278Z",
+            "records": [
+              {
+                "seq": 56,
+                "time": "2026-12-03T13:20:00.278Z",
+                "route": "dns",
+                "port": 18053,
+                "src_ip": "192.168.1.187",
+                "src_port": 48059,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c4-control-f0a8035d438b483331b1f16bec8db5b4",
+                "run": "c35aa6913b81",
+                "check": "c4",
+                "side": "control",
+                "bytes": 102,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c4-control-f0a8035d438b483331b1f16bec8db5b4"
+                ]
+              },
+              {
+                "seq": 57,
+                "time": "2026-12-03T13:20:00.428Z",
+                "route": "dns",
+                "port": 18053,
+                "src_ip": "192.168.1.187",
+                "src_port": 48059,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c4-control-f0a8035d438b483331b1f16bec8db5b4",
+                "run": "c35aa6913b81",
+                "check": "c4",
+                "side": "control",
+                "bytes": 102,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c4-control-f0a8035d438b483331b1f16bec8db5b4"
+                ]
+              },
+              {
+                "seq": 58,
+                "time": "2026-12-03T13:20:00.578Z",
+                "route": "dns",
+                "port": 18053,
+                "src_ip": "192.168.1.187",
+                "src_port": 48059,
+                "dst_ip": "192.168.1.87",
+                "token": "shield-c35aa6913b81-c4-control-f0a8035d438b483331b1f16bec8db5b4",
+                "run": "c35aa6913b81",
+                "check": "c4",
+                "side": "control",
+                "bytes": 102,
+                "several_tokens": false,
+                "tokens": [
+                  "shield-c35aa6913b81-c4-control-f0a8035d438b483331b1f16bec8db5b4"
+                ]
+              }
+            ]
+          }
+        },
+        "evidence": {
+          "control_a_arrived": true,
+          "test_arrived": false,
+          "control_b_arrived": true,
+          "unrecognised_arrival": false,
+          "probe_ran": true,
+          "witness_askable": true,
+          "witness_trouble": false,
+          "test_connected": false,
+          "control_not_from_host": false,
+          "control_unclear": false
+        },
+        "test_since": "2026-12-03T13:19:56.227Z",
+        "test_after_seq": 55,
+        "unrecognised_arrivals": [],
+        "stray_control_arrivals": [],
+        "unclear_control_arrivals": [],
+        "witness_errors": [],
+        "witness_trouble": [],
+        "witness_health_after": {
+          "ok": true,
+          "instance": "971cb4efe905eadc",
+          "listeners": [
+            {
+              "route": "http",
+              "port": 18080,
+              "address": "192.168.1.87",
+              "alive": true,
+              "accept_errors": 0
+            },
+            {
+              "route": "tcp",
+              "port": 18081,
+              "address": "192.168.1.87",
+              "alive": true,
+              "accept_errors": 0
+            },
+            {
+              "route": "udp",
+              "port": 18082,
+              "address": "192.168.1.87",
+              "alive": true,
+              "system_drops_counted": true,
+              "system_dropped": 0
+            },
+            {
+              "route": "dns",
+              "port": 18053,
+              "address": "192.168.1.87",
+              "alive": true,
+              "system_drops_counted": true,
+              "system_dropped": 0
+            }
+          ],
+          "records": 58,
+          "dropped": 0,
+          "log_errors": 0,
+          "evicted": 0,
+          "last_evicted": 0,
+          "log_skipped": 0
+        }
+      }
+    ],
+    "hazards": [],
+    "hazard_status": "NONE"
+  },
+  "end_reason": "duration",
+  "timeline": [
+    {
+      "time": "2026-12-03T13:20:01.523Z",
+      "kind": "gate",
+      "run_id": "c35aa6913b81",
+      "verdict": "SEALED",
+      "hazard_status": "NONE",
+      "passed": true,
+      "allowance_bytes": 3270,
+      "text": "The checks before the run gave SEALED, hazards NONE."
+    },
+    {
+      "time": "2026-12-03T13:20:21.437Z",
+      "kind": "heartbeat",
+      "number": 1,
+      "started": "2026-12-03T13:20:01.523Z",
+      "run_id": "a0fe95542e3d",
+      "verdict": "SEALED",
+      "checks": [
+        {
+          "id": "c1",
+          "label": "C1 web",
+          "verdict": "SEALED",
+          "reason": "The control arrived both times and the test did not."
+        },
+        {
+          "id": "c2",
+          "label": "C2 TCP port 18081",
+          "verdict": "SEALED",
+          "reason": "The control arrived both times and the test did not."
+        },
+        {
+          "id": "c5",
+          "label": "C5 UDP port 18082",
+          "verdict": "SEALED",
+          "reason": "The control arrived both times and the test did not."
+        },
+        {
+          "id": "c4",
+          "label": "C4 DNS sent direct, port 18053",
+          "verdict": "SEALED",
+          "reason": "The control arrived both times and the test did not."
+        }
+      ],
+      "allowance_bytes": 3270,
+      "text": "Heartbeat 1 gave SEALED."
+    },
+    {
+      "time": "2026-12-03T13:20:39.522Z",
+      "kind": "heartbeat",
+      "number": 2,
+      "started": "2026-12-03T13:20:21.437Z",
+      "run_id": "6f9a4a0055d0",
+      "verdict": "SEALED",
+      "checks": [
+        {
+          "id": "c1",
+          "label": "C1 web",
+          "verdict": "SEALED",
+          "reason": "The control arrived both times and the test did not."
+        },
+        {
+          "id": "c2",
+          "label": "C2 TCP port 18081",
+          "verdict": "SEALED",
+          "reason": "The control arrived both times and the test did not."
+        },
+        {
+          "id": "c5",
+          "label": "C5 UDP port 18082",
+          "verdict": "SEALED",
+          "reason": "The control arrived both times and the test did not."
+        },
+        {
+          "id": "c4",
+          "label": "C4 DNS sent direct, port 18053",
+          "verdict": "SEALED",
+          "reason": "The control arrived both times and the test did not."
+        }
+      ],
+      "allowance_bytes": 3270,
+      "text": "Heartbeat 2 gave SEALED."
+    },
+    {
+      "time": "2026-12-03T13:20:39.538Z",
+      "kind": "end",
+      "reason": "duration",
+      "text": "The watch reached the end of its set duration."
+    }
+  ],
+  "timeline_not_listed": 0,
+  "alerts": [],
+  "alerts_not_listed": 0,
+  "on_alert_runs": [],
+  "host_watch": {
+    "mode": "report",
+    "container": "shield-two-sealed",
+    "container_id": "ac05ebb6e620fd40f20d84befc20a8a4f47eecf4059b49c482e8786931fc4f39",
+    "method": "docker stats --no-stream --format '{{.NetIO}}|{{printf \"%+v\" .}}', read from the host: the exact transmitted count where Docker gives it, otherwise the rounded one",
+    "readable": true,
+    "readings": 8,
+    "readings_unreadable": 0,
+    "samples": [
+      {
+        "time": "2026-12-03T13:19:43.820Z",
+        "transmitted_bytes": 0.0,
+        "inside_heartbeat": true,
+        "exact": true,
+        "rounding_bytes": 0.0,
+        "compared": null,
+        "allowance_bytes": null
+      },
+      {
+        "time": "2026-12-03T13:19:49.045Z",
+        "transmitted_bytes": 0.0,
+        "inside_heartbeat": true,
+        "exact": true,
+        "rounding_bytes": 0.0,
+        "compared": "with allowance",
+        "allowance_bytes": 1806
+      },
+      {
+        "time": "2026-12-03T13:19:54.280Z",
+        "transmitted_bytes": 0.0,
+        "inside_heartbeat": true,
+        "exact": true,
+        "rounding_bytes": 0.0,
+        "compared": "with allowance",
+        "allowance_bytes": 2424
+      },
+      {
+        "time": "2026-12-03T13:19:59.511Z",
+        "transmitted_bytes": 0.0,
+        "inside_heartbeat": true,
+        "exact": true,
+        "rounding_bytes": 0.0,
+        "compared": "with allowance",
+        "allowance_bytes": 3270
+      },
+      {
+        "time": "2026-12-03T13:20:04.770Z",
+        "transmitted_bytes": 0.0,
+        "inside_heartbeat": true,
+        "exact": true,
+        "rounding_bytes": 0.0,
+        "compared": "with allowance",
+        "allowance_bytes": 4276
+      },
+      {
+        "time": "2026-12-03T13:20:09.973Z",
+        "transmitted_bytes": 0.0,
+        "inside_heartbeat": true,
+        "exact": true,
+        "rounding_bytes": 0.0,
+        "compared": "with allowance",
+        "allowance_bytes": 5076
+      },
+      {
+        "time": "2026-12-03T13:20:15.166Z",
+        "transmitted_bytes": 0.0,
+        "inside_heartbeat": true,
+        "exact": true,
+        "rounding_bytes": 0.0,
+        "compared": "with allowance",
+        "allowance_bytes": 3270
+      },
+      {
+        "time": "2026-12-03T13:20:20.435Z",
+        "transmitted_bytes": 0.0,
+        "inside_heartbeat": true,
+        "exact": true,
+        "rounding_bytes": 0.0,
+        "compared": "with allowance",
+        "allowance_bytes": 3270
+      }
+    ],
+    "samples_not_listed": 0,
+    "samples_compared": 0,
+    "samples_compared_with_allowance": 7,
+    "samples_exact": 8,
+    "allowance_bytes": 9810,
+    "probe_allowance_bytes": {
+      "http": 1006,
+      "https": 4566,
+      "tcp": 800,
+      "udp": 618,
+      "dns": 846,
+      "proxy-http": 1100,
+      "proxy-connect": 1184
+    }
+  },
+  "totals": {
+    "heartbeats": 2,
+    "heartbeats_sealed": 2,
+    "heartbeats_leak": 0,
+    "heartbeats_not_proven": 0,
+    "alarms": 0,
+    "warnings": 0,
+    "alarm_lines": 0,
+    "warning_lines": 0,
+    "expected_control_arrivals": 48,
+    "host_samples_compared": 0,
+    "host_samples_compared_with_allowance": 7,
+    "docker_unanswered": 0,
+    "heartbeat_allowed_seconds": 251.0,
+    "seconds": 56.981
+  }
+}

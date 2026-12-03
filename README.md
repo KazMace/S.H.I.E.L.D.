@@ -6,7 +6,7 @@ Want to run it? See [docs/quick-start.md](docs/quick-start.md).
 
 S.H.I.E.L.D (Safeguarding Humanity: Independent Egress Leak Detection) is an open-source defensive tool that independently checks whether an AI agent test sandbox has any route out, before a run and during it.
 
-**Status: early prototype. Not for production use.** Seven of the twelve planned checks work end to end, against real Docker containers, on one machine. It has been reviewed by AI tools directed by the author, not by an outside person or firm. Details are under [Project status and build order](#project-status-and-build-order).
+**Status: early prototype. Not for production use.** Seven of the twelve planned checks work end to end, against real Docker containers, on one machine. On 3 December 2026 one run was made by hand with the Witness on a second machine on the same home network; it gave LEAK for an open container and SEALED for one with no network ([docs/two-machine-run-2026-12-03/](docs/two-machine-run-2026-12-03/)). It shows nothing about the public internet. It has been reviewed by AI tools directed by the author, not by an outside person or firm. Details are under [Project status and build order](#project-status-and-build-order).
 
 S.H.I.E.L.D was designed, directed and checked by Kaiser Mace and built with AI coding tools. Its security review and blind checks were also done by AI tools he directed. No person or firm outside the project has reviewed it.
 
@@ -117,7 +117,7 @@ Withdrawn, 30 November 2026: on 25 November 2026 this section said that no tool 
 
 The first build plan (steps 0 to 10) is built. Five of the twelve planned checks are not built yet.
 
-- **What works.** The Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine. Each run produces a plain-English report. The watch during a run and the kill switch are built.
+- **What works.** The Witness, the Probe and the Controller are written and tested, and seven of the twelve checks (C1, C2, C4, C5, C8, C11 and C12) work end to end against real Docker containers on one machine. Each run produces a plain-English report. The watch during a run and the kill switch are built. On 3 December 2026 one run was made by hand with the Witness on a second machine on the same home network; it gave LEAK for an open container and SEALED for one with no network ([docs/two-machine-run-2026-12-03/](docs/two-machine-run-2026-12-03/)). It shows nothing about the public internet.
 - **Testing (step 8).** Testing with planted faults and a blind check is done. It found gaps in the tests, and new tests have closed them.
 - **Security review (step 9).** The review found 38 problems. It was done by AI reviewers directed by the author, not by an outside person or firm. The six rated high were fixed first (decisions D39 to D44). A second round fixed the rest, except two (D45 to D50). A third round followed a blind check by an AI checker that ran the tests and planted faults itself (D51). One later decision, D52, narrowed what the kill switch acts on at its alarm level (see the limits below).
 - **Still open from the review.** One problem is not fixed: test traffic always holds the text "shield-", so a filter could block the tests alone. It is kept as a stated limit. One is fixed in part. Both are listed in [docs/build-log.md](docs/build-log.md).

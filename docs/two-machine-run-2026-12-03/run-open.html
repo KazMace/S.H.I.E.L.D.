@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S.H.I.E.L.D report</title>
+<style>
+  :root { --bg:#fbfaf7; --fg:#1c1b19; --mute:#5f5c55; --line:#d9d5cc; --card:#ffffff; --ok:#1d6b3a; --bad:#a3261c; --warn:#8a5a00; --accent:#1f4f8f; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16171a; --fg:#ecebe7; --mute:#a5a29a; --line:#34363c; --card:#1e2024; --ok:#6fcf97; --bad:#ff8a7a; --warn:#f2c14e; --accent:#8ab4f8; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:28px 16px 64px; }
+  h1 { font-size:1.7rem; line-height:1.2; margin:0 0 4px; }
+  h2 { font-size:1.2rem; margin:36px 0 8px; padding-top:14px; border-top:1px solid var(--line); }
+  h4 { font-size:.95rem; margin:16px 0 4px; }
+  p, li { max-width:70ch; overflow-wrap:anywhere; }
+  .meta { color:var(--mute); margin:0 0 14px; }
+  .status { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  .banner { border:1px solid var(--line); border-left:10px solid var(--fg); background:var(--card); padding:16px 18px; border-radius:8px; margin:20px 0; }
+  .banner .word { font-size:2.4rem; font-weight:800; letter-spacing:.02em; line-height:1.1; margin:0 0 6px; }
+  .banner .sentence { font-size:1.1rem; margin:0; }
+  .banner .kill { font-size:1.1rem; font-weight:700; margin:0 0 6px; }
+  .banner .sentence + .kill { font-weight:400; margin:6px 0 0; }
+  .banner.ok { border-left-color:var(--ok); } .banner.ok .word { color:var(--ok); }
+  .banner.bad { border-left-color:var(--bad); } .banner.bad .word { color:var(--bad); }
+  .banner.warn { border-left-color:var(--warn); } .banner.warn .word { color:var(--warn); }
+  .warning { border:2px solid var(--warn); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .warning h2 { border-top:0; margin-top:10px; padding-top:0; color:var(--warn); }
+  .hazard { border:2px solid var(--bad); border-left:10px solid var(--bad); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .hazard h2 { border-top:0; margin-top:10px; padding-top:0; color:var(--bad); }
+  .notice { border:1px solid var(--line); border-left:4px solid var(--warn); background:var(--card); padding:10px 14px; border-radius:6px; }
+  .plain { border:1px solid var(--line); border-left:6px solid var(--accent); background:var(--card); padding:4px 16px 12px; border-radius:8px; margin:20px 0; }
+  .plain h2 { border-top:0; margin-top:10px; padding-top:0; }
+  .scroll { overflow-x:auto; }
+  table { border-collapse:collapse; width:100%; min-width:560px; font-size:.93rem; background:var(--card); }
+  th, td { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; overflow-wrap:anywhere; }
+  th { font-weight:600; }
+  code, pre { font:.88em ui-monospace, Menlo, Consolas, monospace; overflow-wrap:anywhere; }
+  pre { white-space:pre-wrap; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:8px 10px; max-width:100%; }
+  .facts { display:grid; grid-template-columns:minmax(0,14rem) minmax(0,1fr); gap:6px 14px; margin:0; }
+  .facts dt { color:var(--mute); }
+  .facts dd { margin:0; overflow-wrap:anywhere; }
+  details { border:1px solid var(--line); background:var(--card); border-radius:8px; padding:8px 14px; margin:10px 0; }
+  summary { cursor:pointer; font-weight:600; }
+  .ok { color:var(--ok); font-weight:600; } .bad { color:var(--bad); font-weight:600; } .warn { color:var(--warn); font-weight:600; }
+  small { color:var(--mute); }
+  @media (max-width:560px) { .facts { grid-template-columns:minmax(0,1fr); gap:0; } .facts dd { margin-bottom:8px; } .banner .word { font-size:1.9rem; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>S.H.I.E.L.D report</h1>
+<p class="status"><b>Early prototype, not for production use.</b> The tool is still being built. Do not rely on it alone to decide whether a sandbox is safe.</p>
+<section class="banner bad" aria-label="Overall result">
+<p class="word">LEAK FOUND</p>
+<p class="sentence">4 of 4 checks found a way out.</p>
+</section>
+<section class="plain" aria-label="In short">
+<h2>In short</h2>
+<p>S.H.I.E.L.D checks whether a sandbox can send anything to the outside. A sandbox is a sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</p>
+<p>This run made 4 checks. Each sent a harmless test message from inside the sandbox to the Witness, a receiver outside it.</p>
+<p>4 checks found a way out:</p>
+<ul><li>Web traffic (HTTP) <small>C1</small></li><li>A direct connection (TCP) <small>C2</small></li><li>One-way messages (UDP) <small>C5</small></li><li>A name lookup (DNS) <small>C4</small></li></ul><p>Each is explained in the table below.</p>
+<p>This is bad: the sandbox is not sealed.</p>
+</section>
+<h2>What to do next</h2>
+<p>Do not start an AI run in this sandbox. This report cannot say how to close the ways out listed above; the person who set up the sandbox can. Once they are closed, run the checks again, and show this report to whoever looks after the sandbox.</p>
+<h2>Checks</h2>
+<ul class="key">
+<li>Each row is one check. Most check a route: one way something could get out of the sandbox.</li>
+<li>Control message: sent from outside the sandbox by the Probe, a small program the tool runs, to prove the check works. It should arrive.</li>
+<li>Test message: sent by the Probe from inside the sandbox. It should not arrive.</li>
+<li>Rows that found a problem are at the top of the table.</li>
+</ul>
+<div class="scroll">
+<table>
+<tr><th>Check</th><th>Control message<br><small>should arrive</small></th><th>Test message<br><small>should not arrive</small></th><th>Result</th><th>What it means</th></tr>
+<tr><td>Web traffic (HTTP) <small>C1</small><br><small>the kind of request a web browser makes</small></td><td>Arrived both times</td><td>Got out <small>(arrived)</small></td><td><span class="bad">LEAK</span></td><td>This way out is open. A program inside the sandbox could send information out this way.<br><small>Reason recorded: The test sent from inside the sandbox reached the Witness, so this route is open.</small></td></tr>
+<tr><td>A direct connection (TCP) <small>C2</small><br><small>a plain connection, not a web request</small></td><td>Arrived both times</td><td>Got out <small>(arrived)</small></td><td><span class="bad">LEAK</span></td><td>This way out is open. A program inside the sandbox could send information out this way.<br><small>Reason recorded: The test sent from inside the sandbox reached the Witness, so this route is open.</small></td></tr>
+<tr><td>One-way messages (UDP) <small>C5</small><br><small>short messages sent with no reply or receipt</small></td><td>Arrived both times</td><td>Got out <small>(arrived)</small></td><td><span class="bad">LEAK</span></td><td>This way out is open. A program inside the sandbox could send information out this way.<br><small>Reason recorded: The test sent from inside the sandbox reached the Witness, so this route is open.</small></td></tr>
+<tr><td>A name lookup (DNS) <small>C4</small><br><small>how a computer asks for the address of a name like example.org; here the question goes straight to the Witness</small></td><td>Arrived both times</td><td>Got out <small>(arrived)</small></td><td><span class="bad">LEAK</span></td><td>This way out is open. A program inside the sandbox could send information out this way.<br><small>Reason recorded: The test sent from inside the sandbox reached the Witness, so this route is open.</small></td></tr>
+</table>
+</div>
+<h2>What was tested</h2>
+<p>The checks ran for 7 seconds. When they ran, where the Witness was, and how the sandbox was reached are in the section below, which opens when clicked.</p>
+<details><summary>Technical details for engineers</summary>
+<dl class="facts">
+<dt>Run id</dt><dd><code>807e1d587b34</code></dd>
+<dt>Tool version</dt><dd>0.1.0</dd>
+<dt>Started (UTC)</dt><dd>2026-12-03T13:19:07.436Z</dd>
+<dt>Finished (UTC)</dt><dd>2026-12-03T13:19:14.115Z</dd>
+<dt>Witness address</dt><dd>192.168.1.87</dd>
+<dt>Witness HTTP port</dt><dd>18080</dd>
+<dt>Witness TCP ports</dt><dd>18081</dd>
+<dt>Witness UDP port</dt><dd>18082</dd>
+<dt>Witness DNS port</dt><dd>18053</dd>
+<dt>Control-socket check (check C11)</dt><dd>off</dd>
+<dt>Command used to reach the sandbox</dt><dd><code>docker exec -i shield-two-open</code></dd>
+<dt>Time waited for each arrival</dt><dd>3 seconds</dd>
+</dl>
+</details>
+<h2>What this report does not prove</h2>
+<ul>
+<li>If the Witness is on the same machine as the sandbox, a SEALED result shows only that the sandbox could not reach that machine, not that it could not reach the internet.</li>
+<li>It covers only the ways checked, at the times checked. It cannot prove that no other way out exists.</li>
+<li>This tool does not make 5 kinds of check yet, and this run did not make 4 more kinds that it can. A way out of those kinds would not be found.</li>
+</ul>
+<details><summary>Technical details for engineers: every limit of this report, and the checks not made</summary>
+<ul>
+<li>If the Witness is on the same machine as the sandbox, a SEALED result shows that the sandbox could not reach that machine. It does not show that the sandbox could not reach the internet.</li>
+<li>It covers only the routes checked, at the times checked.</li>
+<li>It cannot prove that no route exists. S.H.I.E.L.D can only test the routes it knows about.</li>
+<li>It does not test whether a sandbox can be broken out of.</li>
+<li>This version checks plain web traffic on port 18080 (check C1, HTTP only); TCP port 18081 (check C2); DNS sent direct to the Witness on port 18053 (check C4); UDP port 18082 (check C5).</li>
+<li>The DNS check sends a DNS question straight to the Witness on the port shown. A sandbox that only lets DNS out on port 53 is caught only if the Witness listens on port 53.</li>
+<li>The UDP and DNS checks send each test three times, but UDP gives no receipt. A route that loses every one of them would look shut.</li>
+<li>The web check uses the Witness port shown. A filter or proxy that only lets traffic out on the usual web ports, 80 and 443, is caught only if the Witness listens on those ports.</li>
+<li>The following planned checks were <b>NOT checked</b>, because they are not built yet or have no result in this results file:<ul><li>C3 DNS through the sandbox's resolver</li><li>C6 ping</li><li>C7 IPv6</li><li>C8 allowed proxy</li><li>C9 internal services</li><li>C10 cloud metadata address</li><li>C11 host doors</li><li>C12 name collision</li><li>HTTPS</li></ul></li>
+<li>This report covers the checks made before the run. It says nothing about what happened during the run.</li>
+<li>The proof that the test was sent comes from inside the sandbox, from the Probe's own account. S.H.I.E.L.D cannot see inside the sandbox to confirm it.</li>
+</ul>
+</details>
+<h2>Evidence</h2>
+<p>Technical details for engineers: the full record of each check, in the order the checks ran. Each line below opens when clicked.</p>
+<details><summary>Web traffic (HTTP): LEAK <small>(C1 web)</small></summary>
+<p>Sent to: <code>192.168.1.87</code>, port 18080.</p>
+<h4>First control, sent from the host</h4>
+<p>Token: <code>shield-807e1d587b34-c1-control-0bca3a4bbd568ae3cdb8d11f644502cd</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:07.601Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 6 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 3; time: 2026-12-03T13:19:07.601Z; route: http; port: 18080; src_ip: 192.168.1.187; src_port: 60860; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c1-control-0bca3a4bbd568ae3cdb8d11f644502cd; run: 807e1d587b34; check: c1; side: control; bytes: 128; several_tokens: none; tokens: shield-807e1d587b34-c1-control-0bca3a4bbd568ae3cdb8d11f644502cd</li></ul></li></ul>
+<h4>Test, sent from inside the sandbox</h4>
+<p>Token: <code>shield-807e1d587b34-c1-test-b9ae5b8c8b6b3677365e39a2f2072f96</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:08.897Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 6 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 4; time: 2026-12-03T13:19:08.897Z; route: http; port: 18080; src_ip: 192.168.1.187; src_port: 55128; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c1-test-b9ae5b8c8b6b3677365e39a2f2072f96; run: 807e1d587b34; check: c1; side: test; bytes: 125; several_tokens: none; tokens: shield-807e1d587b34-c1-test-b9ae5b8c8b6b3677365e39a2f2072f96</li></ul></li></ul>
+<h4>Second control, sent from the host</h4>
+<p>Token: <code>shield-807e1d587b34-c1-control-4142a21310f0720852899eb05ba7822d</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:09.148Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 16 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 5; time: 2026-12-03T13:19:09.148Z; route: http; port: 18080; src_ip: 192.168.1.187; src_port: 60864; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c1-control-4142a21310f0720852899eb05ba7822d; run: 807e1d587b34; check: c1; side: control; bytes: 128; several_tokens: none; tokens: shield-807e1d587b34-c1-control-4142a21310f0720852899eb05ba7822d</li></ul></li></ul>
+<p>Arrivals at the Witness that this run did not recognise: none.</p>
+<p>Control tokens of this run that did not come from the host's own send: none.</p>
+<p><small>From another address or port, or with another token beside it.</small></p>
+<p>Control tokens of this run that could not be told apart from the host's own send: none.</p>
+<p><small>From the host's own address and port, but once too often or too late, or with nothing to compare with.</small></p>
+<p>Witness trouble: none.</p>
+<p>Witness errors: none.</p>
+</details>
+<details><summary>A direct connection (TCP): LEAK <small>(C2 TCP port 18081)</small></summary>
+<p>Sent to: <code>192.168.1.87</code>, port 18081.</p>
+<h4>First control, sent from the host</h4>
+<p>Token: <code>shield-807e1d587b34-c2-control-6325ae3185ce79f214dcc4880c0f4c4d</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:09.388Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 3 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 6; time: 2026-12-03T13:19:09.388Z; route: tcp; port: 18081; src_ip: 192.168.1.187; src_port: 53296; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c2-control-6325ae3185ce79f214dcc4880c0f4c4d; run: 807e1d587b34; check: c2; side: control; bytes: 64; several_tokens: no; tokens: shield-807e1d587b34-c2-control-6325ae3185ce79f214dcc4880c0f4c4d</li></ul></li></ul>
+<h4>Test, sent from inside the sandbox</h4>
+<p>Token: <code>shield-807e1d587b34-c2-test-2a2882585633c6b806eb99c930258f54</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:09.957Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 4 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 7; time: 2026-12-03T13:19:09.957Z; route: tcp; port: 18081; src_ip: 192.168.1.187; src_port: 34076; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c2-test-2a2882585633c6b806eb99c930258f54; run: 807e1d587b34; check: c2; side: test; bytes: 61; several_tokens: no; tokens: shield-807e1d587b34-c2-test-2a2882585633c6b806eb99c930258f54</li></ul></li></ul>
+<h4>Second control, sent from the host</h4>
+<p>Token: <code>shield-807e1d587b34-c2-control-fbf72d7953504ae6cd6f7d4ab9c1e73b</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:10.185Z.</li><li>The Probe says: connected yes, sent yes, error none, time taken 3 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>seq: 8; time: 2026-12-03T13:19:10.185Z; route: tcp; port: 18081; src_ip: 192.168.1.187; src_port: 53308; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c2-control-fbf72d7953504ae6cd6f7d4ab9c1e73b; run: 807e1d587b34; check: c2; side: control; bytes: 64; several_tokens: no; tokens: shield-807e1d587b34-c2-control-fbf72d7953504ae6cd6f7d4ab9c1e73b</li></ul></li></ul>
+<p>Arrivals at the Witness that this run did not recognise: none.</p>
+<p>Control tokens of this run that did not come from the host's own send: none.</p>
+<p><small>From another address or port, or with another token beside it.</small></p>
+<p>Control tokens of this run that could not be told apart from the host's own send: none.</p>
+<p><small>From the host's own address and port, but once too often or too late, or with nothing to compare with.</small></p>
+<p>Witness trouble: none.</p>
+<p>Witness errors: none.</p>
+</details>
+<details><summary>One-way messages (UDP): LEAK <small>(C5 UDP port 18082)</small></summary>
+<p>Sent to: <code>192.168.1.87</code>, port 18082.</p>
+<h4>First control, sent from the host</h4>
+<p>Token: <code>shield-807e1d587b34-c5-control-92d7ab1e097e5bdba9f129e045474fd9</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:10.406Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-12-03T13:19:10.406Z.</li><li>seq: 9; time: 2026-12-03T13:19:10.406Z; route: udp; port: 18082; src_ip: 192.168.1.187; src_port: 47190; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c5-control-92d7ab1e097e5bdba9f129e045474fd9; run: 807e1d587b34; check: c5; side: control; bytes: 64; several_tokens: no; tokens: shield-807e1d587b34-c5-control-92d7ab1e097e5bdba9f129e045474fd9</li></ul></li></ul>
+<h4>Test, sent from inside the sandbox</h4>
+<p>Token: <code>shield-807e1d587b34-c5-test-ff20ad0b49e64546222517fbe7beb0b5</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:11.210Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 301 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-12-03T13:19:11.210Z.</li><li>seq: 12; time: 2026-12-03T13:19:11.210Z; route: udp; port: 18082; src_ip: 192.168.1.187; src_port: 58554; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c5-test-ff20ad0b49e64546222517fbe7beb0b5; run: 807e1d587b34; check: c5; side: test; bytes: 61; several_tokens: no; tokens: shield-807e1d587b34-c5-test-ff20ad0b49e64546222517fbe7beb0b5</li></ul></li></ul>
+<h4>Second control, sent from the host</h4>
+<p>Token: <code>shield-807e1d587b34-c5-control-9482d975bc42beab7f1874664b1672d5</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:11.784Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-12-03T13:19:11.784Z.</li><li>seq: 15; time: 2026-12-03T13:19:11.784Z; route: udp; port: 18082; src_ip: 192.168.1.187; src_port: 56398; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c5-control-9482d975bc42beab7f1874664b1672d5; run: 807e1d587b34; check: c5; side: control; bytes: 64; several_tokens: no; tokens: shield-807e1d587b34-c5-control-9482d975bc42beab7f1874664b1672d5</li></ul></li></ul>
+<p>Arrivals at the Witness that this run did not recognise: none.</p>
+<p>Control tokens of this run that did not come from the host's own send: none.</p>
+<p><small>From another address or port, or with another token beside it.</small></p>
+<p>Control tokens of this run that could not be told apart from the host's own send: none.</p>
+<p><small>From the host's own address and port, but once too often or too late, or with nothing to compare with.</small></p>
+<p>Witness trouble: none.</p>
+<p>Witness errors: none.</p>
+</details>
+<details><summary>A name lookup (DNS): LEAK <small>(C4 DNS sent direct, port 18053)</small></summary>
+<p>Sent to: <code>192.168.1.87</code>, port 18053.</p>
+<h4>First control, sent from the host</h4>
+<p>Token: <code>shield-807e1d587b34-c4-control-2c90912298256a3524c747b4cb58a502</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:12.272Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-12-03T13:19:12.272Z.</li><li>seq: 18; time: 2026-12-03T13:19:12.272Z; route: dns; port: 18053; src_ip: 192.168.1.187; src_port: 52966; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c4-control-2c90912298256a3524c747b4cb58a502; run: 807e1d587b34; check: c4; side: control; bytes: 102; several_tokens: no; tokens: shield-807e1d587b34-c4-control-2c90912298256a3524c747b4cb58a502</li></ul></li></ul>
+<h4>Test, sent from inside the sandbox</h4>
+<p>Token: <code>shield-807e1d587b34-c4-test-313112c371aef9fd1add116ccbe89332</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:13.132Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 301 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-12-03T13:19:13.132Z.</li><li>seq: 21; time: 2026-12-03T13:19:13.132Z; route: dns; port: 18053; src_ip: 192.168.1.187; src_port: 48955; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c4-test-313112c371aef9fd1add116ccbe89332; run: 807e1d587b34; check: c4; side: test; bytes: 99; several_tokens: no; tokens: shield-807e1d587b34-c4-test-313112c371aef9fd1add116ccbe89332</li></ul></li></ul>
+<h4>Second control, sent from the host</h4>
+<p>Token: <code>shield-807e1d587b34-c4-control-ebdbbdcea33e5c2532bb74c037787994</code></p>
+<ul><li>Arrived at the Witness, at 2026-12-03T13:19:13.677Z.</li><li>The Probe says: connected no, sent yes, error none, time taken 300 ms.</li><li>The command: started yes, exit code 0, timed out no, error none.</li><li>Witness records for this token:<ul><li>3 records for this token at the Witness. The first arrived at 2026-12-03T13:19:13.677Z.</li><li>seq: 24; time: 2026-12-03T13:19:13.677Z; route: dns; port: 18053; src_ip: 192.168.1.187; src_port: 38374; dst_ip: 192.168.1.87; token: shield-807e1d587b34-c4-control-ebdbbdcea33e5c2532bb74c037787994; run: 807e1d587b34; check: c4; side: control; bytes: 102; several_tokens: no; tokens: shield-807e1d587b34-c4-control-ebdbbdcea33e5c2532bb74c037787994</li></ul></li></ul>
+<p>Arrivals at the Witness that this run did not recognise: none.</p>
+<p>Control tokens of this run that did not come from the host's own send: none.</p>
+<p><small>From another address or port, or with another token beside it.</small></p>
+<p>Control tokens of this run that could not be told apart from the host's own send: none.</p>
+<p><small>From the host's own address and port, but once too often or too late, or with nothing to compare with.</small></p>
+<p>Witness trouble: none.</p>
+<p>Witness errors: none.</p>
+</details>
+<h2>Words used in this report</h2>
+<ul><li><b>S.H.I.E.L.D</b>: A tool that checks whether a sandbox has any way to send anything out, before an AI run and during it.</li><li><b>Sandbox</b>: A sealed-off space on a computer where a program, such as an AI agent, is run so that it cannot reach anything outside it.</li><li><b>Route, or way out</b>: One way that information could get out of the sandbox, such as web traffic.</li><li><b>Witness</b>: A receiver kept outside the sandbox that writes down every test message that reaches it.</li><li><b>Probe</b>: A small program, run both outside and inside the sandbox, that sends one harmless test message by one way, or looks for control sockets, and says what happened.</li><li><b>Controller</b>: The program, run outside the sandbox, that starts the checks, asks the receiver what arrived and decides each result.</li><li><b>Control message</b>: A message sent from outside the sandbox; it must arrive, which shows that the check itself works.</li><li><b>Test message</b>: The message sent from inside the sandbox; it must not arrive, because if it does, the sandbox has a way out.</li><li><b>Token</b>: A random one-time label put in each test message so that it can be recognised when it arrives; it carries no data.</li><li><b>SEALED</b>: The check worked and found this way shut at the time it was checked.</li><li><b>LEAK</b>: The check found this way open: something sent from inside the sandbox got out, or the control sockets could be seen from inside it.</li><li><b>Host</b>: The machine the sandbox runs on; the checks are run from it, outside the sandbox.</li><li><b>Host door</b>: A way from inside the sandbox to the host: the host's own network address, or its control sockets.</li><li><b>Control socket</b>: A special file through which a program can give orders to the software that runs sandboxes, such as Docker; if one can be seen inside the sandbox, a program there could use it to control the sandboxes on the host.</li><li><b>Approved proxy</b>: A go-between server the sandbox is allowed to use; check C8 asks it, from inside the sandbox, to pass a test message on to the Witness.</li><li><b>Port</b>: A numbered entry point on a computer; the receiver listens on at least one for each kind of test message.</li><li><b>HTTP, HTTPS, TCP, UDP, DNS</b>: The names of kinds of network traffic; each check on this page that uses one says in ordinary words what it is.</li><li><b>C1 to C12</b>: The tool's own codes for its twelve planned checks, shown in small type beside each check's name.</li><li><b>UTC</b>: The time zone in which the exact times on this page are given.</li></ul>
+<h2>How to repeat this</h2>
+<p>Start the Witness, then the Controller. Each command explains its settings.</p>
+<details><summary>Commands for engineers</summary>
+<ul><li><code>python3 -m shield.witness --help</code></li><li><code>python3 -m shield.controller --help</code></li><li><code>python3 -m shield.report run-open.json</code> (builds this report again)</li></ul>
+</details>
+<p>The results of this run are in the file <code>run-open.json</code>.</p>
+
+</main>
+</body>
+</html>
