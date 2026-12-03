@@ -16,7 +16,7 @@ Both machines ran commit 0a6647f. The admin channel went through an SSH tunnel, 
 - Controller on a container with Docker's default network: LEAK on web, TCP, UDP and DNS. Exit code 1.
 - Controller on a container with no network: SEALED on all four. The controls arrived both times and the tests did not. Exit code 0.
 - Watch on the container with no network for 40 seconds: the gate was SEALED, two heartbeats were SEALED, no alarm. Exit code 0.
-- Watch with `--watch-anyway --kill-on leak` on the open container: the network was cut 0.7 seconds after the alarm and the container was stopped 3.7 seconds after it, confirmed by Docker. Exit code 4.
+- Watch with `--watch-anyway --kill-on leak` on the open container: the network was cut 0.7 seconds after the alarm that set the kill switch off and the container was stopped 3.7 seconds after it, confirmed by Docker. That alarm (`gate-not-passed`) is raised when the watch starts, once the checks before the run have finished. The first of those checks had raised its own alarm for a test that arrived 7.2 seconds earlier, so the network was cut 7.9 seconds, and the container stopped 11.0 seconds, after the first alarm of the run. Exit code 4.
 - The Witness's own log holds 113 arrivals, all from the server's address (192.168.1.187). Tests arrived only in the two runs on the open container.
 
 ## The files
