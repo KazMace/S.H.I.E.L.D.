@@ -184,7 +184,13 @@ DockerFn = Callable[[list[str], float], CommandResult]
 
 
 def run_docker(args: list[str], timeout: float) -> CommandResult:
-    """Run `docker ARGS` on the host as a list, never through a shell, with a time limit."""
+    """Run `docker ARGS` on the host as a list, never through a shell, with a time limit.
+
+    It runs in a session of its own (WS-2). A closed terminal sends SIGHUP to the
+    whole job, and Ctrl+C sends SIGINT to it; neither may stop a docker stop or a
+    docker network disconnect half-way. At the time limit subprocess.run kills
+    the command itself, by its own process id, so the limit still holds.
+    """
     try:
         completed = subprocess.run(
             ["docker", *args],
@@ -194,6 +200,7 @@ def run_docker(args: list[str], timeout: float) -> CommandResult:
             errors="replace",
             timeout=timeout,
             check=False,
+            start_new_session=True,
         )
     except subprocess.TimeoutExpired:
         return CommandResult(None, "", "", f"docker {args[0]} took too long and was stopped")

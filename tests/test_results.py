@@ -14,8 +14,11 @@ import io
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
+import urllib.parse
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
@@ -1732,31 +1735,209 @@ class PlainResultsPageTests(PageTestCase):
         self.assertEqual(statuses(page)[2], "not met")
 
 
+# SHD-268: every way a page or document can link to the results page. A plain mention in a code
+# span, such as `docs/results.html`, is not a link and is allowed.
+RESULTS_LINKS = re.compile(
+    r"""
+      \]\s*\(\s*<?[^)]*results\.html                                    # Markdown [text](docs/results.html)
+    | ^[ \t]*\[[^\]\n]+\]:[ \t]*<?[^\s>]*results\.html                  # Markdown [ref]: docs/results.html
+    | \b(?:href|src|action|formaction|data|poster|cite|background|srcset|ping|longdesc|manifest|icon)
+        \s*=\s*["']?[^"'>\n]*results\.html                              # HTML attribute, quoted or not
+    | \b(?:url|uri|link|homepage|website|repository|documentation)
+        \s*[:=]\s*["']?[^\s"'`]*results\.html                           # url: or url= (YAML, CFF, TOML, meta)
+    | url\(\s*["']?[^)\n]*results\.html                                 # CSS url(...)
+    | <[^<>\s]*results\.html[^<>\s]*>                                   # autolink, or reST `text <x>`_
+    | \b(?:https?|ftp|file)://[^\s<>"')\]]*results\.html                # a bare web address
+    | \bwww\.[^\s<>"')\]]*results\.html                                 # a bare www. address
+    | ^[ \t]*\.\.[ \t]+_[^:\n]*:[ \t]*\S*results\.html                  # reST .. _name: docs/results.html
+    | \b(?:link|xref):[^\s\[]*results\.html                             # AsciiDoc link:docs/results.html[]
+    | \[\[[^\]\n]*results\.html                                         # wiki [[docs/results.html]]
+    """,
+    re.I | re.M | re.X,
+)
+SKIPPED_FOLDERS = {".git", ".claude", "reports", "__pycache__", ".venv", "node_modules",
+                   ".mypy_cache", ".ruff_cache", ".pytest_cache"}  # fmt: skip
+
+
+class TagValues(HTMLParser):
+    """Every attribute value of every tag, and the text of style and script elements."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.values: list[str] = []
+        self.inside: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.values += [value for _name, value in attrs if value]
+        self.inside = tag if tag in ("style", "script") else None
+
+    def handle_data(self, data: str) -> None:
+        if self.inside:
+            self.values.append(data)
+
+
+def links_to_results_page(text: str, is_html: bool = False) -> list[str]:
+    """Every link to results.html in `text`. In any file, a tag whose attribute (or a style or
+    script) names results.html counts, with HTML entities and %-escapes decoded. In a file that
+    is not HTML, every Markdown, reST, AsciiDoc, YAML and plain-address form counts too. Text
+    on an HTML page is not a link, so only its tags are read."""
+    tags = TagValues()
+    tags.feed(text)
+    tags.close()
+    found = [value for value in tags.values if re.search(r"results\.html", urllib.parse.unquote(value), re.I)]
+    if not is_html:
+        unescaped = html.unescape(text)
+        for version in (text, unescaped, urllib.parse.unquote(unescaped)):
+            found += [match.group(0) for match in RESULTS_LINKS.finditer(version)]
+    return found
+
+
+# Modules that reach the network or start a process (SHD-268). The script's own import lines
+# must name none of them.
+NETWORK_AND_PROCESS_MODULES = {
+    "socket", "_socket", "socketserver", "ssl", "_ssl", "http", "urllib", "urllib3", "requests",
+    "httpx", "aiohttp", "ftplib", "smtplib", "smtpd", "poplib", "imaplib", "nntplib", "telnetlib",
+    "xmlrpc", "asyncio", "asyncore", "asynchat", "selectors", "select", "subprocess",
+    "_posixsubprocess", "multiprocessing", "_multiprocessing", "concurrent", "webbrowser", "pty",
+    "ctypes", "_ctypes", "wsgiref", "paramiko", "websocket", "websockets", "grpc", "pycurl", "socks",
+}  # fmt: skip
+# Names in os that start a process. `from os import system` names one on an import line.
+OS_PROCESS_NAMES = re.compile(r"system|popen|fork|forkpty|exec\w*|spawn\w*|posix_spawnp?|kill\w*|startfile")
+
+
+def imported_names(source: str) -> tuple[set[str], list[str]]:
+    """The top-level modules the code imports, read with ast, and the problems found: an import
+    whose name is not written in the code, or code run from text."""
+    imported: set[str] = set()
+    problems: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported.add(node.module.split(".")[0])
+            if node.level or node.module in ("importlib", "builtins"):
+                imported |= {alias.name.split(".")[0] for alias in node.names}
+            if node.module == "os":
+                problems += [f"from os import {a.name}" for a in node.names if OS_PROCESS_NAMES.fullmatch(a.name)]
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if name in ("__import__", "import_module"):
+                first = node.args[0] if node.args else None
+                if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                    imported.add(first.value.lstrip(".").split(".")[0])
+                else:
+                    problems.append(f"line {node.lineno}: an import whose name is not written in the code")
+            elif name in ("exec", "eval", "compile") and isinstance(func, ast.Name):
+                problems.append(f"line {node.lineno}: {name}() runs code made from text")
+    return imported, problems
+
+
 class LinkTests(unittest.TestCase):
     def test_nothing_links_to_the_results_page(self) -> None:
-        pattern = re.compile(r"""href\s*=\s*["'][^"']*results\.html|\]\([^)]*results\.html""", re.I)
+        """Every file in the repository except Python code is read, whatever its type, and no
+        file may link to results.html in any form, not even the results page itself."""
+        scanned = 0
         for folder, dirs, names in os.walk(ROOT):
-            dirs[:] = [d for d in dirs if d not in (".git", "reports", "__pycache__", ".venv")]
+            dirs[:] = [d for d in dirs if d not in SKIPPED_FOLDERS]
             for name in names:
-                if not name.endswith((".html", ".md", ".txt", ".cff", ".toml", ".yml", ".yaml")):
-                    continue
                 path = Path(folder) / name
-                if path == ROOT / "docs" / "results.html":
+                if name.endswith((".py", ".pyc")) or path.is_symlink() or not path.is_file():
                     continue
-                text = path.read_text(encoding="utf-8", errors="replace")
-                self.assertIsNone(pattern.search(text), f"{path} links to the results page")
+                data = path.read_bytes()
+                if b"\0" in data:
+                    continue  # Not text.
+                scanned += 1
+                is_html = name.lower().endswith((".html", ".htm", ".xhtml", ".svg"))
+                found = links_to_results_page(data.decode("utf-8", errors="replace"), is_html)
+                self.assertEqual(found, [], f"{path} links to the results page")
+        self.assertGreater(scanned, 10, "too few files were read; the walk missed the repository")
+
+    def test_the_link_finder_sees_every_link_form(self) -> None:
+        """If the finder missed a form, the test above would prove nothing for it."""
+        links = [
+            "[the page](docs/results.html)", "[the page]( <docs/results.html> )",
+            "[the page][res]\n\n[res]: docs/results.html", "  [res]: <./docs/results.html>",
+            '<a href="docs/results.html">', "<a href='docs/results.html'>", "<a href=docs/results.html>",
+            '<A HREF = "Docs/Results.HTML">', '<a href="docs/results&#46;html">',
+            '<a href="docs/results%2Ehtml">', '<iframe src="results.html">',
+            '<meta http-equiv="refresh" content="0; url=docs/results.html">',
+            "<https://example.org/shield/docs/results.html>", "see https://example.org/docs/results.html",
+            "www.example.org/docs/results.html", "`the page <docs/results.html>`_",
+            ".. _page: docs/results.html", "link:docs/results.html[the page]", "[[docs/results.html]]",
+            "url: https://example.org/docs/results.html", 'url: "docs/results.html"',
+            "documentation = 'docs/results.html'", "background: url(docs/results.html)",
+        ]  # fmt: skip
+        for text in links:
+            with self.subTest(text=text):
+                self.assertNotEqual(links_to_results_page(text), [])
+        on_a_page = [
+            '<a href="docs/results.html">', "<a href='docs/results.html'>", "<a href=docs/results.html>",
+            '<A HREF="./Docs/Results.HTML">', '<a href="docs/results&#46;html">', '<a href="results%2Ehtml">',
+            '<meta http-equiv="refresh" content="0; url=docs/results.html">', '<iframe src="results.html">',
+            '<link rel="next" href="results.html">', "<style>a { background: url(results.html) }</style>",
+            '<div onclick="location=\'results.html\'">', '<form action="results.html">',
+        ]  # fmt: skip
+        for text in on_a_page:
+            with self.subTest(text=text, page=True):
+                self.assertNotEqual(links_to_results_page(text, is_html=True), [])
+        mentions = [
+            "`docs/results.html` was made again", "writes one page, `docs/results.html`, with no links",
+            "python3 demo/results_page.py --out docs/results.html", "the link: `docs/results.html`",
+            "<code>docs/results.html</code>", "an unquoted `href` or an autolink to results.html",
+        ]  # fmt: skip
+        for text in mentions:
+            with self.subTest(text=text):
+                self.assertEqual(links_to_results_page(text), [])
+        page_text = "<p>missed: href=results.html, autolink &lt;https://example.org/docs/results.html&gt;</p>"
+        self.assertEqual(links_to_results_page(page_text, is_html=True), [])
 
     def test_the_script_has_no_network_import(self) -> None:
-        tree = ast.parse((ROOT / "demo" / "results_page.py").read_text(encoding="utf-8"))
-        imported: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported |= {a.name.split(".")[0] for a in node.names}
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module.split(".")[0])
-        forbidden = {"socket", "ssl", "urllib", "http", "ftplib", "smtplib", "requests", "webbrowser",
-                     "subprocess", "xmlrpc", "telnetlib", "asyncio", "selectors"}  # fmt: skip
-        self.assertEqual(imported & forbidden, set())
+        imported, problems = imported_names((ROOT / "demo" / "results_page.py").read_text(encoding="utf-8"))
+        self.assertEqual(imported & NETWORK_AND_PROCESS_MODULES, set())
+        self.assertEqual(problems, [])
+
+    def test_the_import_reader_sees_every_kind_of_import(self) -> None:
+        """If the reader missed a form, the test above would prove nothing for it."""
+        caught = {
+            "import socketserver": "socketserver", "import _socket": "_socket",
+            "import http.client": "http", "import os, ssl as s": "ssl",
+            "from urllib import request": "urllib", "from xmlrpc.client import ServerProxy": "xmlrpc",
+            "def f():\n    import select": "select", "__import__('socket')": "socket",
+            "import importlib\nimportlib.import_module('subprocess')": "subprocess",
+            "from importlib import import_module\nimport_module('asyncio.base_events')": "asyncio",
+            "from importlib import import_module as m": "importlib",
+            "try:\n    import requests\nexcept ImportError:\n    pass": "requests",
+        }  # fmt: skip
+        for source, module in caught.items():
+            with self.subTest(source=source):
+                imported, _problems = imported_names(source)
+                self.assertIn(module, imported)
+                self.assertIn(module.split(".")[0], NETWORK_AND_PROCESS_MODULES | {"importlib"})
+        for source in ("name = 'soc' + 'ket'\n__import__(name)", "import importlib\nimportlib.import_module(x)",
+                       "exec('import socket')", "eval('1')", "from os import system", "from os import posix_spawnp",
+                       "from os import forkpty, execv"):  # fmt: skip
+            with self.subTest(source=source):
+                self.assertNotEqual(imported_names(source)[1], [])
+        for module in ("socket", "_socket", "socketserver", "ssl", "http", "urllib", "ftplib", "smtplib",
+                       "poplib", "imaplib", "telnetlib", "xmlrpc", "asyncio", "selectors", "select",
+                       "subprocess", "multiprocessing", "webbrowser", "requests"):  # fmt: skip
+            with self.subTest(module=module):
+                self.assertIn(module, NETWORK_AND_PROCESS_MODULES)
+
+    def test_the_committed_results_page_says_it_is_published_with_the_repository(self) -> None:
+        """The page in git, not only a freshly built one, says what the owner decided on
+        22 November 2026. A missing page fails; nothing is skipped."""
+        page = (ROOT / "docs" / "results.html").read_text(encoding="utf-8")
+        status = re.search(r'<p class="status">(.*?)</p>', page, re.S)
+        assert status, "the committed results page has no status line"
+        text = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(status.group(1))).split())
+        self.assertTrue(text.endswith("It is published with the repository."), text)
+        plain = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", page)).split()).lower()
+        self.assertNotIn("not published", plain)
+        self.assertNotIn("unpublished", plain)
+        self.assertEqual(plain.count("it is published with the repository."), 1)
 
 
 class GitignoreKeysTests(unittest.TestCase):
@@ -1878,6 +2059,154 @@ class PagePublishesNothingTests(PageTestCase):
         text = " ".join(re.sub(r"<[^>]+>", " ", status.group(1)).split())
         self.assertTrue(text.endswith("It is published with the repository."), text)
         self.assertNotIn("not published", " ".join(page.split()))
+
+
+# The program a watched build runs in a child Python (SHD-268). Before the page script is even
+# imported, it adds an audit hook: Python itself then reports every socket made, every name
+# looked up, every process started, every file opened for writing, and every link, rename, copy
+# or removal, however the call is spelled. Each one is written at once to a log the parent reads,
+# so nothing is lost if the build ends early. Anything that is not the one output page is also
+# refused, so a fault cannot do harm while it is caught. os.mkfifo and os.mknod raise no audit
+# event, so they are replaced by guards that record and refuse.
+WATCHED_BUILD = r"""
+import json, os, sys
+root, log_path, out, argv = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+log = os.open(log_path, os.O_WRONLY | os.O_APPEND)
+BANNED = ("socket.", "subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork",
+          "os.forkpty", "os.kill", "os.killpg", "os.link", "os.symlink", "os.rename", "os.remove",
+          "os.rmdir", "os.mkdir", "os.truncate", "os.chmod", "os.chown", "os.utime", "os.startfile",
+          "shutil.", "pty.", "ctypes.", "webbrowser.", "urllib.", "http.", "ftplib.", "smtplib.",
+          "poplib.", "imaplib.", "nntplib.", "telnetlib.", "mmap.", "fcntl.ioctl", "sqlite3.")
+WRITING = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+def note(kind, name, detail):
+    os.write(log, (json.dumps({"kind": kind, "name": name, "detail": detail}) + "\n").encode())
+
+def hook(event, args):
+    if event == "open":
+        path, mode, flags = (list(args) + [None, None, None])[:3]
+        if isinstance(path, int):
+            return  # An open file handed on, such as os.fdopen of the page's own descriptor.
+        writing = (isinstance(mode, str) and bool(set(mode) & set("wax+"))) or bool((flags or 0) & WRITING)
+        if writing:
+            where = os.path.abspath(os.fsdecode(path))
+            note("write", event, where)
+            if where != out:
+                raise PermissionError("a file other than the page was opened for writing")
+    elif event.startswith(BANNED):
+        note("banned", event, repr(args)[:300])
+        raise PermissionError(event + " is not allowed while the page is built")
+
+def guard(name):
+    def refuse(*args, **kwargs):
+        note("banned", "os." + name, repr(args)[:300])
+        raise PermissionError("os." + name + " is not allowed while the page is built")
+    return refuse
+
+sys.addaudithook(hook)
+import posix
+for name in ("mkfifo", "mknod"):
+    setattr(os, name, guard(name))
+    setattr(posix, name, guard(name))
+sys.path.insert(0, root)
+code = None
+try:
+    if os.environ.get("SHIELD_TEST_EXTRA"):
+        try:
+            exec(os.environ["SHIELD_TEST_EXTRA"])
+        except BaseException:
+            pass  # Swallowed on purpose: the hook must still have seen it.
+    from demo import results_page
+    code = results_page.main(argv)
+finally:
+    note("done", "exit", code)
+"""
+
+
+class WatchedBuildTests(PageTestCase):
+    """SHD-268: the page is built in a child Python that Python's own audit hooks watch, so a
+    socket, a name lookup, a process or a second file is seen however the call is written."""
+
+    def run_watched(self, extra: str = "") -> tuple[list[dict[str, Any]], Path]:
+        """Build the page for RUN in a watched child. Returns what the child recorded and the
+        empty folder it ran in."""
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        log, cwd = Path(holder.name) / "log.jsonl", Path(holder.name) / "cwd"
+        log.write_text("", encoding="utf-8")
+        cwd.mkdir()
+        out = os.path.abspath(self.out)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONDONTWRITEBYTECODE": "1",
+               "SHIELD_TEST_EXTRA": extra}  # fmt: skip
+        command = [sys.executable, "-I", "-B", "-c", WATCHED_BUILD, str(ROOT), str(log), out,
+                   "--run-id", RUN, "--reports-dir", str(self.reports), "--out", out]  # fmt: skip
+        subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=120, check=False)
+        records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
+        return records, cwd
+
+    def test_a_watched_build_opens_no_socket_and_starts_no_process(self) -> None:
+        self.make()
+        records, _cwd = self.run_watched()
+        self.assertEqual([r for r in records if r["kind"] == "banned"], [])
+        self.assertEqual([r["detail"] for r in records if r["kind"] == "done"], [0])
+        self.assertTrue(self.out.read_text(encoding="utf-8").startswith("<!doctype html>"))
+
+    def test_a_watched_build_writes_only_the_one_output_page(self) -> None:
+        self.make()
+        before = {path.name: path.read_bytes() for path in self.reports.iterdir()}
+        records, cwd = self.run_watched()
+        self.assertEqual([r["detail"] for r in records if r["kind"] == "done"], [0])
+        self.assertEqual({r["detail"] for r in records if r["kind"] == "write"}, {os.path.abspath(self.out)})
+        self.assertEqual([r for r in records if r["kind"] == "banned"], [])
+        self.assertEqual({path.name: path.read_bytes() for path in self.reports.iterdir()}, before)
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ["out.html", "reports"])
+        self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_the_watch_really_sees_each_kind_of_banned_call(self) -> None:
+        """If the watch missed a kind of call, the two tests above would prove nothing for it.
+        Each call is refused by the watch, so none of them really happens."""
+        self.make()
+        other = self.folder.parent / f"{self.folder.name}-elsewhere"
+        calls = {
+            "import socket; socket.create_connection(('127.0.0.1', 9))": "socket.",
+            "import _socket; _socket.socket()": "socket.__new__",
+            "import socket; socket.getfqdn()": "socket.",
+            "import socket; socket.gethostbyname_ex('localhost')": "socket.gethostbyname",
+            "import socket; socket.getaddrinfo('localhost', 80)": "socket.getaddrinfo",
+            "import socketserver, socket; socketserver.TCPServer(('127.0.0.1', 0), None)": "socket.",
+            "import subprocess; subprocess.run(['true'])": "subprocess.Popen",
+            "import os; os.system('true')": "os.system",
+            "import os; os.popen('true')": "subprocess.Popen",
+            "import os; os.posix_spawnp('true', ['true'], {})": "os.posix_spawn",
+            "import os; os.posix_spawn('/bin/true', ['true'], {})": "os.posix_spawn",
+            "import os; os.forkpty()": "os.forkpty",
+            "import os; os.fork()": "os.fork",
+            "import os; os.spawnlp(os.P_WAIT, 'true', 'true')": "os.fork",
+            "import os; os.execvp('true', ['true'])": "os.exec",
+            "import pty; pty.spawn(['true'])": "pty.spawn",
+            f"import os; os.link({str(self.out)!r}, {str(other)!r})": "os.link",
+            f"import os; os.symlink({str(self.out)!r}, {str(other)!r})": "os.symlink",
+            f"import os; os.rename({str(self.out)!r}, {str(other)!r})": "os.rename",
+            f"import shutil; shutil.copy({str(self.out)!r}, {str(other)!r})": "shutil.",
+            f"import os; os.mkfifo({str(other)!r})": "os.mkfifo",
+            "import ctypes; ctypes.CDLL(None)": "ctypes.",
+            "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9/')": "urllib.Request",
+        }  # fmt: skip
+        self.out.write_text("old page", encoding="utf-8")
+        for call, event in calls.items():
+            with self.subTest(call=call):
+                records, _cwd = self.run_watched(call)
+                banned = [r["name"] for r in records if r["kind"] == "banned"]
+                self.assertTrue(any(name.startswith(event) for name in banned), banned)
+                self.assertFalse(other.exists() or other.is_symlink())
+        for call in (f"open({str(other)!r}, 'w')", f"import pathlib; pathlib.Path({str(other)!r}).write_text('x')",
+                     f"import os; os.open({str(other)!r}, os.O_WRONLY | os.O_CREAT)",
+                     "open('second.html', 'w')"):  # fmt: skip
+            with self.subTest(call=call):
+                records, _cwd = self.run_watched(call)
+                written = {r["detail"] for r in records if r["kind"] == "write"}
+                self.assertNotEqual(written - {os.path.abspath(self.out)}, set())
+                self.assertFalse(other.exists())
 
 
 # ---------------------------------------------------------------------------

@@ -9,8 +9,12 @@ time the kill switch records can be checked exactly. Nothing here needs Docker.
 import contextlib
 import io
 import json
+import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -50,6 +54,7 @@ from shield.kill import (
     valid_container_name,
 )
 
+ROOT = Path(__file__).resolve().parent.parent
 CID = "c" * 64
 NET_ID = "e" * 64
 OTHER_NET_ID = "f" * 64
@@ -783,6 +788,96 @@ class SafetyTests(KillTestCase):
         with mock.patch.object(kill_module.subprocess, "run",
                                side_effect=subprocess.TimeoutExpired("docker", 1)):  # fmt: skip
             self.assertIn("took too long", run_docker(["stop"], 1.0).problem or "")
+
+    def test_docker_commands_start_in_a_session_of_their_own(self) -> None:
+        # WS-2: a closed terminal (SIGHUP) or Ctrl+C (SIGINT) reaches the watch's whole process
+        # group. A docker command in a session of its own is not in that group.
+        with mock.patch.object(kill_module.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            run_docker(["network", "disconnect", "-f", "--", "net", "box"], 10.0)
+        self.assertIs(run.call_args.kwargs.get("start_new_session"), True)
+
+    def stand_in_docker(self, folder: Path) -> dict[str, str]:
+        """A `docker` that notes its process id and session id, waits, then says "done"."""
+        script = folder / "docker"
+        script.write_text(
+            f"#!{sys.executable}\n"
+            "import os, time\n"
+            "folder = os.environ['STAND_IN_DIR']\n"
+            "with open(os.path.join(folder, 'started.tmp'), 'w') as note:\n"
+            "    note.write(f'{os.getpid()} {os.getsid(0)}')\n"
+            "os.replace(os.path.join(folder, 'started.tmp'), os.path.join(folder, 'started'))\n"
+            "time.sleep(float(os.environ['STAND_IN_SECONDS']))\n"
+            "print('done')\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        return {"PATH": f"{folder}{os.pathsep}{os.environ.get('PATH', '')}",
+                "STAND_IN_DIR": str(folder)}  # fmt: skip
+
+    def wait_for_start(self, folder: Path, seconds: float = 30) -> tuple[int, int]:
+        """The stand-in's process id and session id, once it has started."""
+        deadline = time.monotonic() + seconds
+        while not (folder / "started").exists():
+            self.assertLess(time.monotonic(), deadline, "the stand-in docker did not start")
+            time.sleep(0.02)
+        pid, sid = (int(n) for n in (folder / "started").read_text(encoding="utf-8").split())
+        return pid, sid
+
+    @unittest.skipUnless(hasattr(os, "killpg") and hasattr(signal, "SIGHUP"), "needs Unix signals")
+    def test_a_docker_command_is_not_stopped_by_a_hangup_or_ctrl_c_sent_to_the_watchs_group(self) -> None:
+        # A small program stands in for the watch: in a process group of its own, it runs
+        # run_docker with a stand-in docker that takes 2 seconds. SIGHUP and SIGINT are sent to
+        # that whole group, as a closed terminal and Ctrl+C do. The program notes the signals
+        # and goes on. The docker command must finish its work, in a session of its own.
+        program = (
+            "import json, signal\n"
+            "from shield.kill import run_docker\n"
+            "seen = []\n"
+            "for number in (signal.SIGHUP, signal.SIGINT):\n"
+            "    signal.signal(number, lambda n, _f: seen.append(n))\n"
+            "result = run_docker(['stop', '--', 'box'], 60.0)\n"
+            "print(json.dumps({'code': result.returncode, 'out': result.stdout,\n"
+            "                  'problem': result.problem, 'seen': sorted(seen)}))\n"
+        )
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            env = {**os.environ, **self.stand_in_docker(folder), "STAND_IN_SECONDS": "2",
+                   "PYTHONPATH": str(ROOT)}  # fmt: skip
+            watch = subprocess.Popen([sys.executable, "-c", program], cwd=ROOT, env=env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     start_new_session=True)  # fmt: skip
+            try:
+                pid, sid = self.wait_for_start(folder)
+                os.killpg(watch.pid, signal.SIGHUP)
+                os.killpg(watch.pid, signal.SIGINT)
+                out, err = watch.communicate(timeout=60)
+            finally:
+                if watch.poll() is None:
+                    os.killpg(watch.pid, signal.SIGKILL)
+                    watch.wait(timeout=10)
+            self.assertEqual(watch.returncode, 0, err)
+            result = json.loads(out)
+            self.assertEqual(result["seen"], sorted([signal.SIGHUP, signal.SIGINT]))
+            self.assertEqual((result["code"], result["out"], result["problem"]), (0, "done\n", None))
+            self.assertEqual(sid, pid)  # It leads a session of its own,
+            self.assertNotEqual(sid, watch.pid)  # not the one of the program that started it.
+
+    def test_a_docker_command_in_its_own_session_is_still_ended_at_its_time_limit(self) -> None:
+        # With a session of its own, a stop of the watch's group no longer reaches the command,
+        # so the time limit must end the command itself.
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            env = {**self.stand_in_docker(folder), "STAND_IN_SECONDS": "60"}
+            started = time.monotonic()
+            with mock.patch.dict(os.environ, env):
+                result = run_docker(["stop", "--", "box"], 5.0)
+            self.assertLess(time.monotonic() - started, 30)
+            self.assertIn("took too long", result.problem or "")
+            pid, sid = self.wait_for_start(folder, seconds=1)
+            self.assertEqual(sid, pid)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)  # Ended and reaped: no such process now.
 
     def test_every_command_has_a_time_limit_and_stop_allows_for_the_grace(self) -> None:
         limits: list[tuple[str, float]] = []

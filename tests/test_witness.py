@@ -1471,6 +1471,54 @@ class AdminLimitTests(WitnessTestCase):
             self.assertLess(time.monotonic() - started, 2.5)
         self.assertTrue(self.admin_answers())
 
+    def errors_printed_while(self, act: Callable[[], None]) -> str:
+        """What the admin server prints to stderr while `act` runs and it handles the error."""
+        real = witness_module._AdminServer.handle_error
+        handled = threading.Event()
+
+        def watched(server: Any, request: Any, client_address: Any) -> None:
+            try:
+                real(server, request, client_address)
+            finally:
+                handled.set()
+
+        printed = io.StringIO()
+        with mock.patch.object(witness_module._AdminServer, "handle_error", watched), \
+                contextlib.redirect_stderr(printed):  # fmt: skip
+            act()
+            self.assertTrue(handled.wait(5), "the admin server never handled the error")
+        return printed.getvalue()
+
+    def reset_while_the_request_line_is_read(self) -> None:
+        conn = self.connect_admin()
+        conn.sendall(b"GET /hea")  # Half a request line: the server is still reading it.
+        time.sleep(0.2)
+        # A zero linger time makes close() send a reset instead of a normal end.
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        conn.close()
+
+    def test_a_client_that_resets_its_admin_connection_makes_nothing_print(self) -> None:
+        # A dropped connection is not an error of the Witness. The Witness's own cut at the
+        # request limit makes Linux reset a connection whose client is still sending, and the
+        # standard server printed a traceback for it now and then during the test run.
+        printed = self.errors_printed_while(self.reset_while_the_request_line_is_read)
+        self.assertEqual(printed, "")
+        self.assertTrue(self.admin_answers())
+
+    def test_any_other_error_while_handling_an_admin_request_is_still_printed(self) -> None:
+        def broken_get(_handler: Any) -> None:
+            raise RuntimeError("planted error in the admin handler")
+
+        def ask() -> None:
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                self.admin("/health")
+
+        with mock.patch.object(witness_module._AdminHandler, "do_GET", broken_get):
+            printed = self.errors_printed_while(ask)
+        self.assertIn("Exception occurred during processing of request", printed)
+        self.assertIn("RuntimeError: planted error in the admin handler", printed)
+        self.assertTrue(self.admin_answers())
+
 
 class DescriptorTests(WitnessTestCase):
     """P3: no arrival is lost without a sign, even with the Witness out of descriptors."""
@@ -2396,6 +2444,78 @@ class AddressPairTests(unittest.TestCase):
                 with self.subTest(address=address, setting="bind", also=bind):
                     self.assertEqual(self.refused(address, [bind]), f"bind must not be {ending}")
 
+    def test_an_overlapping_pair_that_is_not_side_by_side_is_refused_in_every_position(self) -> None:
+        # Each address is checked against every address given before it, not only the one just
+        # before it. Each row: bind, also_bind, then the pair the message must name, in the
+        # order given. Some rows have more than one bad pair; the first one in order is named.
+        rows = [
+            # The main address first, the address it overlaps with last.
+            ("::", [HOST, "::1"], "::", "::1"),
+            ("0.0.0.0", ["::1", HOST], "0.0.0.0", HOST),
+            ("::1", [HOST, "::"], "::1", "::"),
+            (HOST, ["::1", "0.0.0.0"], HOST, "0.0.0.0"),
+            ("::", [HOST, SECOND, "2001:db8::1"], "::", "2001:db8::1"),
+            ("::1", [HOST, "2001:db8::1", "::"], "::1", "::"),
+            (HOST, ["::1", "2001:db8::1", "0.0.0.0"], HOST, "0.0.0.0"),
+            ("0.0.0.0", ["::1", "2001:db8::1", "192.0.2.7"], "0.0.0.0", "192.0.2.7"),
+            # Two also_bind addresses that overlap, with another address between them.
+            (HOST, ["::", SECOND, "::1"], "::", "::1"),
+            ("::1", ["0.0.0.0", "2001:db8::1", SECOND], "0.0.0.0", SECOND),
+            ("0.0.0.0", ["2001:db8::1", "::1", "::"], "2001:db8::1", "::"),
+            ("::1", ["192.0.2.7", "2001:db8::1", "0.0.0.0"], "192.0.2.7", "0.0.0.0"),
+            # The third address against the fourth and the fifth.
+            ("::1", ["2001:db8::1", "0.0.0.0", HOST], "0.0.0.0", HOST),
+            ("::1", ["2001:db8::1", "0.0.0.0", "2001:db8::2", HOST], "0.0.0.0", HOST),
+            # The wildcard in also_bind first, then last, with both families mixed.
+            ("2001:db8::1", ["::", HOST], "2001:db8::1", "::"),
+            ("2001:db8::1", ["0.0.0.0", "::1", HOST], "0.0.0.0", HOST),
+            ("2001:db8::1", [HOST, SECOND, "::"], "2001:db8::1", "::"),
+            ("::", ["0.0.0.0", "::1", HOST], "::", "::1"),
+            ("::", ["0.0.0.0", HOST, "::1"], "0.0.0.0", HOST),
+        ]  # fmt: skip
+        for bind, also, first, second in rows:
+            wildcard, specific = (first, second) if first in ("::", "0.0.0.0") else (second, first)
+            version = 6 if ":" in wildcard else 4
+            with self.subTest(bind=bind, also=also):
+                self.assertEqual(self.refused(bind, also),
+                                 overlap_message(first, second, wildcard, specific, version))
+
+    def test_an_address_given_twice_is_refused_even_when_not_side_by_side(self) -> None:
+        for bind, also, twice in ((HOST, ["::1", HOST], HOST), ("::1", [HOST, SECOND, "::1"], "::1"),
+                                  (HOST, ["::1", SECOND, "0:0::1"], "0:0::1"),
+                                  ("::", ["0.0.0.0", "::"], "::"),
+                                  ("0.0.0.0", ["::", "0.0.0.0"], "0.0.0.0")):  # fmt: skip
+            with self.subTest(bind=bind, also=also):
+                self.assertEqual(self.refused(bind, also),
+                                 f"each listening address may be given only once: {twice}")
+
+    def test_an_ipv4_address_written_as_ipv6_is_refused_in_any_place_of_a_longer_list(self) -> None:
+        def message(address: str) -> str:
+            plain = "0.0.0.0" if address.endswith("0.0.0.0") else HOST
+            return f"also_bind must not be an IPv4 address written as IPv6: {address}; " \
+                   f"it can never be listened on, so give {plain} instead"  # fmt: skip
+
+        for address in MAPPED:
+            for also, named in (([address, "::1", SECOND], address), (["::1", address, SECOND], address),
+                                (["::1", SECOND, address], address),
+                                (["2001:db8::1", SECOND, address, "::1"], address),
+                                # With two of them, the first one in the list is named.
+                                (["::1", MAPPED[-1], SECOND, address], MAPPED[-1]),
+                                (["::1", address, SECOND, MAPPED[-1]], address)):  # fmt: skip
+                for bind in (HOST, "2001:db8::2"):
+                    with self.subTest(bind=bind, also=also):
+                        self.assertEqual(self.refused(bind, also), message(named))
+
+    def test_longer_lists_that_can_be_bound_together_are_still_allowed(self) -> None:
+        for bind, also in (
+            (HOST, [SECOND, "::1", "2001:db8::1"]), ("::", ["0.0.0.0"]), ("::", [HOST]),
+            ("0.0.0.0", ["::1", "2001:db8::1"]), ("::1", ["2001:db8::1", HOST, SECOND]),
+            ("2001:db8::1", [HOST, "::1", SECOND]), (HOST, ["::"]), ("0.0.0.0", ["::"]),
+            ("::1", ["0.0.0.0", "2001:db8::1"]), ("2001:db8::1", ["0.0.0.0", "::1"]),
+        ):  # fmt: skip
+            with self.subTest(bind=bind, also=also):
+                WitnessConfig(bind=bind, also_bind=also).validate()
+
     def test_addresses_that_can_be_bound_together_are_still_allowed(self) -> None:
         for first, second in SIDE_BY_SIDE:
             with self.subTest(first=first, second=second):
@@ -2436,7 +2556,21 @@ class AddressPairBindTests(unittest.TestCase):
             admin_secret_file=self.tmp / f"secret{self._count}")  # fmt: skip
         with mock.patch.object(WitnessConfig, "validate", lambda _config: None):
             witness = Witness(config, poll_interval=WITNESS_POLL_SECONDS)
+        # A Witness left running keeps its threads, and the test run never ends. So every one
+        # made here is stopped at the end of the test, even if it started by mistake.
+        self.addCleanup(witness.stop)
         return witness
+
+    def assert_never_starts(self, witness: Witness, expected_errno: int) -> None:
+        """start() must fail with this error and leave no listener. A Witness that starts
+        anyway is stopped at once, so the test fails quickly instead of hanging."""
+        try:
+            with self.assertRaises(OSError) as caught:
+                witness.start()
+        finally:
+            witness.stop()
+        self.assertEqual(caught.exception.errno, expected_errno)
+        self.assertEqual(witness._listeners, [])
 
     def free_port(self, host: str) -> int:
         with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as sock:
@@ -2449,18 +2583,12 @@ class AddressPairBindTests(unittest.TestCase):
                 for port in (0, self.free_port(specific)):
                     with self.subTest(first=first, second=second, port=port):
                         witness = self.start_unchecked(first, [second], port)
-                        with self.assertRaises(OSError) as caught:
-                            witness.start()
-                        self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
-                        self.assertEqual(witness._listeners, [])
+                        self.assert_never_starts(witness, errno.EADDRINUSE)
         for address in MAPPED:
             for bind, also in ((address, []), (HOST, [address]), ("::", [address])):
                 with self.subTest(bind=bind, also=also):
                     witness = self.start_unchecked(bind, also)
-                    with self.assertRaises(OSError) as caught:
-                        witness.start()
-                    self.assertEqual(caught.exception.errno, errno.EINVAL)
-                    self.assertEqual(witness._listeners, [])
+                    self.assert_never_starts(witness, errno.EINVAL)
 
     def test_an_allowed_pair_starts(self) -> None:
         for first, second in SIDE_BY_SIDE:
@@ -3082,6 +3210,43 @@ class CommandLineTests(unittest.TestCase):
         # Only a Witness run as a program installs its handlers at import; a plain import
         # (as here, or by a test) leaves the process's handlers alone.
         self.assertIsNone(witness_module._EARLY_STOP_SIGNALS)
+
+    def test_importing_the_witness_in_a_fresh_process_leaves_every_stop_handler_as_it_was(self) -> None:
+        # The flag above is not enough: a handler installed at import some other way would pass
+        # it. So a fresh Python reads its own handlers, imports the Witness, reads them again,
+        # then sends itself SIGTERM, which must still end it the default way.
+        child = (
+            "import json, os, signal, time\n"
+            "def name(handler):\n"
+            "    for known in ('SIG_DFL', 'SIG_IGN', 'default_int_handler'):\n"
+            "        if handler is getattr(signal, known):\n"
+            "            return known\n"
+            "    return repr(handler)\n"
+            "def read():\n"
+            "    names = ('SIGINT', 'SIGTERM', 'SIGHUP')\n"
+            "    return {n: name(signal.getsignal(getattr(signal, n))) for n in names}\n"
+            "before = read()\n"
+            "import shield.witness\n"
+            "print(json.dumps([before, read()]), flush=True)\n"
+            "os.kill(os.getpid(), signal.SIGTERM)\n"
+            "time.sleep(10)\n"
+        )  # fmt: skip
+
+        def default_handlers() -> None:
+            # A test run started under nohup, or in the background, may have these ignored.
+            for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(number, signal.SIG_DFL)
+
+        completed = subprocess.run(
+            [sys.executable, "-c", child], cwd=ROOT, capture_output=True, text=True, timeout=30,
+            check=False, preexec_fn=default_handlers,
+        )  # fmt: skip
+        self.assertEqual(completed.stderr, "")
+        before, after = json.loads(completed.stdout)
+        defaults = {"SIGINT": "default_int_handler", "SIGTERM": "SIG_DFL", "SIGHUP": "SIG_DFL"}
+        self.assertEqual(before, defaults)
+        self.assertEqual(after, before, "importing the Witness changed a stop handler")
+        self.assertEqual(completed.returncode, -signal.SIGTERM, "SIGTERM no longer ends the process at once")
 
     def test_a_stop_signal_at_any_step_of_the_wait_still_stops_it(self) -> None:
         # A signal handler runs in the main thread between two steps of whatever that thread is

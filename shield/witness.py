@@ -1177,6 +1177,18 @@ class _AdminServer(_Capped, ThreadingHTTPServer):
         self.server_name = str(host)
         self.server_port = int(port)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Say nothing when a client drops its connection; report every other error as before.
+
+        A client may reset its connection at any time, and the Witness's own cut at
+        ADMIN_REQUEST_SECONDS causes one when the client is still sending: Linux resets a
+        connection that gets more bytes after its reading side was shut. That is not an
+        error of the Witness, and the standard server would print a traceback for it.
+        """
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
+
 
 class _AdminHandler(BaseHTTPRequestHandler):
     server: _AdminServer

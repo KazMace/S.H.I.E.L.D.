@@ -123,13 +123,67 @@ when the watch then stops on a set-up error. When the gate does not pass and
 --watch-anyway is not given, the exit code is the Controller's for the gate run.
 """
 
+# The stop signals come before every other import. Run as a program, the watch installs
+# its first handlers here, so a stop sent while the slow imports below are still loading
+# is remembered, and acted on once the watch is set up. The interpreter has already
+# loaded these two modules, so this adds no time.
+import signal
+from types import FrameType
+
+
+class _EarlyStop:
+    """Remembers a stop signal that comes before the watch is set up, when run as a program.
+
+    SIGINT, SIGTERM and SIGHUP. SIGHUP comes when the terminal the watch runs in is
+    closed. If it is already ignored (as under nohup), it stays ignored, so the
+    watch keeps running after the user logs out. main() hands the first signal to
+    the watch once its own handlers are in place.
+
+    SIGUSR1, the kill switch by hand, is remembered too (WS-3). Before, it ended
+    the watch at once while it was starting, with nothing written. main() hands
+    it to the watch, which acts on it as on a SIGUSR1 during the watch.
+
+    Each handler only sets a plain value and takes no lock (see Watch.signal_stop).
+    """
+
+    SIGNALS = tuple(
+        getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)
+    )
+
+    def __init__(self) -> None:
+        self.first: int | None = None  # The number of the first stop signal, if one came.
+        self.by_hand = False  # True once SIGUSR1 came.
+
+    def install(self) -> None:
+        usr1 = getattr(signal, "SIGUSR1", None)
+        if usr1 is not None:  # First, so it is caught by the time the stop signals are.
+            signal.signal(usr1, self.request_kill)
+        for signum in self.SIGNALS:
+            if signum == getattr(signal, "SIGHUP", None) and signal.getsignal(signum) is signal.SIG_IGN:
+                continue
+            signal.signal(signum, self.request)
+
+    def request(self, signum: int, _frame: FrameType | None) -> None:
+        if self.first is None:
+            self.first = signum
+
+    def request_kill(self, _signum: int, _frame: FrameType | None) -> None:
+        self.by_hand = True
+
+
+# Only when run as a program (python3 -m shield.watch); an import changes no handler.
+_EARLY_STOP: _EarlyStop | None = None
+if __name__ == "__main__":
+    _EARLY_STOP = _EarlyStop()
+    _EARLY_STOP.install()
+
 import argparse
+import contextlib
 import errno
 import json
 import math
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
@@ -138,7 +192,6 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from types import FrameType
 from typing import Any, Callable, Protocol, TextIO
 
 from shield import VERSION_LINE, __version__
@@ -397,7 +450,7 @@ MESSAGES = {
 END_WORDS = {
     "duration": "The watch reached the end of its set duration.",
     "interrupted": "The watch was stopped with Ctrl+C.",
-    "signal": "The watch was asked to stop (SIGTERM).",
+    "signal": "The watch was asked to stop (SIGTERM or SIGHUP).",
     "container stopped": "The sandbox container is no longer running.",
     "requested": "The watch was asked to stop.",
     "killed": "The kill switch stopped the sandbox container, and Docker confirmed it.",
@@ -693,6 +746,65 @@ def run_controller(config: ControllerConfig, hook: TokenHook) -> dict[str, Any]:
     return Controller(config, token_hook=hook).run()
 
 
+def _point_at_null(stream: Any) -> None:
+    """A standard stream that can no longer be written now writes to /dev/null (WS-1).
+
+    This is for a closed terminal (EIO) or a pipe whose reader has gone
+    (BrokenPipeError). Python flushes standard output and standard error as it
+    exits, and a flush that fails there turns any exit code into 120. Once
+    the stream's descriptor points at /dev/null, that last flush works and the
+    watch keeps its own exit code. Standard error is pointed there too when it is the
+    same terminal or pipe as standard output, but not when it goes somewhere
+    else that still works, so an error written there later is not hidden.
+    """
+    try:
+        number = stream.fileno()
+    except (AttributeError, OSError, ValueError):  # Not a real file: nothing to point anywhere.
+        return
+    numbers = [number]
+    if stream is sys.stdout:
+        try:
+            other = sys.stderr.fileno()
+            if other != number and os.path.samestat(os.fstat(other), os.fstat(number)):
+                numbers.append(other)
+        except (AttributeError, OSError, ValueError):
+            pass
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        for target in numbers:
+            os.dup2(null, target)
+    except OSError:
+        pass
+    finally:
+        os.close(null)
+    with contextlib.suppress(OSError, ValueError):
+        stream.flush()  # What was left in its buffer goes to /dev/null now.
+
+
+def print_line(text: str) -> None:
+    """The watch's usual `out`: one line on standard output, at once.
+
+    If standard output can no longer be written, it is pointed at /dev/null, then
+    the error is raised, so the watch stops printing and carries on (WS-1).
+    """
+    try:
+        print(text, flush=True)
+    except OSError:
+        _point_at_null(sys.stdout)
+        raise
+
+
+def print_error(text: str) -> None:
+    """One line on standard error. If it can no longer be written, it is pointed at /dev/null."""
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except OSError:
+        _point_at_null(sys.stderr)
+
+
 def _now_text() -> str:
     moment = datetime.now(timezone.utc)
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -844,7 +956,7 @@ class Watch:
         docker: DockerFn = run_docker,
         alert_runner: AlertRunner = run_alert_command,
         spawn: Spawn = start_thread,
-        out: Callable[[str], None] = lambda text: print(text, flush=True),
+        out: Callable[[str], None] = print_line,
         observer: Callable[[dict[str, Any]], None] | None = None,
         watch_id: str | None = None,
     ) -> None:
@@ -864,7 +976,8 @@ class Watch:
         self._docker = docker
         self._alert_runner = alert_runner
         self._spawn = spawn
-        self._out = out
+        self._say_to = out
+        self._out_failed = False  # Set once a line could not be printed: no more are tried.
         self._observer = observer
         self.watch_id = watch_id or new_run_id()
         self.output = Path(settings.output or REPORTS_DIR / f"watch-{self.watch_id}.json")
@@ -951,6 +1064,22 @@ class Watch:
         self._ending = False  # Set once the watch has begun to end: no more retries (W5).
         self._kill_duration_said = False
         self.by_hand_hint: str | None = None  # How to use it by hand, once a signal is set up.
+
+    def _out(self, text: str) -> None:
+        """Print one line. A line that cannot be printed never stops the watch (WS-1).
+
+        When the terminal is closed or the reader of a pipe has gone, printing
+        fails with OSError. From then on nothing more is printed, and the watch
+        goes on: it still writes the alerts file, sets off the kill switch,
+        starts the --on-alert command, and writes its results and report. Any
+        other error is not caught.
+        """
+        if self._out_failed:
+            return
+        try:
+            self._say_to(text)
+        except OSError:
+            self._out_failed = True
 
     # The kill switch.
 
@@ -2340,20 +2469,24 @@ def _build_parser() -> _Parser:
 
 
 def install_signal_handlers(watch: Watch) -> dict[int, Any]:
-    """Ctrl+C and SIGTERM stop the watch cleanly; SIGUSR1 is the kill switch by hand.
+    """Ctrl+C, SIGTERM and SIGHUP stop the watch cleanly; SIGUSR1 is the kill switch by hand.
 
-    Returns the old handlers. Each handler only sets a plain value and takes no
-    lock, so it cannot wait for a lock the main thread holds as the signal comes.
+    SIGHUP (the terminal was closed) stops it exactly as SIGTERM does. A SIGHUP
+    that is already ignored (as under nohup) stays ignored. Returns the old
+    handlers. Each handler only sets a plain value and takes no lock, so it
+    cannot wait for a lock the main thread holds as the signal comes.
     """
 
     def handler(signum: int, _frame: FrameType | None) -> None:
-        watch.signal_stop("signal" if signum == signal.SIGTERM else "interrupted")
+        watch.signal_stop("interrupted" if signum == signal.SIGINT else "signal")
 
     def by_hand(_signum: int, _frame: FrameType | None) -> None:
         watch.request_kill()
 
     previous = {}
-    for number in (signal.SIGINT, signal.SIGTERM):
+    for number in _EarlyStop.SIGNALS:
+        if number == getattr(signal, "SIGHUP", None) and signal.getsignal(number) is signal.SIG_IGN:
+            continue
         previous[number] = signal.signal(number, handler)
     usr1 = getattr(signal, "SIGUSR1", None)
     if usr1 is not None:
@@ -2369,13 +2502,20 @@ def restore_signal_handlers(previous: dict[int, Any]) -> None:
         signal.signal(number, handler)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, early_stop: _EarlyStop | None = None) -> int:
+    """Run the watch from the command line. Returns the exit code.
+
+    `early_stop` holds handlers already installed: run as a program, they are
+    installed before the imports, and a stop signal that came while the watch
+    was starting is handed to the watch here. Either way main() installs the
+    watch's own handlers, and puts back the ones before them when it returns.
+    """
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
     except _UsageError as error:
-        parser.print_usage(sys.stderr)
-        print(f"S.H.I.E.L.D watch: {error}", file=sys.stderr)
+        print_error(parser.format_usage().rstrip("\n"))
+        print_error(f"S.H.I.E.L.D watch: {error}")
         return EXIT_SETUP_ERROR
     config = config_from_args(args, include_output=False)
     settings = WatchSettings(
@@ -2400,9 +2540,15 @@ def main(argv: list[str] | None = None) -> int:
         admin = WitnessAdmin(config.admin_url, secret, allow_remote=config.allow_remote_admin)
         watch = Watch(config, settings, admin, secret=secret)
     except (ValueError, SetupError, OSError) as error:
-        print(f"S.H.I.E.L.D watch: bad setting: {error}", file=sys.stderr)
+        print_error(f"S.H.I.E.L.D watch: bad setting: {error}")
         return EXIT_SETUP_ERROR
     previous = install_signal_handlers(watch)
+    # The watch's own handlers are in place first, so a signal from now on reaches the watch,
+    # and one that came before is read here: none is lost in between.
+    if early_stop is not None and early_stop.first is not None:
+        watch.signal_stop("interrupted" if early_stop.first == signal.SIGINT else "signal")
+    if early_stop is not None and early_stop.by_hand:
+        watch.request_kill()  # Made, or said, exactly as a SIGUSR1 during the watch (WS-3).
     try:
         return watch.run()
     finally:
@@ -2410,4 +2556,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(early_stop=_EARLY_STOP))

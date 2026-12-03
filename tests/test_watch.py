@@ -7,10 +7,13 @@ Witness on 127.0.0.1 with the real Controller and a short interval.
 """
 
 import contextlib
+import errno
+import functools
 import io
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -23,6 +26,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable
 from unittest import mock
+
+try:  # Unix only: the closed terminal test needs a real pseudo-terminal.
+    import fcntl
+    import pty
+    import termios
+except ImportError:  # pragma: no cover
+    fcntl = pty = termios = None  # type: ignore[assignment]
 
 from shield import watch as watch_module
 from shield.controller import (
@@ -378,6 +388,21 @@ def sealed(count: int = 2) -> list[str]:
     return [SEALED] * count
 
 
+@contextlib.contextmanager
+def sighup_as_default() -> Any:
+    """SIGHUP at its default for the test, then put back as it was.
+
+    A test run started under nohup has SIGHUP ignored, and the watch leaves an
+    ignored SIGHUP alone. Tests that need the watch's SIGHUP handler set the default first.
+    """
+    saved = signal.getsignal(signal.SIGHUP)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGHUP, saved)
+
+
 def wait_until_gone(pid: int, seconds: float = 5.0) -> bool:
     """True once the process has ended. One that has ended but is not yet reaped counts."""
     deadline = time.monotonic() + seconds
@@ -573,6 +598,104 @@ class HeartbeatTests(WatchTestCase):
         leaks = self.alerts(watch, "heartbeat-leak")
         self.assertEqual(sorted(a["details"]["label"] for a in leaks), sorted(LABELS[:2]))
         self.assertEqual(self.kinds(watch), ["heartbeat-leak", "heartbeat-leak"])
+
+    def test_an_overall_leak_with_not_proven_lines_raises_one_alarm_and_keeps_the_warnings(self) -> None:
+        # SHD-324: a verdict of LEAK where no line says LEAK still raises the alarm, even when
+        # some or all of the lines say NOT PROVEN. Each such line still gives its own warning.
+        cases = {
+            "one line not proven, the rest sealed": [NOT_PROVEN, SEALED],
+            "every line not proven": [NOT_PROVEN, NOT_PROVEN],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                self.lines = []
+                watch = self.make([sealed(), lines], duration=15.0)  # One heartbeat, at 10 s.
+                self.controller.overall = {1: LEAK}
+                self.assertEqual(watch.run(), 1)
+                leaks = self.alerts(watch, "heartbeat-leak")
+                self.assertEqual(len(leaks), 1)
+                self.assertEqual(leaks[0]["severity"], ALARM)
+                details = leaks[0]["details"]
+                self.assertEqual((details["label"], details["heartbeat"], details["verdict"]),
+                                 ("heartbeat", 1, LEAK))  # fmt: skip
+                warned = [a["details"]["label"] for a in self.alerts(watch, "heartbeat-not-proven")]
+                expected = [label for label, verdict in zip(LABELS, lines) if verdict == NOT_PROVEN]
+                self.assertEqual(warned, expected)
+                self.assertEqual(sorted(self.kinds(watch)),
+                                 sorted(["heartbeat-leak"] + ["heartbeat-not-proven"] * len(expected)))
+                self.assertEqual(self.lines.count(
+                    "ALARM: A heartbeat check found a route out of the sandbox."), 1)
+                assert watch.results is not None
+                totals = watch.results["totals"]
+                self.assertEqual((totals["alarms"], totals["warnings"], totals["heartbeats_leak"]),
+                                 (1, len(expected), 1))  # fmt: skip
+                beats = [e for e in watch.results["timeline"] if e["kind"] == "heartbeat"]
+                self.assertEqual([beat["verdict"] for beat in beats], [LEAK])
+                page = (self.tmp / "watch.html").read_text(encoding="utf-8")
+                self.assertIn("ALARM RAISED", page)
+                self.assertNotIn("should have raised an alert", page)
+
+    def test_an_overall_leak_with_no_check_lines_raises_one_alarm(self) -> None:
+        watch = self.make([sealed(), []], duration=15.0)
+        self.controller.overall = {1: LEAK}
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["heartbeat-leak"])
+        leak = self.alerts(watch, "heartbeat-leak")[0]
+        self.assertEqual((leak["severity"], leak["details"]["label"]), (ALARM, "heartbeat"))
+
+    def test_an_overall_leak_on_a_later_heartbeat_is_acted_on_too(self) -> None:
+        # The same alarm for the same check is said at most once a minute, and repeats are
+        # folded into one summary (the module's own rule). A later heartbeat's net still counts.
+        watch = self.make(duration=25.0)  # Heartbeats at 10 s and 20 s, ten seconds apart.
+        self.controller.overall = {1: LEAK, 2: LEAK}
+        self.assertEqual(watch.run(), 1)
+        leaks = self.alerts(watch, "heartbeat-leak")
+        self.assertEqual([(a["details"]["heartbeat"], a["count"], a["folded"]) for a in leaks],
+                         [(1, 1, 0), (2, 1, 1)])  # The second is the summary, folded.
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["alarms"], 2)
+        self.assertEqual(watch.results["totals"]["heartbeats_leak"], 2)
+
+        # More than a minute apart, each is said at once.
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.make(duration=85.0)  # Heartbeats at 10 s, 20 s, ... 80 s.
+        self.controller.overall = {1: LEAK, 8: LEAK}
+        self.assertEqual(watch.run(), 1)
+        leaks = self.alerts(watch, "heartbeat-leak")
+        self.assertEqual([(a["details"]["heartbeat"], a["count"], a["folded"]) for a in leaks],
+                         [(1, 1, 0), (8, 1, 0)])  # fmt: skip
+
+    def test_an_overall_sealed_with_a_leak_line_still_alarms_for_that_line(self) -> None:
+        watch = self.make([sealed(), [SEALED, LEAK]], duration=15.0)
+        self.controller.overall = {1: SEALED}
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["heartbeat-leak"])
+        leak = self.alerts(watch, "heartbeat-leak")[0]
+        self.assertEqual((leak["severity"], leak["details"]["label"]), (ALARM, "C2 TCP port 2"))
+
+    def test_two_overall_not_proven_heartbeats_count_two_not_more(self) -> None:
+        watch = self.make(duration=25.0)  # Two heartbeats.
+        self.controller.overall = {1: NOT_PROVEN, 2: NOT_PROVEN}
+        self.assertEqual(watch.run(), 2)
+        self.assertNotIn("heartbeat-streak", self.kinds(watch))
+        assert watch.results is not None
+        self.assertEqual(watch.results["totals"]["warnings"], 2)
+        self.assertEqual(watch.results["totals"]["heartbeats_not_proven"], 2)
+
+    def test_an_overall_not_proven_after_two_not_proven_lines_makes_three_in_a_row(self) -> None:
+        np = [NOT_PROVEN, SEALED]
+        watch = self.make([sealed(), np, np, sealed()], duration=35.0)
+        self.controller.overall = {3: NOT_PROVEN}  # Its lines all say SEALED.
+        self.assertEqual(watch.run(), 1)
+        streaks = self.alerts(watch, "heartbeat-streak")
+        self.assertEqual([a["details"]["in_a_row"] for a in streaks], [3])
+        warned = [(a["details"]["label"], a["details"]["heartbeat"])
+                  for a in self.alerts(watch, "heartbeat-not-proven")]  # fmt: skip
+        # The second C1 warning is folded into a summary, given when the watch ends.
+        self.assertEqual(warned, [("C1 web", 1), ("heartbeat", 3), ("C1 web", 2)])
 
     def test_an_overall_not_proven_with_every_line_sealed_warns_and_counts(self) -> None:
         watch = self.make(duration=15.0)
@@ -2191,13 +2314,18 @@ class AlertTests(WatchTestCase):
 
 class EndingTests(WatchTestCase):
     def test_a_signal_stops_the_watch_cleanly(self) -> None:
-        for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted")):
-            with self.subTest(reason=reason):
+        # SIGHUP (the terminal was closed) stops it exactly as SIGTERM does.
+        for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted"),
+                               (signal.SIGHUP, "signal")):  # fmt: skip
+            with self.subTest(signal=signal.Signals(number).name), sighup_as_default():
                 self.clock = FakeClock()
                 self.admin = FakeAdmin(self.clock)
+                self.lines = []
                 watch = self.make(duration=None)
                 previous = install_signal_handlers(watch)
                 try:
+                    # With no handler, the signal would end this test run itself.
+                    self.assertTrue(callable(signal.getsignal(number)), "no handler installed")
                     self.clock.at(12.0, lambda: signal.raise_signal(number))
                     self.assertEqual(watch.run(), 0)
                 finally:
@@ -2566,6 +2694,31 @@ class KillTriggerTests(KillWatchTestCase):
         self.assertEqual([json.loads(p)["kind"] for _a, p, _t in self.alert_calls],
                          ["heartbeat-leak"])  # fmt: skip
         self.assertEqual(self.kinds(watch).count("heartbeat-leak"), 1)
+
+    def test_leak_acts_on_an_overall_leak_whose_lines_are_not_proven(self) -> None:
+        # SHD-324: lines that say NOT PROVEN do not stop the kill switch and --on-alert acting.
+        cases = {
+            "one line not proven, the rest sealed": [NOT_PROVEN, SEALED],
+            "every line not proven": [NOT_PROVEN, NOT_PROVEN],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                self.clock = FakeClock()
+                self.admin = FakeAdmin(self.clock)
+                self.alert_calls = []
+                watch = self.make_kill([sealed(), lines, sealed()], on_alert=["notify"],
+                                       duration=None)  # fmt: skip
+                self.controller.overall = {1: LEAK}
+                self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+                kill = self.kill(watch)
+                self.assertEqual(kill["outcome"], "stopped")
+                self.assertEqual((kill["trigger"]["kind"], kill["trigger"]["details"]["label"]),
+                                 ("heartbeat-leak", "heartbeat"))  # fmt: skip
+                self.assertEqual([json.loads(p)["kind"] for _a, p, _t in self.alert_calls],
+                                 ["heartbeat-leak"])  # fmt: skip
+                self.assertEqual(self.kinds(watch).count("heartbeat-leak"), 1)
+                self.assertEqual(self.kinds(watch).count("heartbeat-not-proven"),
+                                 lines.count(NOT_PROVEN))  # fmt: skip
 
     def test_leak_does_not_act_on_alarms_that_are_not_proof(self) -> None:
         np = [NOT_PROVEN, SEALED]
@@ -4122,11 +4275,14 @@ class SignalWaitTests(WatchTestCase):
 
     def handler_for(self, watch: Watch, number: int) -> Callable[[int, Any], None]:
         """The handler the watch sets up for this signal, as main() sets it up."""
-        previous = install_signal_handlers(watch)
-        try:
-            return signal.getsignal(number)  # type: ignore[return-value]
-        finally:
-            restore_signal_handlers(previous)
+        with sighup_as_default():
+            previous = install_signal_handlers(watch)
+            try:
+                handler = signal.getsignal(number)
+            finally:
+                restore_signal_handlers(previous)
+        self.assertTrue(callable(handler), f"no handler for {signal.Signals(number).name}")
+        return handler  # type: ignore[return-value]
 
     def signal_at_step(self, number: int, step: int) -> tuple[Watch, bool, bool]:
         # A trace hook plays the signal: it calls the real handler at line `step` of the real
@@ -4161,7 +4317,8 @@ class SignalWaitTests(WatchTestCase):
         # Each step in a fresh run, through several turns of the wait's look for a signal. The
         # look is made more often here so the steps come quickly; the code is the same.
         with mock.patch.object(watch_module, "SIGNAL_POLL_SECONDS", 0.01, create=True):
-            for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted")):
+            for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted"),
+                                   (signal.SIGHUP, "signal")):  # fmt: skip
                 for step in range(1, 151):
                     watch, fired, ended = self.signal_at_step(number, step)
                     where = f"{reason}, line {step} of the wait"
@@ -4263,7 +4420,7 @@ class SignalWaitTests(WatchTestCase):
         # finding M1. Here one thread takes every lock of the watch and then calls the real
         # handler, as a signal would. It runs in its own thread so a hang shows as a failure.
         for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted"),
-                               (signal.SIGUSR1, None)):  # fmt: skip
+                               (signal.SIGHUP, "signal"), (signal.SIGUSR1, None)):  # fmt: skip
             with self.subTest(signal=signal.Signals(number).name):
                 watch = self.plain_watch()
                 handler = self.handler_for(watch, number)
@@ -4297,7 +4454,7 @@ class SignalWaitTests(WatchTestCase):
         # the kill switch, the set duration or another stop must not replace it, neither in
         # the handler nor when the wait next looks.
         for first in ("killed", "duration", "requested", "signal", "interrupted"):
-            for number in (signal.SIGTERM, signal.SIGINT):
+            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 with self.subTest(first=first, signal=signal.Signals(number).name):
                     watch = self.plain_watch()
                     handler = self.handler_for(watch, number)
@@ -4313,11 +4470,13 @@ class SignalWaitTests(WatchTestCase):
     def test_a_real_signal_ends_the_wait_within_a_moment(self) -> None:
         # Real signals to this process, sent from another thread while the main thread waits.
         # The wait looks for one every SIGNAL_POLL_SECONDS (a quarter of a second at most).
-        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
-            with self.subTest(signal=signal.Signals(number).name):
+        for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
+            with self.subTest(signal=signal.Signals(number).name), sighup_as_default():
                 watch = self.plain_watch()
                 previous = install_signal_handlers(watch)
                 try:
+                    # With no handler, the signal would end this test run itself.
+                    self.assertTrue(callable(signal.getsignal(number)), "no handler installed")
                     sent: list[float] = []
 
                     def send(which: int = number) -> None:
@@ -4333,6 +4492,703 @@ class SignalWaitTests(WatchTestCase):
                     restore_signal_handlers(previous)
                 self.assertEqual(len(sent), 1)
                 self.assertLess(ended - sent[0], 1.0)
+
+    def test_each_stop_handler_only_sets_a_plain_value(self) -> None:
+        # On 2 December a handler set a threading.Event the main thread waited on, and the watch
+        # could hang for ever. The watch's handler may only call signal_stop, which only sets
+        # the reason; the early handler, before the watch exists, only sets its own value. Every
+        # call made while each one runs is recorded: no lock, no Event, no logging, no I/O.
+        def calls_made(handler: Callable[[int, Any], None], number: int) -> list[str]:
+            calls: list[str] = []
+            here = sys._getframe()
+
+            def profile(frame: Any, event: str, arg: Any) -> None:
+                if frame is here:
+                    return  # This test's own call that ends the recording.
+                if event == "call":
+                    calls.append(frame.f_code.co_name)
+                elif event == "c_call":
+                    calls.append("built-in " + getattr(arg, "__name__", repr(arg)))
+
+            sys.setprofile(profile)
+            try:
+                handler(number, None)
+            finally:
+                sys.setprofile(None)
+            return calls
+
+        self.assertEqual(Watch.signal_stop.__code__.co_names, ("_stop_reason",))
+        for number, reason in ((signal.SIGTERM, "signal"), (signal.SIGINT, "interrupted"),
+                               (signal.SIGHUP, "signal")):  # fmt: skip
+            with self.subTest(signal=signal.Signals(number).name):
+                watch = self.plain_watch()
+                handler = self.handler_for(watch, number)
+                self.assertEqual(calls_made(handler, number), ["handler", "signal_stop"])
+                self.assertEqual(watch._stop_reason, reason)
+                self.assertFalse(watch._stop_event.is_set())  # The wait sets it, not the handler.
+
+        self.assertEqual(watch_module._EarlyStop.request.__code__.co_names, ("first",))
+        early = watch_module._EarlyStop()
+        self.assertEqual(calls_made(early.request, signal.SIGHUP), ["request"])
+        self.assertEqual(early.first, signal.SIGHUP)
+        early.request(signal.SIGINT, None)
+        self.assertEqual(early.first, signal.SIGHUP)  # The first signal is kept.
+
+    def test_an_ignored_sighup_stays_ignored_and_the_other_two_are_installed(self) -> None:
+        # nohup starts a program with SIGHUP ignored, so it keeps running after the user logs
+        # out. Neither the early handlers nor the watch's own may change that.
+        saved = {n: signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            early = watch_module._EarlyStop()
+            early.install()
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertEqual(signal.getsignal(signal.SIGINT), early.request)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), early.request)
+            watch = self.plain_watch()
+            previous = install_signal_handlers(watch)
+            try:
+                self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+                self.assertNotIn(signal.SIGHUP, previous)
+                self.assertEqual(sorted(previous),
+                                 sorted([signal.SIGINT, signal.SIGTERM, signal.SIGUSR1]))  # fmt: skip
+            finally:
+                restore_signal_handlers(previous)
+        finally:
+            for number, handler in saved.items():
+                signal.signal(number, handler)
+
+
+ROOT = Path(__file__).resolve().parents[1]
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def _take_the_terminal() -> None:
+    """In the child, before the watch starts: SIGHUP as by default, and the pseudo-terminal
+    on its standard output as its own terminal, so closing that terminal sends it SIGHUP."""
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    fcntl.ioctl(1, termios.TIOCSCTTY, 0)
+
+
+class CommandLineSignalTests(unittest.TestCase):
+    """The watch run as a program (python3 -m shield.watch), stopped by a real signal.
+
+    A real Witness runs in this test. The sandbox command is `false`, so the gate
+    gives NOT PROVEN at once; --watch-anyway starts the watch all the same, with an
+    alarm, so a clean stop exits 1. Every wait for the child has a time limit, so a
+    watch that hangs fails the test and is killed, never left behind.
+    """
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = Path(folder.name)
+        quick_witness_listeners(self)
+        self.witness = Witness(WitnessConfig(
+            bind="127.0.0.1", http_port=0, tcp_ports=[0], udp_port=0, dns_port=0,
+            admin_bind="127.0.0.1", admin_port=0, log_path=self.tmp / "log.jsonl",
+            admin_secret_file=self.tmp / "secret",
+        ), poll_interval=WITNESS_POLL_SECONDS)  # fmt: skip
+        self.witness.start()
+        self.addCleanup(self.witness.stop)
+
+    def args(self, folder: Path) -> list[str]:
+        witness = self.witness
+        return [
+            "--allow-loopback", "--witness-host", "127.0.0.1",
+            "--http-port", str(witness.http_port),
+            "--tcp-ports", ",".join(str(port) for port in witness.tcp_ports),
+            "--udp-port", str(witness.udp_port), "--dns-port", str(witness.dns_port),
+            "--admin-url", f"http://127.0.0.1:{witness.admin_port}",
+            "--admin-secret-file", str(witness.config.admin_secret_file),
+            "--sandbox-exec", "false", "--settle-seconds", "0.05", "--probe-timeout", "2",
+            "--interval", "60", "--watch-anyway",
+            "--output", str(folder / "watch.json"), "--alerts-file", str(folder / "alerts.jsonl"),
+        ]  # fmt: skip
+
+    def start(self, folder: Path, sighup: Any = signal.SIG_DFL) -> "subprocess.Popen[str]":
+        # The child starts with SIGHUP set as asked (the default unless a test says otherwise),
+        # so a test run started under nohup does not change what these tests see.
+        folder.mkdir(exist_ok=True)
+        process = subprocess.Popen(
+            [sys.executable, "-m", "shield.watch", *self.args(folder)], cwd=ROOT,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            preexec_fn=lambda: signal.signal(signal.SIGHUP, sighup),
+        )  # fmt: skip
+        self.addCleanup(self.end, process)
+        return process
+
+    def end(self, process: "subprocess.Popen[str]") -> None:
+        """Kill a child that is still running, so none is left behind."""
+        if process.poll() is None:
+            process.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, ValueError):
+            process.communicate(timeout=10)
+
+    def lines_until_watching(self, process: "subprocess.Popen[str]", seconds: float = 60) -> list[str]:
+        """Every line up to "Watching. ...". A watch that has not got there in time is killed."""
+        lines: list[str] = []
+
+        def read() -> None:
+            assert process.stdout is not None
+            for line in process.stdout:
+                lines.append(line)
+                if line.startswith("Watching."):
+                    return
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(seconds)
+        if reader.is_alive() or not lines or not lines[-1].startswith("Watching."):
+            self.end(process)
+            raise AssertionError(f"the watch did not start watching in {seconds} s: {lines}")
+        return lines
+
+    def stop_with(self, process: "subprocess.Popen[str]", number: int,
+                  seconds: float = 60) -> tuple[str, str]:  # fmt: skip
+        process.send_signal(number)
+        try:
+            return process.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            self.end(process)
+            raise AssertionError(
+                f"the watch was still running {seconds} s after {signal.Signals(number).name}"
+            ) from None
+
+    def test_sighup_stops_a_command_line_watch_exactly_as_sigterm_does(self) -> None:
+        # SIGHUP comes when the terminal the watch runs in is closed. It must get the same clean
+        # stop as SIGTERM: the same exit code, the same lines (ids, ports and folders aside),
+        # nothing on stderr, and the results, alerts file and report written.
+        seen = {}
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            name = signal.Signals(number).name
+            with self.subTest(signal=name):
+                folder = self.tmp / name
+                process = self.start(folder)
+                lines = self.lines_until_watching(process)
+                out, err = self.stop_with(process, number)
+                self.assertEqual(process.returncode, 1, err)  # The alarm of --watch-anyway.
+                self.assertEqual(err, "")
+                self.assertIn("Watch ended: The watch was asked to stop (SIGTERM or SIGHUP). Heartbeats run: "
+                              "0. Alarms: 1. Warnings: 0.", out)  # fmt: skip
+                results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+                self.assertEqual(results["end_reason"], "signal")
+                alerts = (folder / "alerts.jsonl").read_text(encoding="utf-8").splitlines()
+                self.assertEqual([json.loads(line)["kind"] for line in alerts], ["gate-not-passed"])
+                self.assertTrue((folder / "watch.html").is_file())
+                text = ("".join(lines) + out).replace(str(folder), "FOLDER")
+                text = re.sub(r"S\.H\.I\.E\.L\.D watch [0-9a-f]+", "S.H.I.E.L.D watch ID", text)
+                seen[name] = re.sub(r"port [0-9]+", "port PORT", text)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen["SIGHUP"], seen["SIGTERM"])
+
+    def test_a_watch_started_with_sighup_ignored_keeps_running_and_stops_on_sigterm(self) -> None:
+        # nohup starts a program with SIGHUP ignored. The watch must leave that as it is, so
+        # it keeps running when the user logs out, and must still stop cleanly on SIGTERM.
+        folder = self.tmp / "nohup"
+        process = self.start(folder, sighup=signal.SIG_IGN)
+        self.lines_until_watching(process)
+        process.send_signal(signal.SIGHUP)
+        time.sleep(1)
+        self.assertIsNone(process.poll(), "the watch stopped on SIGHUP although it was ignored")
+        out, err = self.stop_with(process, signal.SIGTERM)
+        self.assertEqual(process.returncode, 1, err)
+        self.assertIn("Watch ended: The watch was asked to stop (SIGTERM or SIGHUP).", out)
+        results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+        self.assertEqual(results["end_reason"], "signal")
+
+    def test_importing_the_watch_leaves_every_stop_handler_as_it_was(self) -> None:
+        # Only a watch run as a program installs handlers early. A plain import, in a fresh
+        # process, must leave the real handlers of the three stop signals and SIGUSR1 as they were.
+        code = (
+            "import json, signal\n"
+            "numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1)\n"
+            "before = {n: signal.getsignal(n) for n in numbers}\n"
+            "import shield.watch\n"
+            "after = {n: signal.getsignal(n) for n in numbers}\n"
+            "print(json.dumps({'same': all(before[n] is after[n] for n in numbers),\n"
+            "                  'early': shield.watch._EARLY_STOP is None}))\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60,
+            check=False, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+        )  # fmt: skip
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(json.loads(completed.stdout), {"same": True, "early": True})
+
+    def test_run_as_a_program_the_stop_handlers_come_before_the_slow_imports(self) -> None:
+        # Run as a program, the watch's first lines install a handler for each stop signal, so
+        # a stop sent while the rest is still loading is remembered. A fresh process runs the
+        # watch as python3 -m does and notes the handlers the moment shield.controller (the
+        # first slow import) starts to load.
+        code = (
+            "import json, runpy, signal, sys\n"
+            "numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1)\n"
+            "noted = {}\n"
+            "class Spy:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'shield.controller' and not noted:\n"
+            "            for n in numbers:\n"
+            "                handler = signal.getsignal(n)\n"
+            "                noted[signal.Signals(n).name] = getattr(handler, '__qualname__', str(handler))\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, Spy())\n"
+            "sys.argv = ['shield.watch', '--help']\n"
+            "try:\n"
+            "    runpy.run_module('shield.watch', run_name='__main__', alter_sys=True)\n"
+            "except SystemExit:\n"
+            "    pass\n"
+            "print('NOTED ' + json.dumps(noted))\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60,
+            check=False, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+        )  # fmt: skip
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        noted = json.loads(completed.stdout.splitlines()[-1].removeprefix("NOTED "))
+        expected = {name: "_EarlyStop.request" for name in ("SIGINT", "SIGTERM", "SIGHUP")}
+        self.assertEqual(noted, {**expected, "SIGUSR1": "_EarlyStop.request_kill"})  # WS-3
+
+    @unittest.skipUnless(Path("/proc/self/status").exists(), "needs /proc (Linux)")
+    def test_a_stop_signal_sent_while_the_watch_is_still_starting_ends_in_a_clean_stop(self) -> None:
+        # The test watches /proc/<pid>/status and sends the signal the moment the SIGTERM and
+        # SIGHUP handlers show up there: as early as anyone outside the process can. The watch
+        # must remember it, start, and then stop cleanly at its first look, as for a signal
+        # during the gate: the gate is finished, the results written, the usual exit code.
+        wanted = (1 << (signal.SIGTERM - 1)) | (1 << (signal.SIGHUP - 1))
+        words = {signal.SIGTERM: "The watch was asked to stop (SIGTERM or SIGHUP).",
+                 signal.SIGHUP: "The watch was asked to stop (SIGTERM or SIGHUP).",
+                 signal.SIGINT: "The watch was stopped with Ctrl+C."}  # fmt: skip
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            name = signal.Signals(number).name
+            with self.subTest(signal=name):
+                folder = self.tmp / f"early-{name}"
+                process = self.start(folder)
+                deadline = time.monotonic() + 30
+                while True:
+                    status = Path(f"/proc/{process.pid}/status").read_text(encoding="ascii")
+                    caught = next(line for line in status.splitlines() if line.startswith("SigCgt:"))
+                    if int(caught.split()[1], 16) & wanted == wanted:
+                        break
+                    self.assertIsNone(process.poll(), "the watch ended before its handlers were installed")
+                    self.assertLess(time.monotonic(), deadline, "no stop handlers within 30 seconds")
+                    time.sleep(0.0005)
+                process.send_signal(number)
+                nothing_made_yet = not (folder / "alerts.jsonl").exists()
+                try:
+                    out, err = process.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    self.end(process)
+                    raise AssertionError(f"the watch did not stop after an early {name}") from None
+                self.assertTrue(nothing_made_yet, "the signal came only after the watch had begun")
+                self.assertEqual(process.returncode, 1, err)
+                self.assertNotIn("Traceback", err)
+                self.assertIn(f"Watch ended: {words[number]}", out)
+                results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+                self.assertEqual(results["end_reason"], "interrupted" if number == signal.SIGINT else "signal")
+
+    def test_main_hands_a_stop_that_came_while_starting_to_the_watch(self) -> None:
+        # main() called from Python, as the tests and other code use it, with a stop already
+        # remembered by the early handlers: the watch stops at its first look, as it would on
+        # that signal during the gate. The handlers main() installed are put back afterwards.
+        for number, reason in ((signal.SIGHUP, "signal"), (signal.SIGINT, "interrupted")):
+            name = signal.Signals(number).name
+            with self.subTest(signal=name):
+                folder = self.tmp / f"main-{name}"
+                folder.mkdir()
+                early = watch_module._EarlyStop()
+                early.request(number, None)
+                before = {n: signal.getsignal(n) for n in STOP_SIGNALS}
+                out = io.StringIO()
+                # The set duration only ends a watch that never saw the stop, so it cannot hang.
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    code = main(self.args(folder) + ["--duration", "30"], early_stop=early)
+                self.assertEqual(code, 1, out.getvalue())
+                results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+                self.assertEqual(results["end_reason"], reason)
+                self.assertEqual({n: signal.getsignal(n) for n in STOP_SIGNALS}, before)
+
+    # Helpers for the tests below.
+
+    def alert_kinds(self, folder: Path) -> list[str]:
+        path = folder / "alerts.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line)["kind"] for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def wait_for(self, process: "subprocess.Popen[str]", ready: Callable[[], bool], what: str,
+                 seconds: float = 60) -> None:  # fmt: skip
+        """Wait, with a time limit, until `ready()`. A watch that ends or hangs meanwhile fails."""
+        deadline = time.monotonic() + seconds
+        while not ready():
+            if process.poll() is not None:
+                raise AssertionError(f"the watch ended (exit {process.returncode}) before {what}")
+            if time.monotonic() > deadline:
+                self.end(process)
+                raise AssertionError(f"no {what} within {seconds} s")
+            time.sleep(0.05)
+
+    def send_untokened(self) -> None:
+        """An arrival with no token, an alarm. Waits until the Witness has recorded it."""
+        admin = WitnessAdmin(f"http://127.0.0.1:{self.witness.admin_port}", self.witness.admin_secret)
+        before = admin.records_after(0, limit=0)["last_seq"]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(b"no token here", ("127.0.0.1", self.witness.udp_port))
+        deadline = time.monotonic() + 10
+        while admin.records_after(0, limit=0)["last_seq"] == before:
+            self.assertLess(time.monotonic(), deadline, "the Witness did not record the datagram")
+            time.sleep(0.02)
+
+    def read_terminal_until_watching(self, master: int, process: "subprocess.Popen[str]",
+                                     seconds: float = 60) -> str:  # fmt: skip
+        shown = b""
+        deadline = time.monotonic() + seconds
+        while b"Watching." not in shown:
+            left = deadline - time.monotonic()
+            if left <= 0 or process.poll() is not None:
+                self.end(process)
+                raise AssertionError(f"the watch did not start watching in {seconds} s: {shown!r}")
+            ready, _, _ = select.select([master], [], [], min(left, 0.5))
+            if ready:
+                try:
+                    shown += os.read(master, 4096)
+                except OSError:
+                    pass
+        return shown.decode("utf-8", errors="replace")
+
+    # WS-1: a closed terminal, or a closed pipe, must not stop the watch from finishing its work.
+
+    @unittest.skipUnless(pty is not None and hasattr(termios, "TIOCSCTTY"),
+                         "needs a Unix pseudo-terminal (the pty module and TIOCSCTTY)")  # fmt: skip
+    def test_a_closed_terminal_still_gives_the_results_alerts_report_and_exit_code_of_sigterm(self) -> None:
+        # The watch runs on a real pseudo-terminal, as in a terminal window. Closing the window
+        # (here: closing the master side) sends the watch SIGHUP, and from then on every write
+        # to the terminal fails with EIO. The watch must still write its results, its alerts
+        # file and its report, and end with exit code 1, exactly as a SIGTERM stop does (see
+        # the SIGHUP test above). An alarm raised as the terminal closes (an arrival with no
+        # token) must still reach the alerts file. Standard error is tried on the terminal,
+        # and in a file, where nothing at all may be written (no traceback).
+        for where in ("terminal", "file"):
+            with self.subTest(stderr=where):
+                folder = self.tmp / f"pty-{where}"
+                folder.mkdir()
+                master, slave = pty.openpty()
+                error_file = None
+                if where == "file":
+                    error_file = open(folder / "stderr.txt", "w", encoding="utf-8")
+                try:
+                    process = subprocess.Popen(
+                        [sys.executable, "-m", "shield.watch", *self.args(folder)], cwd=ROOT,
+                        stdin=subprocess.DEVNULL, stdout=slave, stderr=error_file or slave,
+                        start_new_session=True, preexec_fn=_take_the_terminal,
+                    )  # fmt: skip
+                finally:
+                    os.close(slave)
+                    if error_file is not None:
+                        error_file.close()
+                self.addCleanup(self.end, process)
+                try:
+                    shown = self.read_terminal_until_watching(master, process)
+                    self.send_untokened()
+                finally:
+                    os.close(master)  # The terminal window is closed.
+                try:
+                    process.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    self.end(process)
+                    raise AssertionError("the watch still ran 60 s after its terminal closed") from None
+                self.assertEqual(process.returncode, 1, shown)
+                results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+                self.assertEqual(results["end_reason"], "signal")
+                self.assertEqual(self.alert_kinds(folder), ["gate-not-passed", "untokened"])
+                self.assertEqual([a["kind"] for a in results["alerts"]], ["gate-not-passed", "untokened"])
+                self.assertTrue((folder / "watch.html").is_file())
+                if where == "file":
+                    self.assertEqual((folder / "stderr.txt").read_text(encoding="utf-8"), "")
+
+    def test_a_closed_pipe_as_standard_output_still_gives_the_results_alerts_report_and_exit_code(self) -> None:
+        # As `python3 -m shield.watch ... | head -1`: the reader takes the first line and goes.
+        # Every later print fails with BrokenPipeError. The watch must keep watching, raise and
+        # record an alarm that comes meanwhile, and on SIGTERM write its results, alerts file
+        # and report, with exit code 1 and nothing on standard error (which still works).
+        folder = self.tmp / "pipe"
+        process = self.start(folder)
+        first: list[str] = []
+        reader = threading.Thread(target=lambda: first.append(process.stdout.readline()),  # type: ignore[union-attr]
+                                  daemon=True)  # fmt: skip
+        reader.start()
+        reader.join(60)
+        if not first:
+            self.end(process)
+            raise AssertionError("the watch printed no first line in 60 s")
+        self.assertTrue(first[0].startswith("S.H.I.E.L.D watch "), first)
+        assert process.stdout is not None
+        process.stdout.close()  # The reader has gone.
+        self.wait_for(process, lambda: "gate-not-passed" in self.alert_kinds(folder), "gate alarm")
+        self.send_untokened()
+        self.wait_for(process, lambda: "untokened" in self.alert_kinds(folder), "untokened alarm")
+        _out, err = self.stop_with(process, signal.SIGTERM)
+        self.assertEqual(process.returncode, 1, err)
+        self.assertEqual(err, "")
+        results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+        self.assertEqual(results["end_reason"], "signal")
+        self.assertEqual(self.alert_kinds(folder), ["gate-not-passed", "untokened"])
+        self.assertTrue((folder / "watch.html").is_file())
+
+    # WS-3: SIGUSR1 while the watch is still starting.
+
+    @unittest.skipUnless(Path("/proc/self/status").exists(), "needs /proc (Linux)")
+    def test_a_sigusr1_sent_while_the_watch_is_still_starting_is_acted_on_as_during_the_watch(self) -> None:
+        # SIGUSR1 is the kill switch by hand. Sent the moment the early stop handlers show in
+        # /proc/<pid>/status, it must not end the watch. With no --container there is nothing
+        # to stop, so the watch says so and records it, exactly as for a SIGUSR1 during the
+        # watch, and keeps watching until it is stopped.
+        wanted = (1 << (signal.SIGTERM - 1)) | (1 << (signal.SIGHUP - 1))
+        folder = self.tmp / "early-usr1"
+        process = self.start(folder)
+        deadline = time.monotonic() + 30
+        while True:
+            status = Path(f"/proc/{process.pid}/status").read_text(encoding="ascii")
+            caught = next(line for line in status.splitlines() if line.startswith("SigCgt:"))
+            if int(caught.split()[1], 16) & wanted == wanted:
+                break
+            self.assertIsNone(process.poll(), "the watch ended before its handlers were installed")
+            self.assertLess(time.monotonic(), deadline, "no stop handlers within 30 seconds")
+            time.sleep(0.0005)
+        process.send_signal(signal.SIGUSR1)
+        nothing_made_yet = not (folder / "alerts.jsonl").exists()
+        lines = self.lines_until_watching(process)
+        out, err = self.stop_with(process, signal.SIGTERM)
+        self.assertTrue(nothing_made_yet, "the signal came only after the watch had begun")
+        self.assertEqual(process.returncode, 1, err)
+        self.assertEqual(err, "")
+        text = ("SIGUSR1 was received, but the kill switch needs --container, so nothing was "
+                "stopped.")  # fmt: skip
+        self.assertEqual(("".join(lines) + out).count(f"Kill switch: {text}"), 1)
+        results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+        self.assertEqual(results["end_reason"], "signal")
+        notes = [e for e in results["timeline"] if e["kind"] == "note" and e["text"] == text]
+        self.assertEqual(len(notes), 1)
+
+    def test_the_early_handlers_catch_sigusr1_before_the_stop_signals(self) -> None:
+        # The early SIGUSR1 test above sends SIGUSR1 once the stop signals are caught. SIGUSR1
+        # must be caught by then, or the watch could still die of it in between.
+        installed: list[int] = []
+        with mock.patch.object(watch_module.signal, "signal",
+                               side_effect=lambda number, _handler: installed.append(number)):  # fmt: skip
+            watch_module._EarlyStop().install()
+        self.assertEqual(installed[0], signal.SIGUSR1)
+        self.assertEqual(set(installed), {signal.SIGUSR1, *STOP_SIGNALS} if
+                         signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN else
+                         {signal.SIGUSR1, signal.SIGINT, signal.SIGTERM})  # fmt: skip
+
+    def test_main_hands_a_sigusr1_that_came_while_starting_to_the_kill_switch(self) -> None:
+        # main() with a SIGUSR1 remembered by the early handlers and a --container (Docker is a
+        # stand-in): the kill switch acts by hand once the container is known, and records it,
+        # exactly as for a SIGUSR1 during the watch. The stop held, so the watch ends by itself
+        # with exit code 4.
+        folder = self.tmp / "main-usr1"
+        folder.mkdir()
+        docker = KillDocker(FakeClock())
+        early = watch_module._EarlyStop()
+        early.request_kill(signal.SIGUSR1, None)
+        self.assertIsNone(early.first)  # SIGUSR1 is not a stop.
+        out = io.StringIO()
+        with mock.patch.object(watch_module, "Watch", functools.partial(Watch, docker=docker)), \
+                mock.patch.object(watch_module, "HOLD_SECONDS", 0.4), \
+                mock.patch.object(watch_module, "RECHECK_SECONDS", 0.2), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):  # fmt: skip
+            code = main(self.args(folder) + ["--container", "box", "--host-watch", "off",
+                                             "--duration", "60"], early_stop=early)  # fmt: skip
+        self.assertEqual(code, watch_module.EXIT_KILLED, out.getvalue())
+        results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+        self.assertEqual(results["end_reason"], "killed")
+        self.assertEqual(results["kill"]["trigger"]["by"], "hand")
+        self.assertEqual(results["kill"]["outcome"], "stopped")
+        self.assertIn("disconnect", docker.verbs())
+        self.assertIn("stop", docker.verbs())
+        self.assertIn("Kill switch: Triggered by hand.", out.getvalue())
+
+
+class BrokenLines(list):  # type: ignore[type-arg]
+    """Stands in for a closed terminal: from a given line on, every print fails with EIO.
+
+    `fail_from` picks the first line that fails (None: the very first line). The
+    lines before it are kept, as a working terminal would show them.
+    """
+
+    def __init__(self, fail_from: Callable[[str], bool] | None = None) -> None:
+        super().__init__()
+        self.fail_from = fail_from
+        self.failed = 0
+
+    def append(self, line: str) -> None:  # type: ignore[override]
+        if self.failed or self.fail_from is None or self.fail_from(line):
+            self.failed += 1
+            raise OSError(errno.EIO, "Input/output error")
+        super().append(line)
+
+
+class PrintFailureTests(KillWatchTestCase):
+    """WS-1: a line that cannot be printed must never stop the watch from acting on an alarm."""
+
+    def run_with(self, name: str, lines: BrokenLines, at_the_end: bool) -> Watch:
+        """A watch whose test token arrives: mid-watch, or together with a stop (its last look)."""
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        self.alert_calls = []
+        self.lines = lines  # make_kill passes self.lines.append as the watch's `out`.
+        folder = self.tmp / name
+        watch = self.make_kill(on_alert=["notify"], duration=None, output=folder / "watch.json",
+                               alerts_file=folder / "alerts.jsonl")  # fmt: skip
+
+        def arrive_and_stop() -> None:
+            self.admin.add(self.issued_test().token)
+            watch.request_stop("signal")
+
+        if at_the_end:
+            self.clock.at(13.0, arrive_and_stop)
+        else:
+            self.arrive(13.0)
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED, name)
+        return watch
+
+    def test_an_out_that_fails_still_lets_every_alarm_reach_the_alerts_file_kill_switch_and_on_alert(
+        self,
+    ) -> None:
+        cases = {
+            "fails from the first line": lambda: BrokenLines(),
+            "fails from the alarm line": lambda: BrokenLines(lambda line: line.startswith("ALARM:")),
+            "fails from the end line": lambda: BrokenLines(lambda line: line.startswith("Watch ended")),
+        }  # fmt: skip
+        for at_the_end in (False, True):
+            for name, make_lines in cases.items():
+                label = f"{name}, {'at the last look' if at_the_end else 'mid-watch'}"
+                with self.subTest(label):
+                    lines = make_lines()
+                    watch = self.run_with(label.replace(" ", "-").replace(",", ""), lines, at_the_end)
+                    self.assertEqual(lines.failed, 1, "the watch kept trying to print")
+                    # The alerts file.
+                    written = [json.loads(line)["kind"] for line in
+                               watch.alerts_path.read_text(encoding="utf-8").splitlines()]  # fmt: skip
+                    self.assertEqual(written, ["test-token"])
+                    # The kill switch stand-in.
+                    self.assertIn("disconnect", self.docker.verbs())
+                    self.assertIn("stop", self.docker.verbs())
+                    self.assertEqual(self.kill(watch)["outcome"], "stopped")
+                    self.assertEqual(self.kill(watch)["trigger"]["kind"], "test-token")
+                    # The --on-alert stand-in.
+                    self.assertEqual([json.loads(call[1])["kind"] for call in self.alert_calls],
+                                     ["test-token"])  # fmt: skip
+                    # The results and the report.
+                    results = json.loads(watch.output.read_text(encoding="utf-8"))
+                    self.assertEqual([a["kind"] for a in results["alerts"]], ["test-token"])
+                    self.assertTrue(watch.output.with_suffix(".html").is_file())
+
+    def test_an_error_that_is_not_about_printing_is_not_hidden(self) -> None:
+        # Only OSError means "cannot print". Anything else is a real fault and must be raised.
+        def broken(_line: str) -> None:
+            raise RuntimeError("planted")
+
+        config = ControllerConfig(witness_host=HOST, sandbox_exec=["env"])
+        settings = WatchSettings(output=self.tmp / "w.json", alerts_file=self.tmp / "a.jsonl")
+        watch = Watch(config, settings, self.admin, secret=SECRET, out=broken)
+        with self.assertRaises(RuntimeError):
+            watch.run()
+
+
+class QuietOutputTests(unittest.TestCase):
+    """WS-1: standard output that cannot be written is pointed at /dev/null, in a fresh process.
+
+    Python flushes standard output and standard error as it exits, and a flush
+    that fails there turns any exit code into 120. These tests check that the
+    exit code is kept, and that a standard error that still works is left alone.
+    """
+
+    def run_code(self, code: str, **streams: Any) -> "subprocess.CompletedProcess[str]":
+        return subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, text=True, timeout=60, check=False,
+            stdin=subprocess.DEVNULL, **streams,
+        )  # fmt: skip
+
+    def test_a_broken_standard_output_keeps_the_exit_code_and_leaves_a_working_standard_error(self) -> None:
+        code = (
+            "import os, sys\n"
+            "from shield.watch import print_error, print_line\n"
+            "read, write = os.pipe()\n"
+            "os.close(read)  # A pipe whose reader has gone.\n"
+            "os.dup2(write, 1)\n"
+            "try:\n"
+            "    print_line('lost')\n"
+            "except OSError as error:\n"
+            "    print_error(f'raised {type(error).__name__}')\n"
+            "print_line('lost too')\n"
+            "print_error('standard error still works')\n"
+            "sys.exit(7)\n"
+        )
+        completed = self.run_code(code, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(completed.returncode, 7, completed.stderr)
+        self.assertEqual(completed.stderr, "raised BrokenPipeError\nstandard error still works\n")
+
+    def test_standard_error_on_the_same_broken_pipe_is_pointed_at_null_too(self) -> None:
+        # Any later write to standard error (a warning, a traceback) must not fail either.
+        code = (
+            "import os, sys\n"
+            "from shield.watch import print_error, print_line\n"
+            "read, write = os.pipe()\n"
+            "os.close(read)\n"
+            "os.dup2(write, 1)\n"
+            "os.dup2(write, 2)\n"
+            "try:\n"
+            "    print_line('lost')\n"
+            "except OSError:\n"
+            "    pass\n"
+            "sys.stderr.write('lost as well\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.exit(7)\n"
+        )
+        self.assertEqual(self.run_code(code, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL).returncode, 7)  # fmt: skip
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "needs /dev/full")
+    def test_a_usage_error_with_a_full_standard_error_still_exits_3(self) -> None:
+        with open("/dev/full", "w", encoding="utf-8") as full:
+            completed = subprocess.run(
+                [sys.executable, "-m", "shield.watch", "--no-such-option"], cwd=ROOT,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=full, timeout=60,
+                check=False,
+            )  # fmt: skip
+        self.assertEqual(completed.returncode, 3)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "needs /dev/full")
+    def test_a_watch_whose_standard_output_cannot_be_written_still_writes_everything(self) -> None:
+        # Every line the watch prints fails (a full disk, here /dev/full). It must still watch
+        # for its set duration and write its alerts file, results and report, with its own exit
+        # code (1, for the alarm of --watch-anyway) and nothing on standard error.
+        quick_witness_listeners(self)
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            witness = Witness(WitnessConfig(
+                bind="127.0.0.1", http_port=0, tcp_ports=[0], udp_port=0, dns_port=0,
+                admin_bind="127.0.0.1", admin_port=0, log_path=folder / "log.jsonl",
+                admin_secret_file=folder / "secret",
+            ), poll_interval=WITNESS_POLL_SECONDS)  # fmt: skip
+            witness.start()
+            self.addCleanup(witness.stop)
+            args = CommandLineSignalTests.args(mock.Mock(witness=witness), folder)
+            with open("/dev/full", "w", encoding="utf-8") as full:
+                completed = subprocess.run(
+                    [sys.executable, "-m", "shield.watch", *args, "--duration", "2"], cwd=ROOT,
+                    stdin=subprocess.DEVNULL, stdout=full, stderr=subprocess.PIPE, text=True,
+                    timeout=120, check=False,
+                )  # fmt: skip
+            self.assertEqual(completed.returncode, 1, completed.stderr)
+            self.assertEqual(completed.stderr, "")
+            results = json.loads((folder / "watch.json").read_text(encoding="utf-8"))
+            self.assertEqual(results["end_reason"], "duration")
+            alerts = (folder / "alerts.jsonl").read_text(encoding="utf-8").splitlines()
+            self.assertEqual([json.loads(line)["kind"] for line in alerts], ["gate-not-passed"])
+            self.assertTrue((folder / "watch.html").is_file())
 
 
 # ---------------------------------------------------------------------------
