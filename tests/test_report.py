@@ -2610,6 +2610,27 @@ class WatchSealedNeedsProofTests(ReportTestCase):
                 self.assertNotIn(f'{C1_PLAIN}: <span class="ok">SEALED</span><br>', timeline)
                 self.assert_safe_page(page)
 
+    def test_a_heartbeats_own_verdict_counts_in_the_banner_even_when_its_lines_say_sealed(
+        self,
+    ) -> None:
+        for word, banner in ((LEAK, "ALARM RAISED"), (NOT_PROVEN, "WARNINGS ONLY")):
+            with self.subTest(word=word):
+                results = watch_results()
+                beat = [e for e in results["timeline"] if e["kind"] == "heartbeat"][1]
+                beat["verdict"] = word  # Its only check line still says SEALED.
+                self.assertEqual(banner_word(render_html(results)), banner)
+                self.assertIn("should have raised an alert", " ".join(
+                    report.assess_watch(results).problems))  # fmt: skip
+        # With the watch's alarm for the heartbeat itself, the alert is recorded as it should be.
+        leak = watch_alert(kind="heartbeat-leak",
+                           message="A heartbeat check found a route out of the sandbox.",
+                           details={"heartbeat": 2, "label": "heartbeat", "verdict": LEAK})  # fmt: skip
+        results = watch_results([leak])
+        [e for e in results["timeline"] if e["kind"] == "heartbeat"][1]["verdict"] = LEAK
+        assessment = report.assess_watch(results)
+        self.assertEqual(assessment.state, report.WATCH_ALARM)
+        self.assertNotIn("should have raised an alert", " ".join(assessment.problems))
+
     def test_a_heartbeat_check_that_says_leak_or_not_proven_is_shown_as_before(self) -> None:
         for word in (LEAK, NOT_PROVEN):
             with self.subTest(word=word):

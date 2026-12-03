@@ -185,6 +185,9 @@ class FakeController:
         # With a Witness to read, each check's mark is its last record number just before the
         # test, as the real Controller takes it. Without one, there is no mark (None).
         self.admin: FakeAdmin | None = None
+        # A planted overall verdict for a run (by its number, the gate being 0), whatever its
+        # check lines say. Only a fault could make them differ; the watch must still act on it.
+        self.overall: dict[int, str] = {}
 
     def __call__(self, config: ControllerConfig, hook: Callable[[TokenIssued], None]) -> dict:
         self.calls.append((self.clock.now, config))
@@ -218,6 +221,7 @@ class FakeController:
             overall = SEALED
         else:
             overall = NOT_PROVEN
+        overall = self.overall.get(len(self.calls) - 1, overall)
         results = {"schema_version": 1, "tool": "S.H.I.E.L.D", "run_id": run_id,
                    "started": "2026-11-19T10:00:00.000Z", "finished": "2026-11-19T10:00:09.000Z",
                    "notices": [], "verdict": overall, "checks": checks, "hazards": [],
@@ -551,6 +555,61 @@ class HeartbeatTests(WatchTestCase):
         self.assertEqual(len(leaks), 1)
         self.assertEqual(leaks[0]["details"]["label"], "C2 TCP port 2")
         self.assertIn("ALARM: A heartbeat check found a route out of the sandbox.", self.lines)
+
+    def test_an_overall_leak_with_every_line_sealed_raises_one_alarm(self) -> None:
+        # Only a fault could make them differ: the heartbeat's own verdict is still acted on (SHD-087).
+        watch = self.make()
+        self.controller.overall = {2: LEAK}  # The second heartbeat (run 0 is the gate).
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch), ["heartbeat-leak"])
+        details = self.alerts(watch, "heartbeat-leak")[0]["details"]
+        self.assertEqual((details["label"], details["heartbeat"], details["verdict"]),
+                         ("heartbeat", 2, LEAK))  # fmt: skip
+        self.assertIn("ALARM: A heartbeat check found a route out of the sandbox.", self.lines)
+
+    def test_an_overall_leak_with_leak_lines_raises_no_extra_alarm(self) -> None:
+        watch = self.make([sealed(), sealed(), [LEAK, LEAK], sealed()])
+        self.assertEqual(watch.run(), 1)
+        leaks = self.alerts(watch, "heartbeat-leak")
+        self.assertEqual(sorted(a["details"]["label"] for a in leaks), sorted(LABELS[:2]))
+        self.assertEqual(self.kinds(watch), ["heartbeat-leak", "heartbeat-leak"])
+
+    def test_an_overall_not_proven_with_every_line_sealed_warns_and_counts(self) -> None:
+        watch = self.make(duration=15.0)
+        self.controller.overall = {1: NOT_PROVEN}
+        self.assertEqual(watch.run(), 2)
+        self.assertEqual(self.kinds(watch), ["heartbeat-not-proven"])
+        self.assertEqual(self.alerts(watch)[0]["details"]["label"], "heartbeat")
+        self.assertTrue(any(line.startswith("WARNING: ") for line in self.lines))
+
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.make(duration=45.0)
+        self.controller.overall = {1: NOT_PROVEN, 2: NOT_PROVEN, 3: NOT_PROVEN}
+        self.assertEqual(watch.run(), 1)
+        self.assertEqual(self.kinds(watch).count("heartbeat-streak"), 1)
+        streak = self.alerts(watch, "heartbeat-streak")[0]
+        self.assertEqual(streak["details"]["in_a_row"], 3)
+
+    def test_an_overall_not_proven_with_no_check_lines_warns_once_and_counts(self) -> None:
+        watch = self.make([sealed(), []], duration=15.0)
+        self.controller.overall = {1: NOT_PROVEN}
+        self.assertEqual(watch.run(), 2)
+        self.assertEqual(self.kinds(watch), ["heartbeat-not-proven"])
+        self.assertEqual(self.alerts(watch)[0]["details"]["label"], "heartbeat")
+
+        self.clock = FakeClock()
+        self.admin = FakeAdmin(self.clock)
+        watch = self.make([sealed(), []], duration=45.0)
+        self.controller.overall = {1: NOT_PROVEN, 2: NOT_PROVEN, 3: NOT_PROVEN}
+        self.assertEqual(watch.run(), 1)
+        self.assertIn("heartbeat-not-proven", self.kinds(watch))
+        self.assertEqual(self.kinds(watch).count("heartbeat-streak"), 1)
+
+    def test_a_heartbeat_that_cannot_run_gives_one_warning_and_no_second_one(self) -> None:
+        watch = self.make([sealed(), RuntimeError("planted")], duration=15.0)
+        self.assertEqual(watch.run(), 2)
+        self.assertEqual(self.kinds(watch), ["heartbeat-failed"])
 
     def test_one_not_proven_warns_and_three_in_a_row_alarm(self) -> None:
         watch = self.make([sealed(), [NOT_PROVEN, SEALED], sealed()], duration=15.0)
@@ -2496,6 +2555,17 @@ class KillTriggerTests(KillWatchTestCase):
         watch = self.make_kill([sealed(), [SEALED, LEAK], sealed()], duration=None)
         self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
         self.assertEqual(self.kill(watch)["trigger"]["kind"], "heartbeat-leak")
+
+    def test_leak_acts_on_an_overall_leak_with_every_line_sealed(self) -> None:
+        watch = self.make_kill(on_alert=["notify"], duration=None)
+        self.controller.overall = {2: LEAK}
+        self.assertEqual(watch.run(), watch_module.EXIT_KILLED)
+        trigger = self.kill(watch)["trigger"]
+        self.assertEqual(trigger["kind"], "heartbeat-leak")
+        self.assertEqual(self.kill(watch)["outcome"], "stopped")
+        self.assertEqual([json.loads(p)["kind"] for _a, p, _t in self.alert_calls],
+                         ["heartbeat-leak"])  # fmt: skip
+        self.assertEqual(self.kinds(watch).count("heartbeat-leak"), 1)
 
     def test_leak_does_not_act_on_alarms_that_are_not_proof(self) -> None:
         np = [NOT_PROVEN, SEALED]

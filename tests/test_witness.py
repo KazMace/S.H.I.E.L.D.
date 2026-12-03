@@ -18,6 +18,7 @@ import http.client
 import io
 import json
 import os
+import re
 import resource
 import signal
 import socket
@@ -2330,6 +2331,153 @@ class Ipv6OnlyTests(WitnessTestCase):
         self.assertEqual(witness._listeners, [])
 
 
+# A wildcard address with a specific address of its own family: the second bind always fails.
+OVERLAPPING = [("0.0.0.0", HOST), ("0.0.0.0", "192.0.2.7"), ("::", "::1"), ("::", "2001:db8::1")]
+# Pairs that can be listened on side by side, as every IPv6 socket takes IPv6 only.
+SIDE_BY_SIDE = [(HOST, SECOND), (HOST, "::1"), ("::", "0.0.0.0"), ("0.0.0.0", "::"),
+                ("0.0.0.0", "::1"), ("::", HOST), ("::1", "0.0.0.0"), (HOST, "::")]  # fmt: skip
+# IPv4 addresses written as IPv6: an IPv6-only socket can never be bound to one.
+MAPPED = ["::ffff:127.0.0.1", "::FFFF:7F00:1", "0:0:0:0:0:ffff:7f00:1", "::ffff:0.0.0.0"]
+
+
+def overlap_message(first: str, second: str, wildcard: str, specific: str, version: int) -> str:
+    return (f"{first} and {second} cannot both be listening addresses: {wildcard} already takes "
+            f"every IPv{version} address of this machine, {specific} included; "
+            f"give {wildcard} alone, or leave it out and give each address you want")  # fmt: skip
+
+
+class AddressPairTests(unittest.TestCase):
+    """Listening addresses that can never be bound together are refused before the Witness starts,
+    with a message that says why, instead of 20 tries and the wrong advice."""
+
+    def refused(self, bind: str, also: list[str], admin_bind: str = HOST) -> str:
+        with self.assertRaises(ValueError) as caught:
+            WitnessConfig(bind=bind, also_bind=also, admin_bind=admin_bind).validate()
+        return str(caught.exception)
+
+    def test_a_wildcard_with_a_specific_address_of_its_family_is_refused_in_both_orders(
+        self,
+    ) -> None:
+        for wildcard, specific in OVERLAPPING:
+            version = 6 if ":" in wildcard else 4
+            for first, second in ((wildcard, specific), (specific, wildcard)):
+                with self.subTest(first=first, second=second):
+                    self.assertEqual(self.refused(first, [second]),
+                                     overlap_message(first, second, wildcard, specific, version))
+                with self.subTest(first=first, second=second, both="also_bind"):
+                    # Two extra addresses are checked against each other too, not only the main one.
+                    other = "::1" if version == 4 else HOST
+                    self.assertEqual(self.refused(other, [first, second]),
+                                     overlap_message(first, second, wildcard, specific, version))
+
+    def test_other_written_forms_of_the_same_addresses_do_not_slip_past(self) -> None:
+        for bind, also in (("0:0:0:0:0:0:0:0", "::1"), ("0::0", "::1"), ("::", "0:0:0:0:0:0:0:1"),
+                           ("::", "2001:DB8::1"), ("2001:DB8::1", "::0")):  # fmt: skip
+            with self.subTest(bind=bind, also=also):
+                self.assertIn(f"{bind} and {also} cannot both be listening addresses",
+                              self.refused(bind, [also]))
+        # A wildcard written with leading zeros is not taken as an IP address at all.
+        self.assertIn("must be an IP address", self.refused("000.0.0.0", [HOST]))
+        self.assertIn("must hold IP addresses only", self.refused(HOST, ["000.0.0.0"]))
+
+    def test_an_ipv4_address_written_as_ipv6_is_refused_alone_and_in_a_pair(self) -> None:
+        for address in MAPPED:
+            plain = "0.0.0.0" if address.endswith("0.0.0.0") else HOST
+            ending = f"an IPv4 address written as IPv6: {address}; it can never be listened on, " \
+                     f"so give {plain} instead"  # fmt: skip
+            with self.subTest(address=address, setting="bind"):
+                self.assertEqual(self.refused(address, []), f"bind must not be {ending}")
+            with self.subTest(address=address, setting="admin_bind"):
+                self.assertEqual(self.refused(HOST, [], admin_bind=address),
+                                 f"admin_bind must not be {ending}")
+            for bind in (HOST, "::", "0.0.0.0"):
+                with self.subTest(address=address, setting="also_bind", bind=bind):
+                    self.assertEqual(self.refused(bind, [address]), f"also_bind must not be {ending}")
+                with self.subTest(address=address, setting="bind", also=bind):
+                    self.assertEqual(self.refused(address, [bind]), f"bind must not be {ending}")
+
+    def test_addresses_that_can_be_bound_together_are_still_allowed(self) -> None:
+        for first, second in SIDE_BY_SIDE:
+            with self.subTest(first=first, second=second):
+                WitnessConfig(bind=first, also_bind=[second]).validate()
+        for alone in ("0.0.0.0", "::", HOST, "::1"):
+            with self.subTest(alone=alone):
+                WitnessConfig(bind=alone).validate()
+        WitnessConfig(bind="::", also_bind=["0.0.0.0"], admin_bind="::1").validate()
+        WitnessConfig(bind=HOST, also_bind=[SECOND, "::1", "2001:db8::1"]).validate()
+
+    def test_an_overlapping_pair_from_the_command_line_exits_2_with_the_message(self) -> None:
+        never = mock.patch.object(witness_module.Witness, "start",
+                                  side_effect=AssertionError("the pair was let through"))  # fmt: skip
+        errors = io.StringIO()
+        with never, contextlib.redirect_stderr(errors):
+            code = witness_module.main(["--bind", HOST, "--also-bind", "0.0.0.0"])
+        self.assertEqual(code, 2)
+        self.assertIn(overlap_message(HOST, "0.0.0.0", "0.0.0.0", HOST, 4), errors.getvalue())
+
+
+@unittest.skipUnless(ipv6_loopback_works(), "the IPv6 loopback address ::1 cannot be bound here")
+class AddressPairBindTests(unittest.TestCase):
+    """What the refusals rest on, tried with real sockets: with the checks turned off, a refused
+    pair never starts, and a pair that is allowed does."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        quick_witness_listeners(self)
+        self._count = 0
+
+    def start_unchecked(self, bind: str, also: list[str], port: int = 0) -> Witness:
+        self._count += 1
+        config = WitnessConfig(
+            bind=bind, also_bind=also, http_port=port, tcp_ports=[0], udp_port=0, dns_port=0,
+            admin_bind=HOST, admin_port=0, log_path=self.tmp / f"log{self._count}",
+            admin_secret_file=self.tmp / f"secret{self._count}")  # fmt: skip
+        with mock.patch.object(WitnessConfig, "validate", lambda _config: None):
+            witness = Witness(config, poll_interval=WITNESS_POLL_SECONDS)
+        return witness
+
+    def free_port(self, host: str) -> int:
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as sock:
+            sock.bind((host, 0))
+            return int(sock.getsockname()[1])
+
+    def test_a_refused_pair_never_starts(self) -> None:
+        for wildcard, specific in OVERLAPPING[:1] + OVERLAPPING[2:3]:
+            for first, second in ((wildcard, specific), (specific, wildcard)):
+                for port in (0, self.free_port(specific)):
+                    with self.subTest(first=first, second=second, port=port):
+                        witness = self.start_unchecked(first, [second], port)
+                        with self.assertRaises(OSError) as caught:
+                            witness.start()
+                        self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
+                        self.assertEqual(witness._listeners, [])
+        for address in MAPPED:
+            for bind, also in ((address, []), (HOST, [address]), ("::", [address])):
+                with self.subTest(bind=bind, also=also):
+                    witness = self.start_unchecked(bind, also)
+                    with self.assertRaises(OSError) as caught:
+                        witness.start()
+                    self.assertEqual(caught.exception.errno, errno.EINVAL)
+                    self.assertEqual(witness._listeners, [])
+
+    def test_an_allowed_pair_starts(self) -> None:
+        for first, second in SIDE_BY_SIDE:
+            with self.subTest(first=first, second=second):
+                if SECOND in (first, second) and not second_loopback_works():
+                    self.skipTest(SECOND_SKIP)
+                witness = self.start_unchecked(first, [second])
+                witness.start()
+                try:
+                    self.assertEqual({listener.bound_address
+                                      if isinstance(listener, witness_module._TcpServer)
+                                      else listener.address for _route, listener in witness._listeners},
+                                     {first, second})  # fmt: skip
+                finally:
+                    witness.stop()
+
+
 def tls_client_context() -> ssl.SSLContext:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
@@ -2745,13 +2893,20 @@ class CommandLineTests(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertIn("bad setting", completed.stderr)
 
-    def start_from_the_command_line(self, folder: str, *extra: str) -> "subprocess.Popen[str]":
+    def start_from_the_command_line(
+        self, folder: str, *extra: str, sighup: Any = signal.SIG_DFL
+    ) -> "subprocess.Popen[str]":
+        # The child starts with SIGHUP set as asked (the default unless a test says otherwise),
+        # so a test run started under nohup does not change what these tests see.
         args = [
             sys.executable, "-m", "shield.witness", "--bind", HOST, "--http-port", "0",
             "--tcp-ports", "0", "--udp-port", "0", "--dns-port", "0", "--admin-port", "0",
             "--log", f"{folder}/log.jsonl", "--admin-secret-file", f"{folder}/secret", *extra,
         ]  # fmt: skip
-        return subprocess.Popen(args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return subprocess.Popen(
+            args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            preexec_fn=lambda: signal.signal(signal.SIGHUP, sighup),
+        )  # fmt: skip
 
     def test_each_of_sigterm_and_sigint_stops_the_witness_cleanly_with_exit_0(self) -> None:
         for name, signum in (("SIGTERM", signal.SIGTERM), ("SIGINT", signal.SIGINT)):
@@ -2766,6 +2921,167 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(process.returncode, 0, err)
                 self.assertEqual(out.splitlines()[-1], "S.H.I.E.L.D Witness stopped.")
                 self.assertNotIn("Traceback", err)
+
+    def first_lines_within(
+        self, process: "subprocess.Popen[str]", count: int, seconds: float = 30
+    ) -> list[str]:
+        """The first `count` lines the Witness prints. One that has not printed them within
+        `seconds` is killed, so a hang fails the test instead of stopping the run."""
+        lines: list[str] = []
+
+        def read() -> None:
+            assert process.stdout is not None
+            for _ in range(count):
+                line = process.stdout.readline()
+                if not line:
+                    return
+                lines.append(line)
+
+        reader = threading.Thread(target=read, daemon=True)
+        reader.start()
+        reader.join(seconds)
+        if reader.is_alive():
+            process.kill()
+            process.communicate(timeout=10)
+            raise AssertionError(f"the Witness printed only {lines} in {seconds} seconds")
+        return lines
+
+    def test_sighup_stops_the_witness_cleanly_with_exit_0_like_sigterm(self) -> None:
+        # SIGHUP comes when the terminal the Witness runs in is closed. It must get the same
+        # clean stop as SIGTERM: exit 0, the same lines (port numbers aside), nothing on stderr.
+        results = {}
+        for name, signum in (("SIGTERM", signal.SIGTERM), ("SIGHUP", signal.SIGHUP)):
+            with self.subTest(signal=name), tempfile.TemporaryDirectory() as folder:
+                process = self.start_from_the_command_line(folder)
+                try:
+                    lines = self.first_lines_within(process, 7)  # Up to the secret file line.
+                    self.assertTrue(lines[0].startswith("HTTP listener on "), lines)
+                finally:
+                    out, err = stop_by_signal(process, signum)
+                self.assertEqual(process.returncode, 0, err)
+                self.assertEqual(out.splitlines()[-1], "S.H.I.E.L.D Witness stopped.")
+                self.assertEqual(err, "")
+                every_line = "".join(lines) + out
+                results[name] = every_line.replace(folder, "FOLDER")
+        self.assertEqual(len(results), 2)
+        without_ports = {name: re.sub(r":[0-9]+\n", ":PORT\n", text) for name, text in results.items()}
+        self.assertEqual(without_ports["SIGHUP"], without_ports["SIGTERM"])
+
+    def test_a_witness_started_with_sighup_ignored_keeps_running_and_stops_on_sigterm(self) -> None:
+        # nohup starts a program with SIGHUP ignored. The Witness must leave that as it is, so
+        # it keeps running when the user logs out, and must still stop cleanly on SIGTERM.
+        with tempfile.TemporaryDirectory() as folder:
+            process = self.start_from_the_command_line(folder, sighup=signal.SIG_IGN)
+            try:
+                lines = self.first_lines_within(process, 7)
+                self.assertTrue(lines[0].startswith("HTTP listener on "), lines)
+                process.send_signal(signal.SIGHUP)
+                time.sleep(1)
+                self.assertIsNone(process.poll(), "the Witness stopped on SIGHUP although it was ignored")
+            finally:
+                out, err = stop_by_signal(process, signal.SIGTERM)
+            self.assertEqual(process.returncode, 0, err)
+            self.assertEqual(out.splitlines()[-1], "S.H.I.E.L.D Witness stopped.")
+
+    @unittest.skipUnless(Path("/proc/self/status").exists(), "needs /proc (Linux)")
+    def test_a_stop_signal_sent_while_the_witness_is_still_starting_ends_in_a_clean_stop(self) -> None:
+        # Run as a program, the Witness installs its stop handlers before its imports. The test
+        # watches /proc/<pid>/status and sends the signal the moment the SIGTERM and SIGHUP
+        # handlers show up there: as early as anyone outside the process can. The secret file
+        # is the first thing start() makes, so if it is not there yet just after the signal,
+        # the signal came before anything that needs cleaning up existed. The Witness must
+        # still start, print its lines, stop cleanly and exit 0. Before the fix a signal this
+        # early ended it with no clean stop (exit 143 for SIGTERM, 129 for SIGHUP).
+        wanted = (1 << (signal.SIGTERM - 1)) | (1 << (signal.SIGHUP - 1))
+        for name, signum in (("SIGTERM", signal.SIGTERM), ("SIGHUP", signal.SIGHUP), ("SIGINT", signal.SIGINT)):
+            with self.subTest(signal=name), tempfile.TemporaryDirectory() as folder:
+                process = self.start_from_the_command_line(folder)
+                try:
+                    deadline = time.monotonic() + 30
+                    while True:
+                        status = Path(f"/proc/{process.pid}/status").read_text(encoding="ascii")
+                        caught = next(line for line in status.splitlines() if line.startswith("SigCgt:"))
+                        if int(caught.split()[1], 16) & wanted == wanted:
+                            break
+                        self.assertIsNone(process.poll(), "the Witness ended before its handlers were installed")
+                        self.assertFalse(
+                            Path(f"{folder}/secret").exists(),
+                            "start() began before the SIGTERM and SIGHUP handlers were installed",
+                        )
+                        self.assertLess(time.monotonic(), deadline, "no stop handlers within 30 seconds")
+                        time.sleep(0.0005)
+                    process.send_signal(signum)
+                    nothing_made_yet = not Path(f"{folder}/secret").exists()
+                    out, err = process.communicate(timeout=30)
+                except BaseException:
+                    process.kill()
+                    process.communicate(timeout=10)
+                    raise
+                self.assertTrue(nothing_made_yet, "the signal came only after start() had begun")
+                self.assertEqual(process.returncode, 0, err)
+                self.assertNotIn("Traceback", err)
+                lines = out.splitlines()
+                self.assertTrue(lines[0].startswith("HTTP listener on "), lines)
+                self.assertEqual(lines[-1], "S.H.I.E.L.D Witness stopped.")
+
+    def test_the_stop_handler_only_sets_a_plain_flag(self) -> None:
+        # On 2 December the handler set a threading.Event that the main thread waited on, and
+        # the Witness could hang for ever. The handler must read or call nothing: its code
+        # names only the flag, and running it makes no call of any kind (no lock, no Event,
+        # no logging, no I/O).
+        handler = witness_module._StopSignals.request
+        self.assertEqual(handler.__code__.co_names, ("requested",))
+        stop_signals = witness_module._StopSignals()
+        calls: list[str] = []
+
+        def profile(frame: Any, event: str, arg: Any) -> None:
+            # The handler itself, any Python function it calls, and any built-in it calls.
+            if event == "call" and frame.f_code is handler.__code__:
+                calls.append("request")
+            elif event == "call" and frame.f_back is not None and frame.f_back.f_code is handler.__code__:
+                calls.append(frame.f_code.co_name)
+            elif event == "c_call" and frame.f_code is handler.__code__:
+                calls.append(getattr(arg, "__name__", repr(arg)))
+
+        sys.setprofile(profile)
+        try:
+            stop_signals.request(signal.SIGHUP, None)
+        finally:
+            sys.setprofile(None)
+        self.assertEqual(calls, ["request"])
+        self.assertIs(stop_signals.requested, True)
+        self.assertIs(type(stop_signals.requested), bool)
+
+    def test_install_leaves_an_ignored_sighup_ignored_and_still_installs_the_other_two(self) -> None:
+        stop_signals = witness_module._StopSignals()
+        saved = {n: signal.getsignal(n) for n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            stop_signals.install()
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertEqual(signal.getsignal(signal.SIGINT), stop_signals.request)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), stop_signals.request)
+        finally:
+            for number, handler in saved.items():
+                signal.signal(number, handler)
+
+    def test_the_stop_handler_is_installed_for_sigint_sigterm_and_sighup(self) -> None:
+        stop_signals = witness_module._StopSignals()
+        with (
+            mock.patch.object(witness_module.signal, "getsignal", return_value=signal.SIG_DFL),
+            mock.patch.object(witness_module.signal, "signal") as installed,
+        ):
+            stop_signals.install()
+        self.assertEqual(
+            sorted(call.args[0] for call in installed.call_args_list),
+            sorted([signal.SIGINT, signal.SIGTERM, signal.SIGHUP]),
+        )
+        self.assertTrue(all(call.args[1] == stop_signals.request for call in installed.call_args_list))
+
+    def test_importing_the_witness_installs_no_handler(self) -> None:
+        # Only a Witness run as a program installs its handlers at import; a plain import
+        # (as here, or by a test) leaves the process's handlers alone.
+        self.assertIsNone(witness_module._EARLY_STOP_SIGNALS)
 
     def test_a_stop_signal_at_any_step_of_the_wait_still_stops_it(self) -> None:
         # A signal handler runs in the main thread between two steps of whatever that thread is

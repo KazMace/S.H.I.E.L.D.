@@ -37,6 +37,61 @@ It receives traffic from an untrusted sandbox, so it is deliberately plain:
 Run it with: python3 -m shield.witness
 """
 
+# The stop signals come before every other import. Run as a program, the Witness installs
+# its handlers here, so a stop sent while the slow imports below are still loading is
+# remembered and acted on once start-up reaches the wait. The interpreter has already
+# loaded these three modules, so this adds no time.
+import signal
+import time
+from types import FrameType
+
+
+class _StopSignals:
+    """SIGINT, SIGTERM and SIGHUP ask a Witness started from the command line to stop.
+
+    SIGHUP comes when the terminal the Witness runs in is closed. It gets the
+    same clean stop as the other two. If SIGHUP is already ignored (as under nohup), it stays
+    ignored, so the Witness keeps running after the user logs out.
+
+    The handler only sets a plain flag and takes no lock. Python runs a signal
+    handler in the main thread between two steps of whatever that thread is
+    doing. An earlier version set a threading.Event here while the main thread
+    waited on the same Event. When the signal came while that wait held the
+    Event's inner lock, set() waited for the lock in the very thread that held
+    it, and the Witness never stopped. A stop sent just after start-up hit
+    this now and then, under load.
+    """
+
+    SIGNALS = tuple(
+        getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, name)
+    )
+
+    def __init__(self) -> None:
+        self.requested = False
+
+    def install(self) -> None:
+        for signum in self.SIGNALS:
+            if signum == getattr(signal, "SIGHUP", None) and signal.getsignal(signum) is signal.SIG_IGN:
+                continue
+            signal.signal(signum, self.request)
+
+    def request(self, _signum: int, _frame: FrameType | None) -> None:
+        self.requested = True
+
+    def wait(self, poll_seconds: float | None = None) -> None:
+        """Return once a stop is asked for: at most `poll_seconds` (POLL_SECONDS) after it."""
+        if poll_seconds is None:
+            poll_seconds = POLL_SECONDS
+        while not self.requested:
+            time.sleep(poll_seconds)  # A signal runs the handler, then the sleep goes on.
+
+
+# Only when run as a program (python3 -m shield.witness); an import changes no handler.
+_EARLY_STOP_SIGNALS: _StopSignals | None = None
+if __name__ == "__main__":
+    _EARLY_STOP_SIGNALS = _StopSignals()
+    _EARLY_STOP_SIGNALS.install()
+
 import argparse
 import bisect
 import errno
@@ -50,7 +105,6 @@ import os
 import re
 import secrets
 import select
-import signal
 import socket
 import socketserver
 import ssl
@@ -58,12 +112,10 @@ import stat
 import struct
 import sys
 import threading
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import FrameType
 from typing import Any, Callable, Iterator, TextIO
 from urllib.parse import parse_qs, urlsplit
 
@@ -1379,14 +1431,18 @@ class WitnessConfig:
         for setting, address in (("bind", self.bind), ("admin_bind", self.admin_bind)):
             if not isinstance(address, str) or "%" in address or not _is_ip(address):
                 raise ValueError(f"{setting} must be an IP address, not a name: {address!r}")
+            _refuse_mapped(setting, address)
         if not isinstance(self.also_bind, list):
             raise ValueError("also_bind must be a list of IP addresses")
         seen = [self.bind]
         for address in self.also_bind:
             if not isinstance(address, str) or "%" in address or not _is_ip(address):
                 raise ValueError(f"also_bind must hold IP addresses only: {address!r}")
+            _refuse_mapped("also_bind", address)
             if any(_is_ip(other) and _same_ip(address, other) for other in seen):
                 raise ValueError(f"each listening address may be given only once: {address}")
+            for other in seen:
+                _refuse_overlap(other, address)
             seen.append(address)
 
     @property
@@ -1405,6 +1461,38 @@ def _is_ip(text: str) -> bool:
 
 def _same_ip(first: str, second: str) -> bool:
     return ipaddress.ip_address(first) == ipaddress.ip_address(second)
+
+
+def _refuse_mapped(setting: str, address: str) -> None:
+    """Refuse an IPv4 address written as IPv6, such as ::ffff:127.0.0.1.
+
+    Every IPv6 socket here takes IPv6 only (see _only_ipv6), and then the system refuses to
+    bind such an address at all (EINVAL), on every port.
+    """
+    parsed = ipaddress.ip_address(address)
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+        raise ValueError(
+            f"{setting} must not be an IPv4 address written as IPv6: {address}; "
+            f"it can never be listened on, so give {parsed.ipv4_mapped} instead"
+        )
+
+
+def _refuse_overlap(first: str, second: str) -> None:
+    """Refuse a wildcard address (0.0.0.0 or ::) given together with another of its own family.
+
+    The wildcard already takes every address of that family on its port, so the system
+    refuses the second bind as "address in use", on every port. 0.0.0.0 and :: do not
+    overlap, as every IPv6 socket here takes IPv6 only.
+    """
+    one, two = ipaddress.ip_address(first), ipaddress.ip_address(second)
+    if one.version != two.version or not (one.is_unspecified or two.is_unspecified):
+        return
+    wildcard, specific = (first, second) if one.is_unspecified else (second, first)
+    raise ValueError(
+        f"{first} and {second} cannot both be listening addresses: {wildcard} already takes "
+        f"every IPv{one.version} address of this machine, {specific} included; "
+        f"give {wildcard} alone, or leave it out and give each address you want"
+    )
 
 
 class Witness:
@@ -1771,35 +1859,13 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-class _StopSignals:
-    """SIGINT and SIGTERM ask a Witness started from the command line to stop.
+def main(argv: list[str] | None = None, stop_signals: _StopSignals | None = None) -> int:
+    """Run a Witness until a stop signal comes. Returns the exit code.
 
-    The handler only sets a plain flag and takes no lock. Python runs a signal
-    handler in the main thread between two steps of whatever that thread is
-    doing. An earlier version set a threading.Event here while the main thread
-    waited on the same Event. When the signal came while that wait held the
-    Event's inner lock, set() waited for the lock in the very thread that held
-    it, and the Witness never stopped. A stop sent just after start-up hit
-    this now and then, under load.
+    `stop_signals` are handlers already installed: run as a program, they are installed
+    before the imports, so a stop sent during start-up is not lost. Without them, main
+    installs its own just before the Witness starts.
     """
-
-    def __init__(self) -> None:
-        self.requested = False
-
-    def install(self) -> None:
-        signal.signal(signal.SIGINT, self.request)
-        signal.signal(signal.SIGTERM, self.request)
-
-    def request(self, _signum: int, _frame: FrameType | None) -> None:
-        self.requested = True
-
-    def wait(self, poll_seconds: float = POLL_SECONDS) -> None:
-        """Return once a stop is asked for: at most `poll_seconds` after it."""
-        while not self.requested:
-            time.sleep(poll_seconds)  # A signal runs the handler, then the sleep goes on.
-
-
-def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
         witness = Witness(
@@ -1824,8 +1890,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"S.H.I.E.L.D Witness: bad setting: {error}", file=sys.stderr)
         return 2
 
-    stop_signals = _StopSignals()
-    stop_signals.install()
+    if stop_signals is None:
+        stop_signals = _StopSignals()
+        stop_signals.install()
 
     try:
         witness.start()
@@ -1864,4 +1931,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(stop_signals=_EARLY_STOP_SIGNALS))

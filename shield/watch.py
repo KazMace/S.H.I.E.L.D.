@@ -1515,16 +1515,26 @@ class Watch:
         if "error" in box:
             not_proven = True
             self._alert(WARNING, "heartbeat-failed", ("heartbeat",), {"error": box["error"]})
+        leak_raised = False
         for check in summary["checks"]:
             details = {"heartbeat": number, "run_id": summary["run_id"], **check}
             label = str(check.get("label"))
             if check.get("verdict") == LEAK:
+                leak_raised = True
                 self._alert(ALARM, "heartbeat-leak", (label,), details)
             elif check.get("verdict") != SEALED:
                 not_proven = True
                 self._alert(WARNING, "heartbeat-not-proven", (label,), details)
-        if verdict == NOT_PROVEN and not summary["checks"]:
+        # A safety net: the heartbeat's own verdict is acted on too, not only its check lines.
+        # They always agree in real running (overall_verdict in shield/controller.py), so this
+        # only matters if a fault ever made them differ (SHD-087).
+        own = {"heartbeat": number, "run_id": summary["run_id"], "label": "heartbeat",
+               "verdict": verdict}  # fmt: skip
+        if verdict == LEAK and not leak_raised:
+            self._alert(ALARM, "heartbeat-leak", ("heartbeat",), own)
+        if verdict == NOT_PROVEN and not not_proven:
             not_proven = True
+            self._alert(WARNING, "heartbeat-not-proven", ("heartbeat",), own)
         if verdict == SEALED:
             self._streak = 0
         elif not_proven:
