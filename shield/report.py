@@ -3025,10 +3025,17 @@ def _late_box_words(results: dict[str, Any], late: set[Any]) -> str:
     cut = _cut_moment(results)[1]
     timed = [late_leak_times(results, event) for event in beats]
     before, after, unknown = (sum(t[i] for t in timed) for i in range(3))
+    # A control socket sends no test message, so its LEAK is in none of the three (SHD-284).
+    sockets = any(_late_sockets(results, event) for event in beats)
     if after:
         return (f"By the times recorded, at least one test message behind the later LEAK lines "
                 f"arrived after the {cut}. That needs looking into.")  # fmt: skip
+    started = "Later LEAK lines come from a heartbeat that had started before the stop"
+    if not before and not unknown:
+        return f"{started}."
     if before and not unknown:
+        if sockets:
+            return f"{started}; by the times recorded, their test messages arrived before the {cut}."
         return (f"Later LEAK lines are not new leaks: by the times recorded, their test messages "
                 f"arrived before the {cut}.")  # fmt: skip
     return ("Later LEAK lines come from a heartbeat that had started before the stop; the file does "
@@ -3098,9 +3105,24 @@ def _cut_moment(results: dict[str, Any]) -> tuple[datetime | None, str]:
     return _stop_moment(results), "sandbox was stopped"
 
 
+def _late_leaks(results: dict[str, Any], event: dict[str, Any]) -> list[tuple[dict[str, Any], bool]]:
+    """The LEAK checks of one heartbeat, as this page counts them, each with whether it is the
+    control-socket check, which sends no test message (SHD-284)."""
+    gate = _gate_labels(results)
+    return [(_dict(check), _is_socket_label(_dict(check).get("label"), gate, _dict(check)))
+            for check in _list(event.get("checks"))
+            if not _beat_doubted(check) and check_verdict(check)[0] == LEAK]  # fmt: skip
+
+
+def _late_sockets(results: dict[str, Any], event: dict[str, Any]) -> int:
+    """How many LEAK checks of one heartbeat are the control-socket check."""
+    return sum(1 for _check, socket in _late_leaks(results, event) if socket)
+
+
 def late_leak_times(results: dict[str, Any], event: dict[str, Any]) -> tuple[int, int, int]:
-    """For the LEAK checks of one heartbeat under way at the stop: (how many reached the Witness
-    before the cut, how many after it, how many the file does not time), by the times recorded (A4).
+    """For the LEAK checks of one heartbeat under way at the stop that send a test message (not
+    the control-socket check, SHD-284): (how many reached the Witness before the cut, how many
+    after it, how many the file does not time), by the times recorded (A4).
 
     A check counts as before only when every arrival of it is recorded and each is before the cut:
     the alerts list is not cut, and each alert of its run and check stands for one arrival. One
@@ -3111,10 +3133,10 @@ def late_leak_times(results: dict[str, Any], event: dict[str, Any]) -> tuple[int
     whole = isinstance(alerts, list) and _count(results.get("alerts_not_listed")) == 0
     run = event.get("run_id")
     before = after = unknown = 0
-    for check in _list(event.get("checks")):
-        if _beat_doubted(check) or check_verdict(check)[0] != LEAK:
+    for check, socket in _late_leaks(results, event):
+        if socket:
             continue
-        label = _dict(check).get("label")
+        label = check.get("label")
         matched = [_dict(alert) for alert in _list(alerts)
                    if _dict(alert).get("kind") in ARRIVAL_ALERT_KINDS
                    and _dict(_dict(alert).get("details")).get("run") == run
@@ -3155,6 +3177,10 @@ def late_sentence(results: dict[str, Any], late: set[Any]) -> str:
         if leaks:
             before, after, unknown = late_leak_times(results, event)
             text += f" Its LEAK {'result is' if leaks == 1 else 'results are'} real."
+            # A control socket is said as one; the words on test messages below count only the
+            # other LEAK checks, so with a socket they never say "it" or "all of them" (SHD-284).
+            if _late_sockets(results, event):
+                text += " A control socket could be seen from inside the sandbox."
             if after:
                 text += (f" By the times recorded, {_behind(after, leaks)} reached the Witness after "
                          f"the {cut}. That needs looking into.")  # fmt: skip

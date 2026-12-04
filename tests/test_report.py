@@ -6037,6 +6037,163 @@ class WatchPlainTests(ReportTestCase):
         self.assertIn("C11", ways)
         self.assertNotIn("A control socket could be seen from inside the sandbox.", plain_box(page))
 
+    def test_a_late_heartbeat_whose_only_leak_is_a_control_socket_speaks_of_no_test_message(self) -> None:
+        """SHD-284: a heartbeat under way at the stop whose only LEAK is the control-socket check
+        (C11 sends nothing; it looks inside the sandbox) is said as a control socket seen. Neither
+        the note above the timeline, nor the one above the alerts, nor the box, nor any other part
+        of the page calls it a test message or speaks of its arrival at the Witness."""
+        results = socket_late()
+        page = render_html(results)
+        note = late_note(results)
+        self.assertTrue(note.startswith(
+            "Heartbeat 1 was already under way when the sandbox was stopped. Its LEAK result is real. "
+            "A control socket could be seen from inside the sandbox. Its results that say a check could "
+            "not be completed"), note)  # fmt: skip
+        self.assertIn(report.late_sentence(results, {1}), section(page, "Alerts"))
+        # The box's line on the late heartbeat (its other lines are on the alarm that set off the
+        # kill switch, a test message of its own).
+        self.assertEqual(re.findall(r"<p>(Later [^<]*)</p>", plain_box(page)),
+                         ["Later LEAK lines come from a heartbeat that had started before the stop."])  # fmt: skip
+        for text in (note, report.late_sentence(results, {1})):
+            self.assertNotIn("test message", text)
+            self.assertNotIn("reached the Witness", text)
+            self.assertNotIn("new leak", text)
+        # The rest of the page: every sentence that speaks of a test message or an arrival is also
+        # on the page of the same watch with that check NOT PROVEN, so none comes from the socket.
+        quiet = socket_late()
+        beat = next(e for e in quiet["timeline"] if e["kind"] == "heartbeat")
+        beat["checks"][0]["verdict"] = NOT_PROVEN
+        self.assertEqual(arrival_sentences(page) - arrival_sentences(render_html(quiet)), set())
+
+    def test_a_late_heartbeat_with_a_network_leak_and_a_socket_leak_counts_only_the_network_checks(
+        self,
+    ) -> None:
+        """SHD-284: where a heartbeat under way at the stop found both a way out for a test message
+        and a control socket, the words on test messages and their arrival cover only the network
+        checks; the socket is said as a socket."""
+        socket = "Its LEAK results are real. A control socket could be seen from inside the sandbox."
+        one = socket_late(("C1 web", BEFORE_CUT, 1))
+        self.assertIn(f"{socket} By the times recorded, the test message behind 1 of them reached the "
+                      "Witness before the network was cut, so that is not a new leak after the stop. "
+                      "Its results that say", late_note(one))  # fmt: skip
+        box = plain_box(render_html(one))
+        self.assertIn("Later LEAK lines come from a heartbeat that had started before the stop; by the "
+                      "times recorded, their test messages arrived before the network was cut.", box)  # fmt: skip
+        self.assertNotIn("not new leaks", box)
+        # The socket is not counted as a check whose arrival is not recorded.
+        for arrivals in ((("C1 web", BEFORE_CUT, 1),),
+                         (("C1 web", BEFORE_CUT, 1), ("C2 TCP port 8081", AFTER_CUT, 1))):  # fmt: skip
+            with self.subTest(arrivals=arrivals):
+                self.assertNotIn("does not record", late_note(socket_late(*arrivals)))
+        two = late_note(socket_late(("C1 web", BEFORE_CUT, 1), ("C2 TCP port 8081", BEFORE_CUT, 1)))
+        self.assertIn(f"{socket} By the times recorded, the test messages behind 2 of them reached the "
+                      "Witness before the network was cut, so those are not new leaks after the stop. "
+                      "Its results that say", two)  # fmt: skip
+        mixed = late_note(socket_late(("C1 web", BEFORE_CUT, 1), ("C2 TCP port 8081", AFTER_CUT, 1)))
+        self.assertIn(f"{socket} By the times recorded, the test message behind 1 of them reached the "
+                      "Witness after the network was cut. That needs looking into. By the times "
+                      "recorded, the test message behind 1 of them reached the Witness before the "
+                      "network was cut, so that is not a new leak after the stop. Its results", mixed)  # fmt: skip
+        # A network check with no arrival recorded: only that one is said to be untimed.
+        untimed = socket_late(("C1 web", None, 1))
+        self.assertIn(f"{socket} The file does not record when the test message behind the other one "
+                      "reached the Witness, so this page can say only that the heartbeat had started "
+                      "before the stop.", late_note(untimed))  # fmt: skip
+        self.assertNotIn("their test messages reached", late_note(untimed))
+        self.assertIn("Later LEAK lines come from a heartbeat that had started before the stop; the file "
+                      "does not show whether all of their test messages arrived before the network was "
+                      "cut.", plain_box(render_html(untimed)))  # fmt: skip
+        after = plain_box(render_html(socket_late(("C1 web", AFTER_CUT, 1))))
+        self.assertIn("By the times recorded, at least one test message behind the later LEAK lines "
+                      "arrived after the network was cut. That needs looking into.", after)  # fmt: skip
+
+    def test_a_late_heartbeat_with_only_network_leaks_keeps_its_words(self) -> None:
+        """SHD-284: with no control socket among its LEAK checks, a heartbeat under way at the stop
+        is said as it was before the socket fix, also when the gate has a control-socket check."""
+        unproven = (" Its results that say a check could not be completed, and the warnings that the "
+                    "watch itself may be failing, are expected when the sandbox is stopped part-way "
+                    "through a heartbeat. They do not show that the stop failed.")  # fmt: skip
+        start = "Heartbeat 1 was already under way when the sandbox was stopped."
+        cases = {
+            "untimed": (late_kill_results(), LATE_NOTE,
+                        "Later LEAK lines come from a heartbeat that had started before the stop; the "
+                        "file does not show whether all of their test messages arrived before the "
+                        "network was cut."),
+            "before": (timed_late(("C1 web", BEFORE_CUT, 1)),
+                       f"{start} Its LEAK result is real. By the times recorded, the test message behind "
+                       "it reached the Witness before the network was cut, so that is not a new leak "
+                       f"after the stop.{unproven}",
+                       "Later LEAK lines are not new leaks: by the times recorded, their test messages "
+                       "arrived before the network was cut."),
+            "before and untimed": (timed_late(("C1 web", BEFORE_CUT, 1), ("C2 TCP port 8081", None, 1)),
+                                   f"{start} Its LEAK results are real. By the times recorded, the test "
+                                   "message behind 1 of them reached the Witness before the network was "
+                                   "cut, so that is not a new leak after the stop. The file does not "
+                                   "record when the test message behind the other one reached the "
+                                   "Witness, so this page can say only that the heartbeat had started "
+                                   f"before the stop.{unproven}",
+                                   "Later LEAK lines come from a heartbeat that had started before the "
+                                   "stop; the file does not show whether all of their test messages "
+                                   "arrived before the network was cut."),
+            "untimed, two": (timed_late(("C1 web", None, 1), ("C2 TCP port 8081", None, 1)),
+                             f"{start} Its LEAK results are real. The file does not record when their "
+                             "test messages reached the Witness, so this page can say only that the "
+                             f"heartbeat had started before the stop.{unproven}",
+                             "Later LEAK lines come from a heartbeat that had started before the stop; "
+                             "the file does not show whether all of their test messages arrived before "
+                             "the network was cut."),
+        }  # fmt: skip
+        for name, (results, note, box) in cases.items():
+            for gate in ("as built", "with a control-socket check"):
+                with self.subTest(case=name, gate=gate):
+                    if gate != "as built":
+                        results = copy.deepcopy(results)
+                        results["gate"] = with_c11(door=False)
+                    self.assertEqual(report.late_sentence(results, {1}), note)
+                    page = render_html(results)
+                    self.assertEqual(late_note(results), f"{note} Their lines are marked below.")
+                    self.assertIn(f"<p>{box}</p>", plain_box(page))
+                    self.assertNotIn("A control socket could be seen", note)
+
+    def test_a_warning_line_from_a_heartbeat_check_names_its_check(self) -> None:
+        """SHD-284: naming is not only for alarm lines, nor only for test tokens and heartbeat LEAKs:
+        the warning that a heartbeat check could not be completed names the check it came from."""
+        def warning_lines(results: dict[str, Any]) -> list[str]:
+            rows = table_rows(section(render_html(results), "During the run").split("<details>")[0])
+            return [row[2] for row in rows if row[1] == "Warning"]
+
+        (late,) = warning_lines(late_kill_results())
+        self.assertTrue(late.startswith("A heartbeat check could not be completed. The watch itself may "
+                                        "be failing.From the check: A direct connection (TCP) C2"), late)  # fmt: skip
+        alone = watch_results([watch_alert(
+            "warning", kind="heartbeat-not-proven",
+            message="A heartbeat check could not be completed. The watch itself may be failing.",
+            details={"heartbeat": 1, "id": "c2", "label": "C2 TCP port 8081", "verdict": NOT_PROVEN})],
+            alerts_not_listed=0, timeline_not_listed=0)  # fmt: skip
+        self.assertEqual(warning_lines(alone), ["A heartbeat check could not be completed. The watch "
+                                                "itself may be failing.From the check: A direct "
+                                                "connection (TCP) C2"])  # fmt: skip
+
+
+SOCKETS_LABEL = "C11 host door, control sockets"
+
+
+def socket_late(*arrivals: tuple[str, Any, int]) -> dict[str, Any]:
+    """timed_late, with the control-socket check in the gate and found LEAK by heartbeat 1, first
+    among its checks; heartbeat 1's LEAK alert names it. That check sends no test message."""
+    results = timed_late(*arrivals)
+    results["gate"] = with_c11(door=False)
+    beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+    beat["checks"].insert(0, {"id": "c11", "label": SOCKETS_LABEL, "verdict": LEAK, "reason": "R."})
+    results["alerts"][0]["details"].update(id="c11", label=SOCKETS_LABEL)
+    return results
+
+
+def arrival_sentences(page: str) -> set[str]:
+    """The sentences of a page that speak of a test message or of an arrival."""
+    sentences = re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", report.page_text(page)))
+    return {s for s in sentences if re.search(r"test message|reached the Witness|arriv", s, re.I)}
+
 
 # late_kill_results records no arrival time for heartbeat 1's test, so the note says only what
 # is known (SHD-288 fixes, A4).
