@@ -1017,6 +1017,7 @@ def notices_said(raw: Any, list_needed: bool = False, whole: bool = False) -> li
     if not isinstance(raw, list):
         return [(NOTICES_UNREADABLE, NEXT_NOTICE_OTHER)] if list_needed else []
     said: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()  # a set, so a long list of notices is not searched again for each
     for entry in raw if whole else raw[:NOTICE_LIMIT]:
         if isinstance(entry, str) and entry in NOTICE_MEANINGS:
             pair = NOTICE_MEANINGS[entry]
@@ -1024,7 +1025,8 @@ def notices_said(raw: Any, list_needed: bool = False, whole: bool = False) -> li
             pair = (f"The results file records this notice: {escape(entry)}", NEXT_NOTICE_OTHER)
         else:
             pair = (NOTICE_NOT_READ, NEXT_NOTICE_OTHER)
-        if pair not in said:
+        if pair not in seen:
+            seen.add(pair)
             said.append(pair)
     if len(raw) > NOTICE_LIMIT:
         said.append((_more(len(raw) - NOTICE_LIMIT, "notices"), NEXT_NOTICE_OTHER))
@@ -2674,11 +2676,13 @@ def watch_notices(results: dict[str, Any], whole: bool = False) -> list[tuple[st
     the timeline, and are not notices. `whole` is passed on to notices_said (SHD-202)."""
     gate = results.get("gate")
     said = notices_said(_dict(gate).get("notices"), list_needed=isinstance(gate, dict), whole=whole)
+    seen = set(said)
     for event in _list(results.get("timeline")):
         text = _dict(event).get("text")
         if _dict(event).get("kind") == "note" and isinstance(text, str) and text in NOTICE_MEANINGS:
             pair = NOTICE_MEANINGS[text]
-            if pair not in said:
+            if pair not in seen:
+                seen.add(pair)
                 said.append(pair)
     return said
 

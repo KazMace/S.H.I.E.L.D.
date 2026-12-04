@@ -16,6 +16,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
@@ -3464,6 +3465,20 @@ class SizeLimitTests(TempFolderTestCase):
                 again = "the watch" if watched else "the checks"
                 self.assertIn(LOOPBACK_STEP.replace("the checks", again), first[2])
                 self.assertCountEqual(last[2], first[2])
+
+    def test_a_file_with_very_many_different_notices_is_still_built_quickly(self) -> None:
+        """40,000 different notices with the loopback notice last: the page is built in seconds,
+        and still says the loopback sentence. Reading every notice must not mean searching the
+        whole list again for each one (security review of 4 December 2026, N-1): done that way,
+        the run page took about a minute and a half and the watch page several minutes."""
+        notices = [f"n{n}" for n in range(40_000)] + [report.NOTICE_LOOPBACK]
+        for watched in (False, True):
+            with self.subTest(page="watch" if watched else "run"):
+                started = time.monotonic()
+                said = self.loopback_said(notices, watched)
+                taken = time.monotonic() - started
+                self.assertTrue(said[0].endswith(LOOPBACK_BANNER_LINE), said[0])
+                self.assertLess(taken, 30, f"the page took {taken:.0f} seconds to build")
 
     def test_every_other_cut_list_names_what_is_not_shown(self) -> None:
         over = report.LIST_LIMIT + 3
