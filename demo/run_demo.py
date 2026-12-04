@@ -119,6 +119,7 @@ DOCKER_QUICK_SECONDS = 20.0
 DOCKER_NETWORK_SECONDS = 30.0
 DOCKER_RUN_SECONDS = 60.0
 REMOVE_ATTEMPTS = 3
+NETWORK_TRIES = 20  # Network creates tried when another network takes the chosen subnet first.
 OPENSSL_SECONDS = 60.0
 PROXY_SOURCE = Path(__file__).resolve().with_name("forward_proxy.py")
 PROXY_PATH_INSIDE = "/tmp/forward_proxy.py"
@@ -338,9 +339,23 @@ def docker_subnets(docker: DockerFn) -> list[str]:
         ["network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", *ids],
         DOCKER_QUICK_SECONDS,
     )
-    if not inspected.ok:
+    if inspected.ok:
+        return inspected.stdout.split()
+    if not _is_gone(inspected):
         raise DemoError(f"could not read Docker network subnets ({inspected.detail()})")
-    return inspected.stdout.split()
+    # A network was removed after the list was read. Read each one alone, once, and
+    # leave out any that is gone: its subnet is free.
+    subnets: list[str] = []
+    for ident in ids:
+        one = docker(
+            ["network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", ident],
+            DOCKER_QUICK_SECONDS,
+        )
+        if one.ok:
+            subnets += one.stdout.split()
+        elif not _is_gone(one):
+            raise DemoError(f"could not read Docker network subnets ({one.detail()})")
+    return subnets
 
 
 def host_routes(path: str = "/proc/net/route") -> list[str]:
@@ -836,11 +851,10 @@ class Demo:
         self._refuse_taken_names(names)
         self.run_id = names.run
         subnets = choose_subnets(self._taken_subnets(), 2)
-        gateways = [gateway_of(subnet) for subnet in subnets]
         self._say("S.H.I.E.L.D Docker demonstration")
         self._say(f"Run {names.run}. Image {IMAGE}. No test traffic leaves this machine.")
-        self._create_network(names.open_network, subnets[0], gateways[0], internal=False)
-        self._create_network(names.internal_network, subnets[1], gateways[1], internal=True)
+        subnets = self._make_networks(names, subnets)
+        gateways = [gateway_of(subnet) for subnet in subnets]
         self.tls = self._make_certificate(self._new_temp_dir())
         self._say(https_note(self.tls is not None))
         config = self._start_witness(gateways[0], [gateways[1]])
@@ -996,15 +1010,49 @@ class Demo:
     def _label(self) -> str:
         return f"{RUN_LABEL}={self.run_id}"
 
-    def _create_network(self, name: str, subnet: str, gateway: str, internal: bool) -> None:
-        self.networks.append(name)
+    def _make_networks(self, names: Names, subnets: list[str]) -> list[str]:
+        """Make the open and internal networks on `subnets`. Returns the subnets used.
+
+        Another Docker network can take a chosen subnet before ours is made. Then the
+        subnets are chosen again from a fresh reading, around any network this run has
+        already made, which is kept. At most NETWORK_TRIES creates fail that way.
+        """
+        wanted = [(names.open_network, False), (names.internal_network, True)]
+        made: list[str] = []
+        taken_first = 0
+        while len(made) < len(wanted):
+            name, internal = wanted[len(made)]
+            subnet = subnets[len(made)]
+            if self._create_network(name, subnet, gateway_of(subnet), internal):
+                made.append(subnet)
+                continue
+            taken_first += 1
+            if taken_first >= NETWORK_TRIES:
+                raise DemoError(
+                    f"could not create network {name}: each subnet chosen was taken by another "
+                    f"Docker network before it could be made ({NETWORK_TRIES} tries). Try again "
+                    "when fewer Docker networks are being made."
+                )
+            self._say(f"Note: the subnet {subnet} was taken by another Docker network while "
+                      f"{name} was being made, so another subnet is chosen.")  # fmt: skip
+            fresh = choose_subnets(self._taken_subnets() + made, len(wanted) - len(made))
+            subnets = made + fresh
+        return made
+
+    def _create_network(self, name: str, subnet: str, gateway: str, internal: bool) -> bool:
+        """Make one network. False, with nothing made, if its subnet was taken first."""
+        if name not in self.networks:  # Tried again on another subnet: still one network.
+            self.networks.append(name)
         args = ["network", "create", "--driver", "bridge", "--subnet", subnet, "--gateway", gateway,
                 "--label", self._label()]
         if internal:
             args.append("--internal")
         result = self._docker([*args, name], DOCKER_NETWORK_SECONDS)
-        if not result.ok:
-            raise DemoError(f"could not create network {name} ({result.detail()})")
+        if result.ok:
+            return True
+        if result.problem is None and "pool overlaps" in result.detail().lower():
+            return False
+        raise DemoError(f"could not create network {name} ({result.detail()})")
 
     def _new_temp_dir(self) -> Path:
         folder = Path(tempfile.mkdtemp(prefix=PREFIX))
