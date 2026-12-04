@@ -1755,8 +1755,28 @@ RESULTS_LINKS = re.compile(
     """,
     re.I | re.M | re.X,
 )
-SKIPPED_FOLDERS = {".git", ".claude", "reports", "__pycache__", ".venv", "node_modules",
+# Skipped only when git cannot say which files are tracked (see files_to_read). .claude is not
+# here: git does not ignore it, so a file committed there is read.
+SKIPPED_FOLDERS = {".git", "reports", "__pycache__", ".venv", "node_modules",
                    ".mypy_cache", ".ruff_cache", ".pytest_cache"}  # fmt: skip
+
+
+def files_to_read(root: Path) -> tuple[list[Path], str]:
+    """Every file git tracks under `root`, in any folder, dot folders included. Where git, or
+    root's own git folder, is not there, every file of the folder except those in SKIPPED_FOLDERS.
+    Returns the paths and "git" or "walk"."""
+    import shutil
+
+    if shutil.which("git") is not None and (root / ".git").exists():
+        done = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, timeout=60,
+                              check=False)  # fmt: skip
+        if done.returncode == 0 and done.stdout:
+            return [root / os.fsdecode(name) for name in done.stdout.split(b"\0") if name], "git"
+    found = []
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in SKIPPED_FOLDERS]
+        found += [Path(folder) / name for name in names]
+    return found, "walk"
 
 
 class TagValues(HTMLParser):
@@ -1861,23 +1881,57 @@ def imported_names(source: str) -> tuple[set[str], list[str]]:
 
 class LinkTests(unittest.TestCase):
     def test_nothing_links_to_the_results_page(self) -> None:
-        """Every file in the repository except Python code is read, whatever its type, and no
-        file may link to results.html in any form, not even the results page itself."""
+        """Every file git tracks, in any folder (a dot folder such as .claude too), except Python
+        code is read, whatever its type, and no file may link to results.html in any form, not
+        even the results page itself."""
         scanned = 0
-        for folder, dirs, names in os.walk(ROOT):
-            dirs[:] = [d for d in dirs if d not in SKIPPED_FOLDERS]
+        paths, _how = files_to_read(ROOT)
+        for path in paths:
+            if path.name.endswith((".py", ".pyc")) or path.is_symlink() or not path.is_file():
+                continue
+            data = path.read_bytes()
+            if b"\0" in data:
+                continue  # Not text.
+            scanned += 1
+            is_html = path.name.lower().endswith((".html", ".htm", ".xhtml", ".svg"))
+            found = links_to_results_page(data.decode("utf-8", errors="replace"), is_html)
+            self.assertEqual(found, [], f"{path} links to the results page")
+        self.assertGreater(scanned, 10, "too few files were read; the list of files missed the repository")
+
+    def test_the_files_read_for_links_are_every_file_git_tracks_in_any_folder(self) -> None:
+        """A tracked file under .claude or any other dot folder is read; a file that is not
+        tracked is not; and without git every folder but the skipped ones is walked."""
+        import shutil
+
+        if shutil.which("git") is None:
+            self.skipTest("git is not available here")
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder)
+            names = ["README.md", ".claude/notes.md", ".hidden/deep/page.md", "docs/a.md", ".github/x.yml"]
             for name in names:
-                path = Path(folder) / name
-                if name.endswith((".py", ".pyc")) or path.is_symlink() or not path.is_file():
-                    continue
-                data = path.read_bytes()
-                if b"\0" in data:
-                    continue  # Not text.
-                scanned += 1
-                is_html = name.lower().endswith((".html", ".htm", ".xhtml", ".svg"))
-                found = links_to_results_page(data.decode("utf-8", errors="replace"), is_html)
-                self.assertEqual(found, [], f"{path} links to the results page")
-        self.assertGreater(scanned, 10, "too few files were read; the walk missed the repository")
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_text("text\n", encoding="utf-8")
+            (repo / "untracked.md").write_text("text\n", encoding="utf-8")
+            (repo / ".claude" / "untracked.md").write_text("text\n", encoding="utf-8")
+            (repo / "reports").mkdir()
+            (repo / "reports" / "run.md").write_text("text\n", encoding="utf-8")
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+            subprocess.run([*git, "init", "-q"], check=True, capture_output=True, timeout=60)
+            subprocess.run([*git, "add", *names], check=True, capture_output=True, timeout=60)
+            paths, how = files_to_read(repo)
+            self.assertEqual(how, "git")
+            self.assertEqual({str(path.relative_to(repo)) for path in paths}, set(names))
+            # Without the git folder the walk lists every file except those in skipped folders.
+            shutil.rmtree(repo / ".git")
+            paths, how = files_to_read(repo)
+            self.assertEqual(how, "walk")
+            self.assertEqual({str(path.relative_to(repo)) for path in paths},
+                             {*names, "untracked.md", ".claude/untracked.md"})  # fmt: skip
+        paths, how = files_to_read(ROOT)
+        if how == "git":
+            listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, timeout=60,
+                                    check=True).stdout.split(b"\0")  # fmt: skip
+            self.assertEqual({str(path.relative_to(ROOT)) for path in paths}, {os.fsdecode(n) for n in listed if n})
 
     def test_the_link_finder_sees_every_link_form(self) -> None:
         """If the finder missed a form, the test above would prove nothing for it."""
@@ -2162,22 +2216,39 @@ class PagePublishesNothingTests(PageTestCase):
         self.assertNotIn("not published", " ".join(page.split()))
 
 
-# The program a watched build runs in a child Python (SHD-268). Before the page script is even
-# imported, it adds an audit hook: Python itself then reports every socket made, every name
-# looked up, every process started, every file opened for writing, and every link, rename, copy
-# or removal, however the call is spelled. Each one is written at once to a log the parent reads,
-# so nothing is lost if the build ends early. Anything that is not the one output page is also
-# refused, so a fault cannot do harm while it is caught. os.mkfifo and os.mknod raise no audit
-# event, so they are replaced by guards that record and refuse.
+# The program a watched build runs in a child Python (SHD-268). Three layers watch the build.
+# 1. Before the page script is even imported, it adds an audit hook: Python itself then reports
+#    every socket made, every name looked up, every process started, every file opened for
+#    writing, and every link, rename, copy or removal, however the call is spelled. Each one is
+#    written at once to a log the parent reads, so nothing is lost if the build ends early.
+#    Anything that is not the one output page is also refused, so a fault cannot do harm while
+#    it is caught.
+# 2. Some calls raise no audit event: os.mkfifo, os.mknod, and the low-level calls under
+#    subprocess (_posixsubprocess.fork_exec, which subprocess._fork_exec is a copy of). They,
+#    and every other way of starting a process (os.fork, os.exec*, os.spawn*, os.posix_spawn*,
+#    os.system, os.popen, pty.fork, pty.spawn, _winapi.CreateProcess), are replaced by stand-ins
+#    that record and refuse.
+# 3. A call neither layer knows (a C library reached with ctypes, whose calls are audited only
+#    when it is loaded) still leaves its mark on the child: when the build ends, the child asks
+#    the kernel whether it has any child process (waiting for one, the children it has already
+#    waited for, the way it handles SIGCHLD) and whether a socket is left open. These checks do
+#    not depend on anything the build calls. A process that was started, waited for with the
+#    signal handling put back, and left no socket open cannot be told from none.
+# SHIELD_TEST_ONLY names one layer to test it alone: "standins" or "children" make the audit hook
+# let process and ctypes events through (as if Python raised none), and the other of the two
+# layers is switched off.
 WATCHED_BUILD = r"""
-import json, os, sys
+import json, os, signal, sys
 root, log_path, out, argv = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+ONLY = os.environ.get("SHIELD_TEST_ONLY", "")
 log = os.open(log_path, os.O_WRONLY | os.O_APPEND)
 BANNED = ("socket.", "subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork",
           "os.forkpty", "os.kill", "os.killpg", "os.link", "os.symlink", "os.rename", "os.remove",
           "os.rmdir", "os.mkdir", "os.truncate", "os.chmod", "os.chown", "os.utime", "os.startfile",
           "shutil.", "pty.", "ctypes.", "webbrowser.", "urllib.", "http.", "ftplib.", "smtplib.",
           "poplib.", "imaplib.", "nntplib.", "telnetlib.", "mmap.", "fcntl.ioctl", "sqlite3.")
+LETTING_THROUGH = ("subprocess.", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork",
+                   "os.forkpty", "pty.", "ctypes.")
 WRITING = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
 def note(kind, name, detail):
@@ -2195,20 +2266,58 @@ def hook(event, args):
             if where != out:
                 raise PermissionError("a file other than the page was opened for writing")
     elif event.startswith(BANNED):
+        if ONLY and event.startswith(LETTING_THROUGH):
+            return  # Testing one layer alone: this event is let through.
         note("banned", event, repr(args)[:300])
         raise PermissionError(event + " is not allowed while the page is built")
 
 def guard(name):
     def refuse(*args, **kwargs):
-        note("banned", "os." + name, repr(args)[:300])
-        raise PermissionError("os." + name + " is not allowed while the page is built")
+        note("banned", name, repr(args)[:300])
+        raise PermissionError(name + " is not allowed while the page is built")
     return refuse
+
+def socket_fds():
+    found = set()
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            if os.readlink("/proc/self/fd/" + fd).startswith("socket:"):
+                found.add(fd)
+        except OSError:
+            pass
+    return found
+
+def child_marks():
+    import resource
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (used.ru_maxrss, used.ru_minflt, used.ru_nvcsw, used.ru_utime, used.ru_stime,
+            signal.getsignal(signal.SIGCHLD))
 
 sys.addaudithook(hook)
 import posix
 for name in ("mkfifo", "mknod"):
-    setattr(os, name, guard(name))
-    setattr(posix, name, guard(name))
+    setattr(os, name, guard("os." + name))
+    setattr(posix, name, guard("os." + name))
+if ONLY != "children":
+    import pty, subprocess, _posixsubprocess
+    for name in ("fork", "forkpty", "system", "popen",
+                 "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe",
+                 "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+                 "posix_spawn", "posix_spawnp"):
+        if hasattr(os, name):
+            setattr(os, name, guard("os." + name))
+        if hasattr(posix, name):
+            setattr(posix, name, guard("os." + name))
+    for module, name in ((subprocess, "_fork_exec"), (_posixsubprocess, "fork_exec"), (pty, "fork"),
+                         (pty, "spawn")):  # fmt: skip
+        setattr(module, name, guard(module.__name__ + "." + name))
+    try:
+        import _winapi
+    except ImportError:
+        pass
+    else:
+        _winapi.CreateProcess = guard("_winapi.CreateProcess")
+before = child_marks(), socket_fds()
 sys.path.insert(0, root)
 code = None
 try:
@@ -2220,6 +2329,17 @@ try:
     from demo import results_page
     code = results_page.main(argv)
 finally:
+    if ONLY != "standins":
+        try:
+            os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            pass  # No child process: as it should be.
+        else:
+            note("banned", "child process", "the build left a child process")
+        if child_marks() != before[0]:
+            note("banned", "child process", "the build waited for a child process or changed SIGCHLD")
+        if socket_fds() != before[1]:
+            note("banned", "socket", "the build left a socket open")
     note("done", "exit", code)
 """
 
@@ -2228,11 +2348,12 @@ class WatchedBuildTests(PageTestCase):
     """SHD-268: the page is built in a child Python that Python's own audit hooks watch, so a
     socket, a name lookup, a process or a second file is seen however the call is written."""
 
-    def run_watched(self, extra: str = "", args: list[str] | None = None,
-                    out_path: Path | None = None) -> tuple[list[dict[str, Any]], Path]:  # fmt: skip
+    def run_watched(self, extra: str = "", args: list[str] | None = None, out_path: Path | None = None,
+                    only: str = "") -> tuple[list[dict[str, Any]], Path]:  # fmt: skip
         """Build the page for RUN in a watched child. Returns what the child recorded and the
         empty folder it ran in. `args` replaces the command line; `out_path` is the one file the
-        child may write (self.out unless given)."""
+        child may write (self.out unless given). `only` ("standins" or "children") tests that layer of the
+        watch alone."""
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         log, cwd = Path(holder.name) / "log.jsonl", Path(holder.name) / "cwd"
@@ -2240,7 +2361,7 @@ class WatchedBuildTests(PageTestCase):
         cwd.mkdir()
         out = os.path.abspath(self.out if out_path is None else out_path)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONDONTWRITEBYTECODE": "1",
-               "SHIELD_TEST_EXTRA": extra}  # fmt: skip
+               "SHIELD_TEST_EXTRA": extra, "SHIELD_TEST_ONLY": only}  # fmt: skip
         if args is None:
             args = ["--run-id", RUN, "--reports-dir", str(self.reports), "--out", out]
         command = [sys.executable, "-I", "-B", "-c", WATCHED_BUILD, str(ROOT), str(log), out, *args]
@@ -2280,12 +2401,12 @@ class WatchedBuildTests(PageTestCase):
             "import socketserver, socket; socketserver.TCPServer(('127.0.0.1', 0), None)": "socket.",
             "import subprocess; subprocess.run(['true'])": "subprocess.Popen",
             "import os; os.system('true')": "os.system",
-            "import os; os.popen('true')": "subprocess.Popen",
+            "import os; os.popen('true')": "os.popen",
             "import os; os.posix_spawnp('true', ['true'], {})": "os.posix_spawn",
             "import os; os.posix_spawn('/bin/true', ['true'], {})": "os.posix_spawn",
             "import os; os.forkpty()": "os.forkpty",
             "import os; os.fork()": "os.fork",
-            "import os; os.spawnlp(os.P_WAIT, 'true', 'true')": "os.fork",
+            "import os; os.spawnlp(os.P_WAIT, 'true', 'true')": "os.spawn",
             "import os; os.execvp('true', ['true'])": "os.exec",
             "import pty; pty.spawn(['true'])": "pty.spawn",
             f"import os; os.link({str(self.out)!r}, {str(other)!r})": "os.link",
@@ -2311,6 +2432,89 @@ class WatchedBuildTests(PageTestCase):
                 written = {r["detail"] for r in records if r["kind"] == "write"}
                 self.assertNotEqual(written - {os.path.abspath(self.out)}, set())
                 self.assertFalse(other.exists())
+
+    # Every way of starting a process. The low-level calls under subprocess raise no audit event,
+    # so the audit hook alone does not see them; the stand-ins and the check of the child's own
+    # children (see WATCHED_BUILD) are two more layers. Each layer is tried alone as well.
+    LOW_LEVEL_ARGUMENTS = (
+        "[b'/bin/true'], [b'/bin/true'], True, (), None, None, -1, -1, -1, -1, -1, -1, r, w, "
+        "False, False, -1, None, None, None, -1, None, False"
+    )  # The 23 arguments _posixsubprocess.fork_exec takes in Python 3.12.
+    FORKS = "pid = os.fork()\nif pid == 0:\n    os._exit(0)\n"
+    OS_STARTERS = ("fork", "forkpty", "system", "popen", "execl", "execle", "execlp", "execlpe", "execv",
+                   "execve", "execvp", "execvpe", "spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv",
+                   "spawnve", "spawnvp", "spawnvpe", "posix_spawn", "posix_spawnp")  # fmt: skip
+
+    def starting_routes(self) -> dict[str, tuple[str, str]]:
+        """Code that starts a process by a route Python's audit hook does not report, with the
+        name the stand-ins record for it."""
+        low = "import os, subprocess, _posixsubprocess\nr, w = os.pipe()\n"
+        return {
+            "subprocess._fork_exec": (low + f"subprocess._fork_exec({self.LOW_LEVEL_ARGUMENTS})",
+                                      "subprocess._fork_exec"),
+            "_posixsubprocess.fork_exec": (low + f"_posixsubprocess.fork_exec({self.LOW_LEVEL_ARGUMENTS})",
+                                           "_posixsubprocess.fork_exec"),
+            "os.fork, then os._exit in the child": ("import os\n" + self.FORKS, "os.fork"),
+            "posix.fork, then os._exit in the child": (
+                "import os, posix\n" + self.FORKS.replace("os.fork", "posix.fork"), "os.fork"),
+            "a double fork": ("import os\nif os.fork() == 0:\n    os.fork()\n    os._exit(0)\n", "os.fork"),
+            "pty.fork": ("import pty\npty.fork()", "pty.fork"),
+            **{f"os.{name}": (f"import os\nos.{name}()", f"os.{name}") for name in self.OS_STARTERS},
+        }  # fmt: skip
+
+    def test_the_watch_sees_a_process_started_by_a_call_python_does_not_audit(self) -> None:
+        """subprocess._fork_exec and _posixsubprocess.fork_exec (under subprocess.Popen) raise no
+        audit event. With the audit hook let through, the stand-ins alone must see each route, and
+        with all the layers on, each must be seen before any process is started."""
+        self.make()
+        for name, (code, expected) in self.starting_routes().items():
+            for only in ("standins", ""):
+                with self.subTest(route=name, layers=only or "all"):
+                    records, _cwd = self.run_watched(code, only=only)
+                    banned = [r["name"] for r in records if r["kind"] == "banned"]
+                    self.assertIn(expected, banned)
+                    self.assertEqual([r["detail"] for r in records if r["kind"] == "done"], [0])
+
+    def test_the_watch_sees_a_child_process_whatever_started_it_and_whether_or_not_it_was_waited_for(self) -> None:
+        """The last layer asks the kernel, so it sees a child started by a call nothing replaced
+        and nothing audited: the low-level calls under subprocess, os.fork, a libc fork or system
+        called through ctypes, and one the build waited for, or whose end it hid by ignoring SIGCHLD."""
+        self.make()
+        low = "import os, signal, subprocess, _posixsubprocess\nr, w = os.pipe()\n"
+        call = f"subprocess._fork_exec({self.LOW_LEVEL_ARGUMENTS})"
+        libc = "import ctypes, os\nlibc = ctypes.CDLL(None)\n"
+        ignore = "import os, signal\nsignal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+        routes = {
+            "subprocess._fork_exec": low + f"pid = {call}\n",
+            "_posixsubprocess.fork_exec": low + f"pid = _posixsubprocess.fork_exec({self.LOW_LEVEL_ARGUMENTS})\n",
+            "subprocess._fork_exec, waited for": low + f"pid = {call}\nos.waitpid(pid, 0)\n",
+            "subprocess._fork_exec, SIGCHLD ignored": low + "signal.signal(signal.SIGCHLD, signal.SIG_IGN)\n"
+                                                      + f"pid = {call}\n",
+            "os.fork": "import os\n" + self.FORKS,
+            "os.fork, waited for": "import os\n" + self.FORKS + "os.waitpid(pid, 0)\n",
+            "os.fork, SIGCHLD ignored": ignore + self.FORKS,
+            "a double fork": "import os\nif os.fork() == 0:\n    os.fork()\n    os._exit(0)\n",
+            "os.posix_spawn": "import os\nos.posix_spawn('/bin/true', ['true'], {})\n",
+            "os.system": "import os\nos.system('true')\n",
+            "libc fork through ctypes": libc + "if libc.fork() == 0:\n    os._exit(0)\n",
+            "libc system through ctypes": libc + "libc.system(b'true')\n",
+        }  # fmt: skip
+        for name, code in routes.items():
+            with self.subTest(route=name, layers="children"):
+                records, _cwd = self.run_watched(code, only="children")
+                self.assertIn("child process", [r["name"] for r in records if r["kind"] == "banned"])
+        # With all the layers on, the ctypes routes are refused as soon as the C library is loaded.
+        for name in ("libc fork through ctypes", "libc system through ctypes"):
+            with self.subTest(route=name, layers="all"):
+                records, _cwd = self.run_watched(routes[name])
+                self.assertTrue(any(r["name"].startswith("ctypes.") for r in records if r["kind"] == "banned"))
+
+    def test_the_watch_sees_a_socket_left_open_that_python_did_not_audit(self) -> None:
+        """_socket.socketpair raises no audit event (it is not a network socket, but the same is
+        true of any socket made without one), so the end of the build also looks for a socket."""
+        self.make()
+        records, _cwd = self.run_watched("import _socket\nglobals()['keep'] = _socket.socketpair()\n")
+        self.assertIn("socket", [r["name"] for r in records if r["kind"] == "banned"])
 
     # The tests above watch a build with every results file there and well formed. The three
     # below watch the build again on every other path the script can take: each way a results

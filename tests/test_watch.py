@@ -2407,6 +2407,26 @@ class EndingTests(WatchTestCase):
         # Raised for the alarm, not because the report doubts the fake results.
         self.assertNotIn("inconsistent or not understood", page)
 
+    def test_the_report_is_exactly_the_page_built_from_the_written_results_file(self) -> None:
+        """SHD-080: the page the watch writes beside its .json is, byte for byte, the page the
+        report builds from that .json as written, for a watch with alerts and a timeline. So any
+        difference between what is written and what is reported fails."""
+        from shield.report import render_html
+
+        watch = self.make(duration=25.0)
+        self.clock.at(3.0, lambda: self.admin.add(None))
+        self.clock.at(13.0, lambda: self.admin.add(None, route="udp", port=3))
+        watch.run()
+        self.assertIn(f"Report: {self.tmp / 'watch.html'}", self.lines)
+        written = json.loads((self.tmp / "watch.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(written["alerts"]), 1)
+        self.assertGreaterEqual(written["totals"]["alarms"], 2)
+        kinds = [event["kind"] for event in written["timeline"]]
+        self.assertGreaterEqual(kinds.count("heartbeat"), 2)
+        self.assertGreaterEqual(kinds.count("alert"), 1)
+        expected = render_html(written, "watch.json").encode("utf-8", errors="replace")
+        self.assertEqual((self.tmp / "watch.html").read_bytes(), expected)
+
     def test_results_that_hold_the_secret_are_not_written(self) -> None:
         watch = self.make(duration=8.0)
         self.clock.at(3.0, lambda: self.admin.add(None, route=SECRET))

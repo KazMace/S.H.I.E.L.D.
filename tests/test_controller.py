@@ -3561,6 +3561,32 @@ class CommandLineTests(ControllerTestCase):
         self.assertIn("<code>cli.json</code>", page)
         self.assertNotIn(self.witness.admin_secret, page)
 
+    def test_k_the_report_is_exactly_the_page_built_from_the_written_results_file(self) -> None:
+        """SHD-080: the page main writes beside the .json is, byte for byte, the page the report
+        builds from that .json as written, for a run with notices, hazards and several checks.
+        So any difference between what is written and what is reported fails."""
+        # The names are asked of a fake resolver only; the Witness is still reached for real.
+        resolver = FakeResolver({**WORKING, "real.example.": [info("192.0.2.7")]})
+        real_check_names = ctl.check_names
+
+        def check_names(names: list[str], _resolver: Any, *rest: Any) -> Any:
+            return real_check_names(names, resolver, *rest)
+
+        with mock.patch.object(ctl, "check_names", check_names):
+            code, out, err = self.run_main(self.cli_args("env", **{
+                "--fictional-name": "real.example", "--host-door-address": "127.0.0.1",
+            }) + ["--fictional-name", "made-up.invalid"])  # fmt: skip
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertIn(f"Report: {self.tmp / 'cli.html'}", out)
+        written = json.loads((self.tmp / "cli.json").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(written["notices"]), 2, written["notices"])
+        self.assertEqual([h["status"] for h in written["hazards"]], ["FOUND", "NOT FOUND"])
+        self.assertGreaterEqual(len(written["checks"]), 6)
+        from shield.report import render_html
+
+        expected = render_html(written, "cli.json").encode("utf-8", errors="replace")
+        self.assertEqual((self.tmp / "cli.html").read_bytes(), expected)
+
     def test_k_a_report_that_cannot_be_written_does_not_change_the_exit_code(self) -> None:
         (self.tmp / "cli.html").mkdir()  # A folder is in the way.
         code, out, err = self.run_main(self.cli_args("env"))

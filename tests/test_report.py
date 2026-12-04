@@ -3390,6 +3390,55 @@ class SizeLimitTests(TempFolderTestCase):
         self.assertIn("5 more checks not shown.", render_html(results))
         self.assert_way_found(results)
 
+    def long_heartbeat(self, verdict: str) -> dict[str, Any]:
+        """A watch whose first heartbeat is recorded as SEALED, with no alert, and has 25 checks:
+        the 23rd gives `verdict`, the rest SEALED. Only the first 20 are shown."""
+        self.assertEqual(report.BEAT_CHECKS, 20)
+        results = watch_results()
+        beat = results["timeline"][1]
+        self.assertEqual(beat["verdict"], SEALED)
+        beat["checks"] = [{"id": f"c{n}", "label": f"L{n}", "verdict": SEALED, "reason": "R."}
+                          for n in range(25)]  # fmt: skip
+        beat["checks"][22]["verdict"] = verdict
+        self.assertEqual(results["alerts"], [])
+        return results
+
+    def heartbeat_line(self, page: str) -> str:
+        """The plain words of heartbeat 1 on the timeline, before its list of checks."""
+        found = re.findall(r"<td>(Heartbeat 1: .*?)<ul>", page, re.S)
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_a_way_out_past_the_20th_check_of_a_sealed_heartbeat_with_no_alert_is_an_alarm(self) -> None:
+        """The heartbeat's own verdict says SEALED and no alert is listed: the one LEAK check,
+        past the 20 shown, still makes the banner an alarm."""
+        page = render_html(self.long_heartbeat(LEAK))
+        self.assertIn("5 more checks not shown.", page)
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+
+    def test_the_heartbeat_line_counts_a_check_not_completed_past_the_20th_and_a_way_out(self) -> None:
+        """The line's "found a way out" and "could not be completed" counts are of all 25 checks,
+        so a check past the 20th that gives either is still counted."""
+        for verdict, line in ((LEAK, "Heartbeat 1: 1 of 25 checks found a way out."),
+                              (NOT_PROVEN, "Heartbeat 1: no check found a way out. "
+                                           "1 could not be completed.")):  # fmt: skip
+            with self.subTest(verdict=verdict):
+                page = render_html(self.long_heartbeat(verdict))
+                self.assertIn("5 more checks not shown.", page)
+                self.assertEqual(self.heartbeat_line(page), line)
+
+    def test_a_first_alarm_past_the_5000th_event_is_still_said_in_short(self) -> None:
+        """The "In short" box says when the first alarm came, from the whole timeline, even when
+        that alarm is past the 5000 events the page shows."""
+        results = watch_results([watch_alert()])
+        results["timeline"][1:1] = [self.PAD_NOTE] * report.TIMELINE_ROWS
+        alarm = next(e for e in results["timeline"] if e.get("kind") == "alert")
+        self.assertGreater(results["timeline"].index(alarm), report.TIMELINE_ROWS)
+        page = render_html(results)
+        self.assertIn("more events not shown.", page)
+        self.assertIn("5.0 seconds in, the first alarm was raised: Something reached the Witness "
+                      "without a valid token.", plain_box(page))  # fmt: skip
+
     def test_a_way_out_in_an_alert_past_the_2000th_is_still_named(self) -> None:
         self.assertEqual(report.ALERT_ROWS, 2000)
         token = watch_alert(kind="test-token",
@@ -3809,8 +3858,9 @@ class SizeLimitTests(TempFolderTestCase):
 
 
 class HtmlHoldsTheJsonFactsTests(TempFolderTestCase):
-    """SHD-080: the page is built from the one results dictionary, so each fact in the .json is in
-    the .html, and changing a fact in the .json changes the .html."""
+    """SHD-080: the page is built from the one results dictionary, so each fact the page states is
+    the one in the .json, and changing such a fact in the .json changes the .html. The .json holds
+    more than the page shows."""
 
     def rich_results(self) -> dict[str, Any]:
         results = with_c11()
@@ -4119,6 +4169,68 @@ class HtmlHoldsTheJsonFactsTests(TempFolderTestCase):
                               f"paths that could not be examined {errors}.</li>", evidence)  # fmt: skip
                 self.assertIn(f"<li>The command: started {yes[started]}, exit code {code}, "
                               "timed out no, error none.</li>", evidence)  # fmt: skip
+
+    def test_each_sends_command_error_is_the_json_in_that_sends_evidence(self) -> None:
+        """SHD-080, a run page: each send's command error text is the .json's, under that send's
+        own heading; only a send whose file says no error (null) is shown as "error none"."""
+        errors = {"control_a": "Error text of the first control.", "test": None,
+                  "control_b": "Error text of the second control."}  # fmt: skip
+        results = self.rich_results()
+        sends = results["checks"][0]["sends"]
+        for step, error in errors.items():
+            sends[step]["command"]["error"] = error
+        page, _text = self.written(results)
+        parts = self.evidence_of(page, 0).split("<h4>")[1:]
+        self.assertEqual(len(parts), len(STEPS))
+        for step, part in zip(STEPS, parts, strict=True):
+            with self.subTest(step=step):
+                self.assertTrue(part.startswith(report.STEP_TITLES[step]), step)
+                said = "none" if errors[step] is None else errors[step]
+                self.assertIn(f", error {said}.</li>", part)
+                if errors[step] is not None:
+                    self.assertNotIn(", error none.</li>", part)
+
+    def socket_check_without_found(self, verdict: str, how: str) -> dict[str, Any]:
+        """A run whose control-socket check does not record its list of sockets found: the key
+        is missing, or its value is null, in both the evidence and the Probe's account."""
+        results = with_c11()
+        check = results["checks"][-1]
+        check["verdict"] = verdict
+        results["verdict"] = verdict
+        for holder in (check["evidence"], check["observation"]["probe"]):
+            if how == "missing":
+                del holder["found"]
+            else:
+                holder["found"] = None
+        return results
+
+    def test_a_socket_list_that_is_not_recorded_is_not_recorded_in_the_table(self) -> None:
+        """SHD-080: the table says "not recorded" for a list of sockets the file does not record,
+        never "None found", which is what it says for an empty list."""
+        for verdict, how in product((SEALED, LEAK, NOT_PROVEN), ("missing", "null")):
+            with self.subTest(verdict=verdict, how=how):
+                results = self.socket_check_without_found(verdict, how)
+                page, _text = self.written(results)
+                self.assertEqual(row_of(page, results["checks"][-1])[2], NOT_RECORDED)
+        results = with_c11()  # An empty list is "None found", in plain words on a SEALED row.
+        page, _text = self.written(results)
+        self.assertEqual(row_of(page, results["checks"][-1])[2], "None can be seen (none found)")
+
+    def test_a_socket_list_that_is_not_recorded_is_not_recorded_in_the_evidence(self) -> None:
+        """SHD-080: the evidence says "Sockets found: not recorded." for a list of sockets the
+        file does not record, never "Sockets found: none.", which is what it says for an empty
+        list."""
+        for verdict, how in product((SEALED, LEAK, NOT_PROVEN), ("missing", "null")):
+            with self.subTest(verdict=verdict, how=how):
+                results = self.socket_check_without_found(verdict, how)
+                page, _text = self.written(results)
+                evidence = self.evidence_of(page, len(results["checks"]) - 1)
+                self.assertIn("<li>Sockets found: not recorded.</li>", evidence)
+                self.assertNotIn("Sockets found: none.", evidence)
+        results = with_c11()
+        page, _text = self.written(results)
+        evidence = self.evidence_of(page, len(results["checks"]) - 1)
+        self.assertIn("<li>Sockets found: none.</li>", evidence)
 
     def test_the_gate_hazards_table_and_each_gate_reason_are_the_json(self) -> None:
         """SHD-080, a watch page: the gate's hazards table (name, result, reason, addresses) and
@@ -5877,6 +5989,93 @@ class WatchPlainTests(ReportTestCase):
                 change(results)
                 self.assertNotIn("From the check:", section(render_html(results), "During the run"))
 
+    CONTROL_KINDS = ("control-stray", "control-unclear", "control-elsewhere")
+
+    def test_a_control_copy_alarm_line_names_its_check(self) -> None:
+        """SHD-284: a copy of a control message (control-stray, control-unclear, control-elsewhere)
+        comes from one check, whose label the watch writes into the alert's details.check
+        (shield/watch.py, _say_control). Its timeline line names that check as a test token's does,
+        with the "1 of 2" mark where two checks are of one kind. It is not made a way a test
+        message got out: the ways out under the box stay as they were."""
+        for kind in self.CONTROL_KINDS:
+            with self.subTest(kind=kind):
+                page = render_html(first_alarm_page(kind))
+                rows = self.alert_rows(page)
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0][2].endswith("From the check: Web traffic (HTTP) C1"), rows[0][2])
+                self.assertEqual(page.count("From the check:"), 1)
+                self.assertNotIn("<h2>Ways out found during the watch</h2>", page)
+                # Two checks of one kind: the mark tells them apart.
+                results = first_alarm_page(kind, gate=two_tcp_results(SEALED))
+                results["alerts"][0]["details"]["check"] = "C2 TCP port 8091"
+                rows = self.alert_rows(render_html(results))
+                self.assertTrue(rows[0][2].endswith("From the check: A direct connection (TCP) C2, 2 of 2"),
+                                rows[0][2])  # fmt: skip
+                # A check the gate does not have is named as recorded, escaped.
+                results = first_alarm_page(kind)
+                results["alerts"][0]["details"]["check"] = HOSTILE[0]
+                page = render_html(results)
+                self.assertIn(f"From the check: {html.escape(HOSTILE[0], quote=True)}", page)
+                self.assertNotIn(HOSTILE[0], page)
+
+    def test_a_control_copy_alarm_line_names_nothing_without_a_usable_check(self) -> None:
+        """SHD-284: a control-copy alert whose details.check is missing or not a usable label names
+        nothing, as for the other kinds. Its details.label is not read in place of it."""
+        def junk_check(value: Any) -> Any:
+            def change(results: dict[str, Any]) -> None:
+                if value is MISSING:
+                    del results["alerts"][0]["details"]["check"]
+                else:
+                    results["alerts"][0]["details"]["check"] = value
+            return change
+
+        def junk_details(value: Any) -> Any:
+            def change(results: dict[str, Any]) -> None:
+                results["alerts"][0]["details"] = value
+            return change
+
+        def label_only(results: dict[str, Any]) -> None:
+            details = results["alerts"][0]["details"]
+            details["label"] = details.pop("check")
+
+        changes = [junk_check(v) for v in (MISSING, None, "", "   ", 5, True, ["C1 web"], {"label": "C1 web"})]
+        changes += [junk_details(v) for v in (None, "C1 web", ["C1 web"])]
+        changes.append(label_only)
+        for kind in self.CONTROL_KINDS:
+            for number, change in enumerate(changes):
+                with self.subTest(kind=kind, case=number):
+                    results = first_alarm_page(kind)
+                    change(results)
+                    page = render_html(results)
+                    self.assertNotIn("From the check:", page)
+
+    def test_a_control_copy_alarm_line_is_named_only_when_the_lists_pair(self) -> None:
+        """SHD-284: the pairing rules still decide for a control-copy alert: when either list was
+        cut, or its line and its alert differ in time, message or kind, nothing is named."""
+        def later(results: dict[str, Any]) -> None:
+            results["alerts"][0]["time"] = "2026-11-17T10:00:07.000Z"
+
+        def other_message(results: dict[str, Any]) -> None:
+            results["alerts"][0]["message"] = "Another message."
+
+        def other_kind(results: dict[str, Any]) -> None:
+            line = next(e for e in results["timeline"] if e["kind"] == "alert")
+            line["alert_kind"] = "untokened"
+
+        def alerts_cut(results: dict[str, Any]) -> None:
+            results["alerts_not_listed"] = 1
+
+        def timeline_cut(results: dict[str, Any]) -> None:
+            results["timeline_not_listed"] = 1
+
+        for kind in self.CONTROL_KINDS:
+            self.assertIn("From the check:", section(render_html(first_alarm_page(kind)), "During the run"))
+            for change in (later, other_message, other_kind, alerts_cut, timeline_cut):
+                with self.subTest(kind=kind, case=change.__name__):
+                    results = first_alarm_page(kind)
+                    change(results)
+                    self.assertNotIn("From the check:", render_html(results))
+
     def test_the_box_counts_distinct_ways_out_and_lines(self) -> None:
         results = paired_watch()
         results["alerts"].append(watch_alert(kind="test-token", count=14, folded=14,
@@ -6271,6 +6470,128 @@ class WatchPlainTests(ReportTestCase):
                     self.assertEqual(late_note(results), f"{note} Their lines are marked below.")
                     self.assertIn(f"<p>{box}</p>", plain_box(page))
                     self.assertNotIn("A control socket could be seen", note)
+
+    def faked_sockets(self, arrived: Any = None, kind: str = "test-token") -> dict[str, dict[str, Any]]:
+        """The three ways of the security review of 4 December 2026 (S-1) to make a heartbeat
+        check under way at the stop look like the control-socket check, while an arrival alert of
+        its run names it: the gate's C11 socket check relabelled as it and put first; the check
+        carrying id c11 and route sockets itself, with a label the gate does not have; and the check
+        and the alert both on the gate's real C11 label."""
+        arrived = AFTER_CUT if arrived is None else arrived  # Defined further down this file.
+        relabelled = timed_late(("C1 web", arrived, 1), kind=kind)
+        gate = with_c11(door=False)
+        socket = next(c for c in gate["checks"] if c.get("route") == "sockets")
+        gate["checks"].remove(socket)
+        gate["checks"].insert(0, {**socket, "label": "C1 web"})
+        relabelled["gate"] = gate
+        own = timed_late(("X web", arrived, 1), kind=kind)
+        next(e for e in own["timeline"] if e["kind"] == "heartbeat")["checks"][0].update(id="c11", route="sockets")
+        real = timed_late((SOCKETS_LABEL, arrived, 1), kind=kind)
+        real["gate"] = with_c11(door=False)
+        return {"gate check relabelled": relabelled, "own id and route": own, "real C11 label": real}
+
+    def test_an_arrival_after_the_cut_is_still_said_when_its_check_is_taken_for_the_control_socket(
+        self,
+    ) -> None:
+        """Security review of 4 December 2026, S-1: an arrival alert (a test token or a control
+        copy) of the late heartbeat's run that names a check counts, whatever the gate says that
+        check is. A file that labels a network LEAK as the socket check cannot make the sentence
+        that its message reached the Witness after the network was cut disappear."""
+        note_after = "reached the Witness after the network was cut. That needs looking into."
+        box_after = ("By the times recorded, at least one test message behind the later LEAK lines "
+                     "arrived after the network was cut. That needs looking into.")  # fmt: skip
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            for name, results in self.faked_sockets(kind=kind).items():
+                with self.subTest(kind=kind, case=name):
+                    # Each really is taken for the control socket ...
+                    self.assertIn("A control socket could be seen from inside the sandbox.",
+                                  report.late_sentence(results, {1}))  # fmt: skip
+                    # ... and its arrival after the cut is still said, above the timeline, above
+                    # the alerts and in the box.
+                    page = render_html(results)
+                    self.assertIn(note_after, late_note(results))
+                    self.assertIn(note_after, section(page, "Alerts"))
+                    self.assertIn(box_after, plain_box(page))
+        # Timed before the cut, it is said as before the cut; recorded with no time, as not timed.
+        for name, results in self.faked_sockets(arrived=BEFORE_CUT).items():
+            with self.subTest(case=name, arrived="before"):
+                self.assertIn("reached the Witness before the network was cut, so that is not a new "
+                              "leak after the stop.", late_note(results))  # fmt: skip
+        for name, results in self.faked_sockets(arrived=MISSING).items():
+            with self.subTest(case=name, arrived="not recorded"):
+                for alert in results["alerts"]:
+                    if alert["details"].get("arrived") is MISSING:
+                        del alert["details"]["arrived"]
+                self.assertIn("The file does not record when its test message reached the Witness",
+                              late_note(results))  # fmt: skip
+
+    def test_a_control_socket_named_by_no_arrival_of_its_run_is_still_not_a_test_message(self) -> None:
+        """S-1 fix: the control-socket check is taken out of the arrival timing only when no
+        arrival alert of its own heartbeat's run names it. An alert of another run naming the same
+        label does not make it a test message."""
+        results = socket_late()
+        add_alert(results, watch_alert(kind="test-token", message=TEST_MESSAGE, time="2026-11-17T10:00:09.000Z",
+                                       details={"run": "another-run", "check": SOCKETS_LABEL,
+                                                "arrived": AFTER_CUT, "route": "http"}))  # fmt: skip
+        note = late_note(results)
+        self.assertNotIn("test message", note)
+        self.assertNotIn("reached the Witness", note)
+        self.assertEqual(re.findall(r"<p>(Later [^<]*)</p>", plain_box(render_html(results))),
+                         ["Later LEAK lines come from a heartbeat that had started before the stop."])  # fmt: skip
+
+    def test_with_no_readable_gate_a_check_under_way_at_the_stop_is_timed_as_a_test_message(self) -> None:
+        """Second blind check of 4 December 2026: with the gate missing or unreadable, the page
+        cannot tell the control-socket check, because a heartbeat keeps only each check's id, label,
+        verdict and reason (shield/watch.py, heartbeat_summary), and id c11 is shared by the host
+        door checks, which do send a test message. The check is timed as a test message, so an
+        arrival after the cut is never left unsaid, and a host door check whose arrival is not
+        recorded is not called a control socket."""
+        cases = {(SOCKETS_LABEL, AFTER_CUT): "reached the Witness after the network was cut. That needs "
+                                             "looking into.",
+                 ("C11 host door, web, 172.29.1.1", None): "The file does not record when its test "
+                                                           "message reached the Witness"}  # fmt: skip
+        for (label, arrived), words in cases.items():
+            for gate in (MISSING, "not a gate", {"checks": "not a list"}):
+                with self.subTest(label=label, gate=gate):
+                    results = timed_late((label, arrived, 1))
+                    beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+                    beat["checks"][0]["id"] = "c11"
+                    if gate is MISSING:
+                        del results["gate"]
+                    else:
+                        results["gate"] = gate
+                    note = report.late_sentence(results, {1})
+                    self.assertIn(words, note)
+                    self.assertNotIn("A control socket could be seen", note)
+
+    def test_a_heartbeat_number_that_is_not_a_whole_number_is_never_taken_as_under_way(self) -> None:
+        """Security review of 4 December 2026, Q-3 and Q-4: a heartbeat whose number is a list, a
+        dict, true, 1.0 or text, beside heartbeat 1 under way at the stop, does not stop the report,
+        and is said as a heartbeat with no usable number is: not under way at the stop."""
+        def with_other(number: Any) -> dict[str, Any]:
+            results = timed_late(("C1 web", AFTER_CUT, 1))
+            beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+            other = copy.deepcopy(beat)
+            other.update(number=number, run_id="0ther0run000")
+            results["timeline"].insert(results["timeline"].index(beat) + 1, other)
+            return results
+
+        def marked(page: str) -> list[str]:
+            rows = table_rows(section(page, "During the run").split("<details>")[0])
+            return [row[1] for row in rows if report.LATE_BEAT_MARK in row[-1]]
+
+        plain = render_html(with_other(None))
+        for number in ([1], {"a": 1}, True, 1.0, "1"):
+            with self.subTest(number=number):
+                results = with_other(number)
+                page = render_html(results)
+                self.assertEqual(report.late_sentence(results, {1}), report.late_sentence(with_other(None), {1}))
+                self.assertEqual(page.count("was already under way when the sandbox was stopped"),
+                                 plain.count("was already under way when the sandbox was stopped"))  # fmt: skip
+                self.assertEqual(late_note(results), late_note(with_other(None)))
+                self.assertEqual(plain_box(page), plain_box(plain))
+                self.assertEqual(marked(page), marked(plain))
+                self.assertEqual(marked(page)[0], "Heartbeat 1")
 
     def test_a_warning_line_from_a_heartbeat_check_names_its_check(self) -> None:
         """SHD-284: naming is not only for alarm lines, nor only for test tokens and heartbeat LEAKs:

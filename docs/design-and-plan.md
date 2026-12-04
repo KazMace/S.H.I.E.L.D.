@@ -89,6 +89,8 @@ A failed connection alone is never called a pass. A control token that reaches t
 
 One .html file for people and one .json file with the same facts for machines.
 
+*Note, 4 December 2026:* as built, both files are written from the same results, and each fact the report states is the one in the .json. The .json also holds detail the report leaves out, such as the settings of the run, the Witness's health readings and every record of a token.
+
 For real examples, see the sample reports: [sealed](sample-report-sealed.html) and [leak found](sample-report-leak.html). Each shows what was tested and when, the timeline during the run, kill events, what the report does not prove, and how to repeat it.
 
 ## 7. Honest limits

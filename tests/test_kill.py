@@ -602,7 +602,13 @@ class ConfirmationTests(KillTestCase):
 # ---------------------------------------------------------------------------
 
 
-def write_stand_in_docker(folder: Path, hold: str | None = None) -> dict[str, str]:
+def write_stand_in_docker(
+    folder: Path,
+    hold: str | None = None,
+    stop_leaves_running: bool = False,
+    sleep_in: str | None = None,
+    sleep_seconds: float = 20.0,
+) -> dict[str, str]:
     """A `docker` program for real runs: one running container, box, on one network.
 
     It answers the watch's short look, the kill switch's docker inspect, network
@@ -610,8 +616,11 @@ def write_stand_in_docker(folder: Path, hold: str | None = None) -> dict[str, st
     call is noted in calls.jsonl with its arguments, process id and session id.
     `hold` "disconnect" or "stop": that command notes "started" (its process id and
     session id), waits for a file named "go" (at most 8 seconds), then notes
-    "finished" with "go" or "no go" and does its work. Returns the environment to
-    run it with (PATH and STAND_IN_DIR).
+    "finished" with "go" or "no go" and does its work.
+    `stop_leaves_running` True: docker stop does nothing, so the container keeps running
+    until docker kill. `sleep_in` "inspect", "disconnect", "stop" or "kill": the first
+    call of that command sleeps `sleep_seconds` before it does anything, and the others
+    answer at once. Returns the environment to run it with (PATH and STAND_IN_DIR).
     """
     script = folder / "docker"
     script.write_text(
@@ -619,6 +628,9 @@ def write_stand_in_docker(folder: Path, hold: str | None = None) -> dict[str, st
         "import json, os, sys, time\n"
         "folder = os.environ['STAND_IN_DIR']\n"
         f"hold = {hold!r}\n"
+        f"stop_leaves_running = {stop_leaves_running!r}\n"
+        f"sleep_in = {sleep_in!r}\n"
+        f"sleep_seconds = {sleep_seconds!r}\n"
         "args = sys.argv[1:]\n"
         "here = lambda name: os.path.join(folder, name)\n"
         "def note(name, text):\n"
@@ -634,6 +646,13 @@ def write_stand_in_docker(folder: Path, hold: str | None = None) -> dict[str, st
         "    while not os.path.exists(here('go')) and time.monotonic() < deadline:\n"
         "        time.sleep(0.02)\n"
         "    note('finished', 'go' if os.path.exists(here('go')) else 'no go')\n"
+        "if verb == sleep_in:\n"
+        "    try:\n"
+        "        os.close(os.open(here('slept'), os.O_CREAT | os.O_EXCL))\n"
+        "    except FileExistsError:\n"
+        "        pass\n"
+        "    else:\n"
+        "        time.sleep(sleep_seconds)\n"
         "stopped, cut = os.path.exists(here('stopped')), os.path.exists(here('cut'))\n"
         f"cid = {CID!r}\n"
         "if verb == 'inspect' and args[4] == '{{json .}}':\n"
@@ -647,7 +666,8 @@ def write_stand_in_docker(folder: Path, hold: str | None = None) -> dict[str, st
         "elif verb == 'disconnect':\n"
         "    note('cut', '')\n"
         "elif verb in ('stop', 'kill'):\n"
-        "    note('stopped', '')\n"
+        "    if verb == 'kill' or not stop_leaves_running:\n"
+        "        note('stopped', '')\n"
         "    print(cid)\n"
         "else:\n"
         "    sys.exit('the stand-in docker does not know: ' + ' '.join(args))\n",
@@ -728,6 +748,10 @@ def process_starts(source: str) -> list[tuple[str, str]]:
         if not isinstance(statement, (ast.Import, ast.ImportFrom)):
             visit(statement, "<module>")
     return found
+
+
+# Every docker subcommand a whole kill uses: the look, the network cut, the stop and the kill.
+KILL_SWITCH_DOCKER_COMMANDS = ("inspect", "network disconnect", "stop", "kill")
 
 
 class SafetyTests(KillTestCase):
@@ -1062,6 +1086,65 @@ class SafetyTests(KillTestCase):
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("Result: STOPPED.", completed.stdout)
         self.assert_each_in_a_session_of_its_own(calls)
+
+    def test_a_kill_that_goes_on_to_docker_kill_starts_every_docker_command_in_a_session_of_its_own(
+        self,
+    ) -> None:
+        # docker stop leaves the container running, so the kill switch goes on to docker kill
+        # through the runner it is left to. Every subcommand it uses in a whole kill is seen.
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            with mock.patch.dict(os.environ, write_stand_in_docker(folder, stop_leaves_running=True)):
+                switch = KillSwitch("box", grace=0)
+                switch.trigger("hand")
+                switch.settle(time.sleep)
+            calls = stand_in_calls(folder)
+        self.assertEqual(switch.outcome, STOPPED)
+        self.assertEqual(set(self.verbs_of(calls)), set(KILL_SWITCH_DOCKER_COMMANDS))
+        for call in calls:
+            with self.subTest(call=call["args"]):
+                self.assertEqual(call["sid"], call["pid"])
+                self.assertNotEqual(call["sid"], os.getsid(0))
+
+    @staticmethod
+    def verbs_of(calls: list[dict[str, Any]]) -> list[str]:
+        return [" ".join(call["args"][:2]) if call["args"][0] == "network" else call["args"][0]
+                for call in calls]  # fmt: skip
+
+    def test_each_docker_command_the_kill_switch_uses_is_ended_at_its_time_limit(self) -> None:
+        # Each of its commands in turn sleeps far past a short time limit, and the real runner
+        # ends it there. Only the first call of that command sleeps. docker stop leaves the
+        # container running, so docker kill is reached too, and sleeps in its turn.
+        for command in KILL_SWITCH_DOCKER_COMMANDS:
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as name:
+                folder = Path(name)
+                first_word = command.split()[0]
+                sleeping = "disconnect" if first_word == "network" else command
+
+                def docker(args: list[str], timeout: float) -> CommandResult:
+                    verb = " ".join(args[:2]) if args[0] == "network" else args[0]
+                    return run_docker(args, min(timeout, 2.0) if verb == command else timeout)
+
+                env = write_stand_in_docker(folder, stop_leaves_running=True, sleep_in=sleeping,
+                                            sleep_seconds=20.0)  # fmt: skip
+                with mock.patch.dict(os.environ, env):
+                    switch = KillSwitch("box", grace=0, docker=docker)
+                    started = time.monotonic()
+                    switch.trigger("hand")
+                    took = time.monotonic() - started
+                    calls = stand_in_calls(folder)
+                self.assertLess(took, 12.0)
+                entries = switch.record["attempts"][0]["commands"]
+                ended = [entry for entry in entries if entry["problem"] is not None]
+                self.assertEqual(len(ended), 1, entries)
+                self.assertEqual(ended[0]["command"][1:1 + len(command.split())], command.split())
+                self.assertEqual(ended[0]["problem"],
+                                 f"docker {first_word} took too long and was stopped")  # fmt: skip
+                self.assertIsNone(ended[0]["exit_code"])
+                # The command that was ended is not left running.
+                slept = [call for call in calls if self.verbs_of([call]) == [command]][0]
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(slept["pid"], 0)
 
     def test_run_docker_is_the_only_place_the_kill_switch_starts_a_process(self) -> None:
         # Any other place in shield/kill.py that starts a process would not be held to a session

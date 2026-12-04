@@ -3085,8 +3085,17 @@ def _beat_counts(event: Any) -> tuple[int, int, int]:
 
 
 def _late_beats(results: dict[str, Any], late: set[Any]) -> list[dict[str, Any]]:
+    """The heartbeats under way at the stop. Only a whole number is looked up, as in
+    late_heartbeats: a list or dict cannot be looked up in a set, and true or 1.0 would be taken
+    for heartbeat 1 (security review of 4 December 2026, Q-3 and Q-4)."""
     return [_dict(e) for e in _list(results.get("timeline"))
-            if _dict(e).get("kind") == "heartbeat" and _dict(e).get("number") in late]  # fmt: skip
+            if _dict(e).get("kind") == "heartbeat" and _whole(_dict(e).get("number"))
+            and _dict(e).get("number") in late]  # fmt: skip
+
+
+def _whole(number: Any) -> bool:
+    """Whether a heartbeat number is a whole number, not true or false."""
+    return isinstance(number, int) and not isinstance(number, bool)
 
 
 # The alerts that record when a message of one check reached the Witness: a test token, or a
@@ -3131,22 +3140,21 @@ def _late_sockets(event: dict[str, Any], gate: dict[str, tuple[dict[str, Any], s
     return sum(1 for _check, socket in _late_leaks(event, gate) if socket)
 
 
-ARRIVED_AFTER, ARRIVED_BEFORE = "after", "before"
+ARRIVED_AFTER, ARRIVED_BEFORE, NOT_TIMED = "after", "before", "not timed"
 
 
 def _arrival_times(results: dict[str, Any]) -> dict[tuple[str, str], str]:
     """For each (run, check label) that arrival alerts (ARRIVAL_ALERT_KINDS) name: ARRIVED_AFTER
     if one of them arrived after the cut; else ARRIVED_BEFORE if the alerts list is not cut, each
-    of them stands for one arrival and each arrived before the cut; else nothing (not timed).
-    These are late_leak_times's rules. Empty when the cut's time cannot be read.
+    of them stands for one arrival and each arrived before the cut; else NOT_TIMED, as for every
+    one when the cut's time cannot be read. These are late_leak_times's rules. A (run, label) that
+    no arrival alert names is not in it.
 
     Only alerts whose run and label are both text count: only text can equal text, and a
     heartbeat whose run or check label is not text is never timed. Worked out once for each run
     and label, so that timing a check is one look-up, not a search of every alert, however many
     checks or alerts share a label (security review of 4 December 2026, S-6)."""
     cut, _words = _cut_moment(results)
-    if cut is None:
-        return {}
     alerts = results.get("alerts")
     whole = isinstance(alerts, list) and _count(results.get("alerts_not_listed")) == 0
     matched: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -3158,6 +3166,9 @@ def _arrival_times(results: dict[str, Any]) -> dict[tuple[str, str], str]:
             matched.setdefault((run, label), []).append(data)
     found: dict[tuple[str, str], str] = {}
     for key, group in matched.items():
+        found[key] = NOT_TIMED
+        if cut is None:
+            continue
         times = [_moment(_dict(alert.get("details")).get("arrived")) for alert in group]
         if any(moment is not None and moment > cut for moment in times):
             found[key] = ARRIVED_AFTER
@@ -3173,7 +3184,10 @@ def late_leak_times(results: dict[str, Any], event: dict[str, Any],
                     arrivals: dict[tuple[str, str], str] | None = None) -> tuple[int, int, int]:  # fmt: skip
     """For the LEAK checks of one heartbeat under way at the stop that send a test message (not
     the control-socket check, SHD-284): (how many reached the Witness before the cut, how many
-    after it, how many the file does not time), by the times recorded (A4).
+    after it, how many the file does not time), by the times recorded (A4). A check taken for the
+    control socket is still timed as a test message when an arrival alert of the heartbeat's run
+    names it: the gate and the labels come from the file too, and must not hide an arrival it
+    records (security review of 4 December 2026, S-1).
 
     A check counts as before only when every arrival of it is recorded and each is before the cut:
     the alerts list is not cut, and each alert of its run and check stands for one arrival. One
@@ -3188,9 +3202,10 @@ def late_leak_times(results: dict[str, Any], event: dict[str, Any],
     run = event.get("run_id")
     before = after = unknown = 0
     for check, socket in _late_leaks(event, gate):
-        if socket:
-            continue
         label = check.get("label")
+        named = isinstance(run, str) and isinstance(label, str) and (run, label) in arrivals
+        if socket and not named:
+            continue
         if cut is None or not isinstance(run, str) or not run or not isinstance(label, str):
             unknown += 1
             continue
@@ -3230,7 +3245,8 @@ def late_sentence(results: dict[str, Any], late: set[Any]) -> str:
             before, after, unknown = late_leak_times(results, event, gate, arrivals)
             text += f" Its LEAK {'result is' if leaks == 1 else 'results are'} real."
             # A control socket is said as one; the words on test messages below count only the
-            # other LEAK checks, so with a socket they never say "it" or "all of them" (SHD-284).
+            # other LEAK checks, so with a socket they never say "it" or "all of them" (SHD-284),
+            # unless an arrival alert names the socket check too (S-1, late_leak_times).
             if _late_sockets(event, gate):
                 text += " A control socket could be seen from inside the sandbox."
             if after:
@@ -3322,12 +3338,18 @@ def alert_sources(results: dict[str, Any]) -> dict[int, dict[str, Any]]:
     return paired
 
 
+# The alert kinds whose record names its one check in details.check: a test token, and a copy of
+# a control message that was not the host's own (shield/watch.py, _classify and _say_control).
+CHECK_ALERT_KINDS = ("test-token", "control-stray", "control-unclear", "control-elsewhere")
+
+
 def _source_words(alert: dict[str, Any], gate: dict[str, dict[str, Any]]) -> str:
     """Which check an alert came from, in plain words, for the kinds tied to one check."""
-    if alert.get("kind") not in ("test-token", *LATE_ALERT_KINDS):
+    kind = alert.get("kind")
+    if kind not in (*CHECK_ALERT_KINDS, *LATE_ALERT_KINDS):
         return ""
     details = _dict(alert.get("details"))
-    label = details.get("check") if alert.get("kind") == "test-token" else details.get("label")
+    label = details.get("check") if kind in CHECK_ALERT_KINDS else details.get("label")
     if not isinstance(label, str) or not label.strip():
         return ""
     return f"<br><small>From the check: {_named(label, gate, {'label': label})}</small>"
@@ -3401,7 +3423,7 @@ def _late_lines(timeline: list[Any], late: set[Any], sources: dict[int, dict[str
     for index, event in enumerate(timeline):
         data = _dict(event)
         number = data.get("number")
-        if data.get("kind") == "heartbeat" and isinstance(number, int) and number in late:
+        if data.get("kind") == "heartbeat" and _whole(number) and number in late:
             lines[index] = LATE_BEAT_MARK
         elif data.get("kind") == "alert" and data.get("alert_kind") in LATE_ALERT_KINDS:
             beat = _dict(_dict(sources.get(index)).get("details")).get("heartbeat")
