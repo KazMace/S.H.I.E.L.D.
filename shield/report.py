@@ -1001,7 +1001,7 @@ LOOPBACK_BANNER = (
 NOTICE_BANNER = "But a notice recorded with this {what} weakens this result: see In short below."
 
 
-def notices_said(raw: Any, list_needed: bool = False) -> list[tuple[str, str]]:
+def notices_said(raw: Any, list_needed: bool = False, whole: bool = False) -> list[tuple[str, str]]:
     """The notices of a results file, each once and in the order recorded, as (what it means in
     plain words, what to do: a template with "{again}"), page-ready (SHD-301 fixes).
 
@@ -1009,11 +1009,15 @@ def notices_said(raw: Any, list_needed: bool = False) -> list[tuple[str, str]]:
     escaped, and taken to weaken the result, since what it means cannot be told. When the list
     cannot be read and `list_needed` (a SEALED result rests on there being none), that is said as a
     notice of its own.
+
+    Only the first NOTICE_LIMIT are listed, then a line saying how many are not. With `whole`,
+    every notice is given, still with that line: for what the page decides from the notices, the
+    banner's words and the steps, so a cut never changes them (SHD-202).
     """
     if not isinstance(raw, list):
         return [(NOTICES_UNREADABLE, NEXT_NOTICE_OTHER)] if list_needed else []
     said: list[tuple[str, str]] = []
-    for entry in raw[:NOTICE_LIMIT]:
+    for entry in raw if whole else raw[:NOTICE_LIMIT]:
         if isinstance(entry, str) and entry in NOTICE_MEANINGS:
             pair = NOTICE_MEANINGS[entry]
         elif isinstance(entry, str) and entry.strip():
@@ -2663,13 +2667,13 @@ def _host_noted_traffic(results: dict[str, Any]) -> bool:
     )
 
 
-def watch_notices(results: dict[str, Any]) -> list[tuple[str, str]]:
+def watch_notices(results: dict[str, Any], whole: bool = False) -> list[tuple[str, str]]:
     """The notices of a watch, as notices_said gives them (SHD-301 fixes): those of its gate, the
     Controller's own results, which hold for every heartbeat too, since they share its settings;
     then each notice the watch itself wrote on its timeline. Its other notes are events, said on
-    the timeline, and are not notices."""
+    the timeline, and are not notices. `whole` is passed on to notices_said (SHD-202)."""
     gate = results.get("gate")
-    said = notices_said(_dict(gate).get("notices"), list_needed=isinstance(gate, dict))
+    said = notices_said(_dict(gate).get("notices"), list_needed=isinstance(gate, dict), whole=whole)
     for event in _list(results.get("timeline")):
         text = _dict(event).get("text")
         if _dict(event).get("kind") == "note" and isinstance(text, str) and text in NOTICE_MEANINGS:
@@ -2685,7 +2689,7 @@ def _watch_banner(assessment: WatchAssessment, results: dict[str, Any]) -> str:
     # A kill switch that was set off is said first. Otherwise its setting is said after.
     first, last = (kill, "") if assessment.kill.triggered else ("", kill)
     sentence = watch_sentence(assessment, results)
-    said = watch_notices(results)
+    said = watch_notices(results, whole=True)
     if said and state != WATCH_ALARM:
         # "No alarms" with such a notice is not read unqualified (SHD-301 fixes).
         sentence += f" {notice_banner(said, 'watch')}"
@@ -2721,7 +2725,7 @@ def _gate_section(gate: Any) -> str:
         "route is SEALED and no hazard needs attention, unless the operator chose otherwise.</p>\n"
         # The gate's run id is with the technical details, in What was watched (A9).
         f"<p>The gate gave {_verdict_span(word)}: "
-        f"{_qualified(gate_assessment, notices_said(gate.get('notices'), list_needed=True))}</p>\n"
+        f"{_qualified(gate_assessment, notices_said(gate.get('notices'), list_needed=True, whole=True))}</p>\n"
         + _hazard_box(assess_hazards(gate))
         + _key(any(_is_sockets(check) for check in _list(gate.get("checks"))))
         + _table(_list(gate.get("checks")))
@@ -3847,7 +3851,7 @@ def render_watch_body(results: dict[str, Any], results_file: str | None) -> str:
         + STATUS_HTML
         + _watch_banner(assessment, results)
         + watch_ways_section(assessment, results)
-        + _next_section(watch_next_steps(assessment, watch_notices(results)))
+        + _next_section(watch_next_steps(assessment, watch_notices(results, whole=True)))
         + _gate_section(results.get("gate"))
     )
     # Each part after the head is told what the page above it has said, so the host and Docker
@@ -3887,11 +3891,12 @@ def render_html(results: dict[str, Any], results_file: str | None = None) -> str
     settings = _dict(data.get("settings"))
     # The notices, said in the box beside the result; a SEALED one rests on there being none.
     said = notices_said(data.get("notices"), list_needed=assessment.verdict == SEALED)
+    whole = notices_said(data.get("notices"), list_needed=assessment.verdict == SEALED, whole=True)
     main = (
         _header(data)
-        + _banner(assessment, run_box(assessment, checks, settings, hazards, said), said)
+        + _banner(assessment, run_box(assessment, checks, settings, hazards, said), whole)
         + _hazard_box(hazards)
-        + _next_section(run_next_steps(assessment, hazards, said))
+        + _next_section(run_next_steps(assessment, hazards, whole))
         + _notices(data)
         + "<h2>Checks</h2>\n"
         + _key(any(_is_sockets(check) for check in checks))

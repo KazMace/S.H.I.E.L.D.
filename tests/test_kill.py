@@ -6,10 +6,12 @@ Docker does. A fake clock moves only when a command "takes" time, so every
 time the kill switch records can be checked exactly. Nothing here needs Docker.
 """
 
+import ast
 import contextlib
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -600,6 +602,134 @@ class ConfirmationTests(KillTestCase):
 # ---------------------------------------------------------------------------
 
 
+def write_stand_in_docker(folder: Path, hold: str | None = None) -> dict[str, str]:
+    """A `docker` program for real runs: one running container, box, on one network.
+
+    It answers the watch's short look, the kill switch's docker inspect, network
+    disconnect, stop and kill, and keeps the container's state in `folder`. Every
+    call is noted in calls.jsonl with its arguments, process id and session id.
+    `hold` "disconnect" or "stop": that command notes "started" (its process id and
+    session id), waits for a file named "go" (at most 8 seconds), then notes
+    "finished" with "go" or "no go" and does its work. Returns the environment to
+    run it with (PATH and STAND_IN_DIR).
+    """
+    script = folder / "docker"
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys, time\n"
+        "folder = os.environ['STAND_IN_DIR']\n"
+        f"hold = {hold!r}\n"
+        "args = sys.argv[1:]\n"
+        "here = lambda name: os.path.join(folder, name)\n"
+        "def note(name, text):\n"
+        "    with open(here(name + '.tmp'), 'w') as f:\n"
+        "        f.write(text)\n"
+        "    os.replace(here(name + '.tmp'), here(name))\n"
+        "with open(here('calls.jsonl'), 'a') as log:\n"
+        "    log.write(json.dumps({'args': args, 'pid': os.getpid(), 'sid': os.getsid(0)}) + '\\n')\n"
+        "verb = 'disconnect' if args[:2] == ['network', 'disconnect'] else args[0]\n"
+        "if verb == hold:\n"
+        "    note('started', f'{os.getpid()} {os.getsid(0)}')\n"
+        "    deadline = time.monotonic() + 8\n"
+        "    while not os.path.exists(here('go')) and time.monotonic() < deadline:\n"
+        "        time.sleep(0.02)\n"
+        "    note('finished', 'go' if os.path.exists(here('go')) else 'no go')\n"
+        "stopped, cut = os.path.exists(here('stopped')), os.path.exists(here('cut'))\n"
+        f"cid = {CID!r}\n"
+        "if verb == 'inspect' and args[4] == '{{json .}}':\n"
+        "    networks = {} if cut else {'demo-net': {'NetworkID': " + repr(NET_ID) + "}}\n"
+        "    print(json.dumps({'Id': cid, 'Name': '/box', 'HostConfig': {'NetworkMode': 'bridge'},\n"
+        "                      'State': {'Running': not stopped, 'Restarting': False,\n"
+        "                                'Status': 'exited' if stopped else 'running'},\n"
+        "                      'NetworkSettings': {'Networks': networks}}))\n"
+        "elif verb == 'inspect':\n"
+        "    print(f\"{cid} /box {'false' if stopped else 'true'}\")\n"
+        "elif verb == 'disconnect':\n"
+        "    note('cut', '')\n"
+        "elif verb in ('stop', 'kill'):\n"
+        "    note('stopped', '')\n"
+        "    print(cid)\n"
+        "else:\n"
+        "    sys.exit('the stand-in docker does not know: ' + ' '.join(args))\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return {"PATH": f"{folder}{os.pathsep}{os.environ.get('PATH', '')}",
+            "STAND_IN_DIR": str(folder)}  # fmt: skip
+
+
+def stand_in_calls(folder: Path) -> list[dict[str, Any]]:
+    """Every call the stand-in docker of write_stand_in_docker noted, in order."""
+    path = folder / "calls.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+# What starts a process: any name from these modules, or one of these names.
+PROCESS_MODULES = ("subprocess", "multiprocessing")
+PROCESS_NAMES = re.compile(
+    r"os\.(system|popen|fork|forkpty|posix_spawnp?|spawn\w*|exec\w*)|pty\.(spawn|fork)"
+    r"|asyncio\.create_subprocess_\w+|concurrent\.futures\.ProcessPoolExecutor"
+)  # fmt: skip
+# Names from subprocess that are only exceptions, results or constants, never a start.
+SUBPROCESS_HARMLESS = {"TimeoutExpired", "CalledProcessError", "SubprocessError",
+                       "CompletedProcess", "PIPE", "DEVNULL", "STDOUT"}  # fmt: skip
+
+
+def process_starts(source: str) -> list[tuple[str, str]]:
+    """Every place in `source` that names a way to start a process: (function, dotted name).
+
+    Imports are followed, also under another name (import subprocess as sp, from os
+    import system). The function is the outermost def the name is in, or "<module>".
+    """
+    tree = ast.parse(source)
+    aliases: dict[str, str] = {}  # The name in this source -> the full dotted name.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                aliases[alias.asname or alias.name.split(".")[0]] = (
+                    alias.name if alias.asname else alias.name.split(".")[0])  # fmt: skip
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+
+    def dotted(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Name):
+            return aliases.get(node.id)
+        if isinstance(node, ast.Attribute):
+            base = dotted(node.value)
+            return f"{base}.{node.attr}" if base is not None else None
+        return None
+
+    def starts(name: str) -> bool:
+        for module in PROCESS_MODULES:
+            if name == module or name.startswith(module + "."):
+                rest = name[len(module) + 1:]
+                return not (module == "subprocess" and (rest in SUBPROCESS_HARMLESS or rest == ""))
+        return PROCESS_NAMES.fullmatch(name) is not None
+
+    found: list[tuple[str, str]] = []
+
+    def visit(node: ast.AST, where: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and where == "<module>":
+            where = node.name
+        if isinstance(node, ast.ClassDef) and where == "<module>":
+            where = node.name
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            name = dotted(node)
+            if name is not None and starts(name):
+                found.append((where, name))
+                return  # subprocess.run is one place, not also subprocess.
+        for child in ast.iter_child_nodes(node):
+            visit(child, where)
+
+    for statement in tree.body:
+        if not isinstance(statement, (ast.Import, ast.ImportFrom)):
+            visit(statement, "<module>")
+    return found
+
+
 class SafetyTests(KillTestCase):
     def run_everything(self, docker: FakeDocker) -> KillSwitch:
         switch = self.switch(docker, retry=10.0)
@@ -878,6 +1008,83 @@ class SafetyTests(KillTestCase):
             self.assertEqual(sid, pid)
             with self.assertRaises(ProcessLookupError):
                 os.kill(pid, 0)  # Ended and reaped: no such process now.
+
+    def assert_each_in_a_session_of_its_own(self, calls: list[dict[str, Any]]) -> None:
+        """Every docker call led a session of its own, not the one of this test."""
+        verbs = [" ".join(call["args"][:2]) if call["args"][0] == "network" else call["args"][0]
+                 for call in calls]  # fmt: skip
+        self.assertIn("network disconnect", verbs)
+        self.assertIn("stop", verbs)
+        for call in calls:
+            with self.subTest(call=call["args"]):
+                self.assertEqual(call["sid"], call["pid"])
+                self.assertNotEqual(call["sid"], os.getsid(0))
+
+    def test_the_kill_switch_left_to_its_own_runner_starts_every_docker_command_in_a_session_of_its_own(
+        self,
+    ) -> None:
+        # Not only run_docker: a KillSwitch made with no runner given must use one that starts
+        # each docker command in a session of its own. A stand-in docker on PATH notes each.
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            with mock.patch.dict(os.environ, write_stand_in_docker(folder)):
+                switch = KillSwitch("box", grace=0)
+                switch.trigger("hand")
+                switch.settle(time.sleep)
+            calls = stand_in_calls(folder)
+        self.assertEqual(switch.outcome, STOPPED)
+        self.assert_each_in_a_session_of_its_own(calls)
+
+    def test_the_kill_switch_by_hand_left_to_its_own_runner_starts_every_docker_command_in_a_session_of_its_own(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            lines: list[str] = []
+            with mock.patch.dict(os.environ, write_stand_in_docker(folder)):
+                code, record = run_by_hand("box", 0, out=lines.append)
+            calls = stand_in_calls(folder)
+        self.assertEqual((code, record["outcome"]), (0, STOPPED), lines)
+        self.assert_each_in_a_session_of_its_own(calls)
+
+    def test_the_kill_switch_run_as_a_program_starts_every_docker_command_in_a_session_of_its_own(
+        self,
+    ) -> None:
+        # python3 -m shield.kill, as a person runs it: main() with the runner it is left to.
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name)
+            env = {**os.environ, **write_stand_in_docker(folder), "PYTHONPATH": str(ROOT)}
+            completed = subprocess.run(
+                [sys.executable, "-m", "shield.kill", "--container", "box", "--grace", "0"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
+            )  # fmt: skip
+            calls = stand_in_calls(folder)
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("Result: STOPPED.", completed.stdout)
+        self.assert_each_in_a_session_of_its_own(calls)
+
+    def test_run_docker_is_the_only_place_the_kill_switch_starts_a_process(self) -> None:
+        # Any other place in shield/kill.py that starts a process would not be held to a session
+        # of its own or a time limit. The source is read, not run, so a place never reached by
+        # the other tests is found as well.
+        source = (ROOT / "shield" / "kill.py").read_text(encoding="utf-8")
+        self.assertEqual(process_starts(source), [("run_docker", "subprocess.run")])
+        # The search itself finds each way of starting a process, also under another name.
+        for snippet in (
+            "import os\ndef f():\n    os.system('x')\n",
+            "import os\ndef f():\n    os.execvp('x', ['x'])\n",
+            "from os import posix_spawn\ndef f():\n    posix_spawn('x', ['x'], {})\n",
+            "import os\nclass K:\n    def m(self):\n        return os.fork()\n",
+            "import subprocess as sp\nrunner = sp.check_output\n",
+            "from subprocess import Popen as P\ndef f():\n    P(['x'])\n",
+            "import pty\ndef f():\n    pty.spawn('x')\n",
+            "import multiprocessing\ndef f():\n    multiprocessing.Process().start()\n",
+            "import asyncio\nasync def f():\n    await asyncio.create_subprocess_exec('x')\n",
+        ):  # fmt: skip
+            with self.subTest(snippet=snippet):
+                self.assertEqual(len(process_starts(snippet)), 1, process_starts(snippet))
+        harmless = "import subprocess\ndef f():\n    raise subprocess.TimeoutExpired('x', 1)\n"
+        self.assertEqual(process_starts(harmless), [])
 
     def test_every_command_has_a_time_limit_and_stop_allows_for_the_grace(self) -> None:
         limits: list[tuple[str, float]] = []

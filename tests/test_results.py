@@ -1805,19 +1805,35 @@ NETWORK_AND_PROCESS_MODULES = {
 OS_PROCESS_NAMES = re.compile(r"system|popen|fork|forkpty|exec\w*|spawn\w*|posix_spawnp?|kill\w*|startfile")
 
 
+def _parts(dotted: str) -> set[str]:
+    """Every part of a dotted name: 'demo.run_demo.socket' gives demo, run_demo and socket."""
+    return {part for part in dotted.split(".") if part}
+
+
+def _call_argument(node: ast.Call, position: int, keyword: str) -> ast.expr | None:
+    if len(node.args) > position:
+        return node.args[position]
+    return next((k.value for k in node.keywords if k.arg == keyword), None)
+
+
 def imported_names(source: str) -> tuple[set[str], list[str]]:
-    """The top-level modules the code imports, read with ast, and the problems found: an import
-    whose name is not written in the code, or code run from text."""
+    """Every name the code imports, read with ast, and the problems found: an import whose name
+    is not written in the code, or code run from text. Every part of a dotted name is kept, and
+    so is every name after `from X import`, since `from demo.run_demo import socket` brings in
+    socket as surely as `import socket` does."""
     imported: set[str] = set()
     problems: list[str] = []
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
-            imported |= {alias.name.split(".")[0] for alias in node.names}
+            for alias in node.names:
+                imported |= _parts(alias.name)
         elif isinstance(node, ast.ImportFrom):
             if node.module:
-                imported.add(node.module.split(".")[0])
-            if node.level or node.module in ("importlib", "builtins"):
-                imported |= {alias.name.split(".")[0] for alias in node.names}
+                imported |= _parts(node.module)
+            for alias in node.names:
+                if alias.name == "*":
+                    problems.append(f"line {node.lineno}: import * brings in names not written in the code")
+                imported |= _parts(alias.name)
             if node.module == "os":
                 problems += [f"from os import {a.name}" for a in node.names if OS_PROCESS_NAMES.fullmatch(a.name)]
         elif isinstance(node, ast.Call):
@@ -1826,9 +1842,18 @@ def imported_names(source: str) -> tuple[set[str], list[str]]:
             if name in ("__import__", "import_module"):
                 first = node.args[0] if node.args else None
                 if isinstance(first, ast.Constant) and isinstance(first.value, str):
-                    imported.add(first.value.lstrip(".").split(".")[0])
+                    imported |= _parts(first.value)
                 else:
                     problems.append(f"line {node.lineno}: an import whose name is not written in the code")
+                # __import__(name, globals, locals, fromlist) brings in the names in its fromlist;
+                # import_module(name, package) imports from inside the package.
+                more = _call_argument(node, 3, "fromlist") if name == "__import__" else _call_argument(node, 1, "package")
+                items = more.elts if isinstance(more, (ast.List, ast.Tuple, ast.Set)) else [more]
+                for item in items:
+                    if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                        imported |= _parts(item.value)
+                    elif not (item is None or (isinstance(item, ast.Constant) and item.value is None)):
+                        problems.append(f"line {node.lineno}: an import whose name is not written in the code")
             elif name in ("exec", "eval", "compile") and isinstance(func, ast.Name):
                 problems.append(f"line {node.lineno}: {name}() runs code made from text")
     return imported, problems
@@ -1926,6 +1951,42 @@ class LinkTests(unittest.TestCase):
             with self.subTest(module=module):
                 self.assertIn(module, NETWORK_AND_PROCESS_MODULES)
 
+    def test_the_import_reader_sees_a_module_named_after_from_x_import(self) -> None:
+        """demo.run_demo imports socket and subprocess, so `from demo.run_demo import socket` on an
+        import line of the script brings in socket. The reader keeps every name after `import`,
+        every part of a dotted name, and the names an __import__ or import_module call asks for."""
+        caught = {
+            "from demo.run_demo import socket": "socket",
+            "from demo.run_demo import json, subprocess": "subprocess",
+            "from demo.run_demo import (\n    json,\n    socket as s,\n)": "socket",
+            "from demo import run_demo, ssl": "ssl",
+            "from . import socket": "socket", "from .run_demo import subprocess": "subprocess",
+            "from shield.controller import Controller, select": "select",
+            "def f():\n    from demo.run_demo import socket": "socket",
+            "from demo.socket import thing": "socket", "import demo.run_demo.socket as s": "socket",
+            "import shield.http as h": "http", "import json, demo.subprocess as sp": "subprocess",
+            "__import__('demo.run_demo', fromlist=['socket'])": "socket",
+            "__import__('demo.run_demo', globals(), locals(), ('json', 'subprocess'), 0)": "subprocess",
+            "__import__('demo.run_demo.socket')": "socket",
+            "import importlib\nimportlib.import_module('demo.run_demo.socket')": "socket",
+            "import importlib\nimportlib.import_module('.socket', 'demo')": "socket",
+            "import importlib\nimportlib.import_module('.client', package='http')": "http",
+        }  # fmt: skip
+        for source, module in caught.items():
+            with self.subTest(source=source):
+                imported, problems = imported_names(source)
+                self.assertIn(module, imported & NETWORK_AND_PROCESS_MODULES)
+                self.assertEqual(problems, [])
+        # Names the reader cannot see are problems, so they fail the script's test too.
+        for source in ("from demo.run_demo import *", "names = ['socket']\n__import__('demo.run_demo', fromlist=names)",
+                       "import importlib\nimportlib.import_module('.socket', package=where)"):  # fmt: skip
+            with self.subTest(source=source):
+                self.assertNotEqual(imported_names(source)[1], [])
+        # The script's own import lines are read the same way: the module it names after
+        # `from demo import` is seen, so a network module named there would be seen too.
+        imported, _problems = imported_names((ROOT / "demo" / "results_page.py").read_text(encoding="utf-8"))
+        self.assertLessEqual({"run_demo", "VERSION_LINE", "report", "Controller", "WitnessConfig"}, imported)
+
     def test_the_committed_results_page_says_it_is_published_with_the_repository(self) -> None:
         """The page in git, not only a freshly built one, says what the owner decided on
         22 November 2026. A missing page fails; nothing is skipped."""
@@ -1938,6 +1999,46 @@ class LinkTests(unittest.TestCase):
         self.assertNotIn("not published", plain)
         self.assertNotIn("unpublished", plain)
         self.assertEqual(plain.count("it is published with the repository."), 1)
+
+    def test_the_decision_record_holds_the_yes_of_22_november_and_the_documents_agree(self) -> None:
+        """Publication is the owner's decision (D8, D53, roadmap step 10). His yes of 22 November
+        2026 is recorded in dated notes under D8 and D53 and in the roadmap. Every line of the
+        README, the roadmap and the design and plan that says whether the results page is
+        published says it is published with the repository on that yes, and none says it is not."""
+        decisions = (ROOT / "docs" / "decisions.md").read_text(encoding="utf-8")
+
+        def decision(number: int) -> str:
+            found = re.search(rf"^## D{number}\. .*?(?=^## D\d+\. |\Z)", decisions, re.S | re.M)
+            assert found, f"decision D{number} is missing"
+            return " ".join(found.group(0).split())
+
+        d8 = decision(8)
+        self.assertIn("**Decided by:** Kaiser Mace.", d8)
+        self.assertIn("Nothing is published or goes live without Kaiser Mace's explicit yes.", d8)
+        self.assertIn("Kaiser Mace said yes on 22 November 2026 to the results page, `docs/results.html`, "
+                      "being published with the repository", d8)  # fmt: skip
+        d53 = decision(53)
+        self.assertIn("**Decided by:** Kaiser Mace.", d53)
+        self.assertIn("On 22 November 2026 Kaiser Mace said yes to the page being published with the "
+                      "repository (D8).", d53)  # fmt: skip
+        roadmap = (ROOT / "docs" / "roadmap.md").read_text(encoding="utf-8")
+        steps = [line for line in roadmap.splitlines() if line.startswith("| Step 10.")]
+        self.assertEqual(len(steps), 1, "the roadmap has no one row for step 10")
+        self.assertIn("It is published only on Kaiser Mace's explicit yes.", steps[0])
+        self.assertIn("Kaiser Mace said yes on 22 November 2026 to it being published with the repository.", steps[0])
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("the results page is published with the repository (the author's yes of 22 November 2026; "
+                      "notes under D8 and D53)", changelog)  # fmt: skip
+        for name, at_least in (("README.md", 3), ("docs/roadmap.md", 1), ("docs/design-and-plan.md", 1)):
+            lines = [line for line in (ROOT / name).read_text(encoding="utf-8").splitlines()
+                     if re.search(r"results page|results\.html|results_page", line, re.I)
+                     and re.search(r"publish", line, re.I)]  # fmt: skip
+            with self.subTest(document=name):
+                self.assertGreaterEqual(len(lines), at_least)
+                for line in lines:
+                    self.assertRegex(line, r"(?i)published with (the|this) repository")
+                    self.assertIn("22 November 2026", line)
+                    self.assertNotRegex(line, r"(?i)\bnot (yet )?(be )?published|unpublished|waits? for")
 
 
 class GitignoreKeysTests(unittest.TestCase):
@@ -2127,19 +2228,22 @@ class WatchedBuildTests(PageTestCase):
     """SHD-268: the page is built in a child Python that Python's own audit hooks watch, so a
     socket, a name lookup, a process or a second file is seen however the call is written."""
 
-    def run_watched(self, extra: str = "") -> tuple[list[dict[str, Any]], Path]:
+    def run_watched(self, extra: str = "", args: list[str] | None = None,
+                    out_path: Path | None = None) -> tuple[list[dict[str, Any]], Path]:  # fmt: skip
         """Build the page for RUN in a watched child. Returns what the child recorded and the
-        empty folder it ran in."""
+        empty folder it ran in. `args` replaces the command line; `out_path` is the one file the
+        child may write (self.out unless given)."""
         holder = tempfile.TemporaryDirectory()
         self.addCleanup(holder.cleanup)
         log, cwd = Path(holder.name) / "log.jsonl", Path(holder.name) / "cwd"
         log.write_text("", encoding="utf-8")
         cwd.mkdir()
-        out = os.path.abspath(self.out)
+        out = os.path.abspath(self.out if out_path is None else out_path)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "PYTHONDONTWRITEBYTECODE": "1",
                "SHIELD_TEST_EXTRA": extra}  # fmt: skip
-        command = [sys.executable, "-I", "-B", "-c", WATCHED_BUILD, str(ROOT), str(log), out,
-                   "--run-id", RUN, "--reports-dir", str(self.reports), "--out", out]  # fmt: skip
+        if args is None:
+            args = ["--run-id", RUN, "--reports-dir", str(self.reports), "--out", out]
+        command = [sys.executable, "-I", "-B", "-c", WATCHED_BUILD, str(ROOT), str(log), out, *args]
         subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=120, check=False)
         records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line]
         return records, cwd
@@ -2207,6 +2311,185 @@ class WatchedBuildTests(PageTestCase):
                 written = {r["detail"] for r in records if r["kind"] == "write"}
                 self.assertNotEqual(written - {os.path.abspath(self.out)}, set())
                 self.assertFalse(other.exists())
+
+    # The tests above watch a build with every results file there and well formed. The three
+    # below watch the build again on every other path the script can take: each way a results
+    # file can be missing, unreadable or refused, each way the files can disagree, and each way
+    # the command line or the output can be refused.
+
+    def fresh_run(self, over: dict[str, Any] | None = None,
+                  mutate: Callable[[dict[str, Any]], None] | None = None) -> None:  # fmt: skip
+        """A reports folder and an output page of its own, with every file of one good run
+        (changed as asked), so each path of the build starts clean."""
+        self.reports = Path(tempfile.mkdtemp(dir=self.folder))
+        self.out = self.folder / f"{self.reports.name}.html"
+        self.make(over, mutate)
+
+    def assert_clean_build(self, records: list[dict[str, Any]], cwd: Path, code: int | None,
+                           out_path: Path | None = None, written: bool = True) -> None:  # fmt: skip
+        """No socket, no name lookup, no process; the build ended with `code`; the only file
+        opened for writing was the one output page (or none); nothing was left where it ran."""
+        self.assertEqual([r for r in records if r["kind"] == "banned"], [])
+        self.assertEqual([r["detail"] for r in records if r["kind"] == "done"], [code])
+        out = os.path.abspath(self.out if out_path is None else out_path)
+        self.assertEqual({r["detail"] for r in records if r["kind"] == "write"}, {out} if written else set())
+        self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_a_watched_build_with_a_results_file_missing_empty_unreadable_or_not_json_is_clean(self) -> None:
+        """Each results file in turn, and then all of them at once, is made missing, empty,
+        unreadable or not JSON. The page still says why, and the build starts no process and
+        opens no socket on any of those paths."""
+        spoil: dict[str, Callable[[Path], Any]] = {
+            "is missing": lambda path: path.unlink(),
+            "is empty": lambda path: path.write_bytes(b""),
+            "is not valid JSON": lambda path: path.write_text("{not json", encoding="utf-8"),
+            "could not be read (PermissionError)": lambda path: path.chmod(0),
+        }
+        keys = [*rp.POINT_KEYS, *rp.OBSERVATION_KEYS]
+        for problem, change in spoil.items():
+            for chosen in [*([key] for key in keys), keys]:
+                with self.subTest(problem=problem, files=chosen):
+                    if problem.startswith("could not be read") and os.geteuid() == 0:
+                        self.skipTest("root can read a file whatever its mode")
+                    self.fresh_run()
+                    paths = [self.reports / f"demo-{RUN}-{key}.json" for key in chosen]
+                    try:
+                        for path in paths:
+                            change(path)
+                        records, cwd = self.run_watched()
+                    finally:
+                        for path in paths:
+                            if path.exists():
+                                path.chmod(0o644)
+                    self.assert_clean_build(records, cwd, 1 if set(chosen) & set(rp.POINT_KEYS) else 0)
+                    self.assertIn(problem, self.out.read_text(encoding="utf-8"))
+
+    def test_a_watched_build_is_clean_on_every_other_path_through_the_results_files(self) -> None:
+        """Every other way the script can refuse a file, find the files disagree, or judge a
+        point not met or not judged at all."""
+        files, another_run = make_files(), make_files("ffffff")
+
+        def on_disk(make: Callable[[Path], Any]) -> Callable[[Path], Any]:
+            def change(reports: Path) -> None:
+                path = reports / f"demo-{RUN}-sealed.json"
+                path.unlink()
+                make(path)
+            return change
+
+        def unsearchable(reports: Path) -> None:
+            if os.geteuid() == 0:
+                self.skipTest("root can look in a folder whatever its mode")
+            reports.chmod(0o600)
+
+        too_large = '{"schema_version": 1, "padding": "' + "x" * (8 * 1024 * 1024) + '"}'
+        judged = "from demo import results_page as r\ndef fail(source):\n    raise RuntimeError('a test fault')\n"
+        # name: (over, mutate, change on disk, code run in the child first, exit code, what the page says)
+        cases: dict[str, tuple[Any, Any, Any, str, int, str | None]] = {
+            "a symbolic link": (None, None, on_disk(lambda path: path.symlink_to(path.with_name("elsewhere.json"))),
+                                "", 1, "is a symbolic link, so it is not read"),
+            "a folder": (None, None, on_disk(lambda path: path.mkdir()), "", 1, "is not an ordinary file"),
+            "a named pipe": (None, None, on_disk(os.mkfifo), "", 1, "is not an ordinary file"),
+            "the reports folder cannot be searched": (None, None, unsearchable, "", 1,
+                                                      "could not be looked at (PermissionError)"),
+            "too large": ({"sealed": too_large}, None, None, "", 1, "is too large to be a results file"),
+            "not a results object": ({"sealed": "[]"}, None, None, "", 1, "is not a results file"),
+            "a repeated key": ({"sealed": '{"schema_version": 1, "schema_version": 1}'}, None, None, "", 1,
+                               "has a repeated key in one of its objects"),
+            "an older results format": (None, lambda f: f["sealed"].update(schema_version=0), None, "", 1,
+                                        "is not in the results format this page reads"),
+            "a tool version in a form it does not read": (None, lambda f: f["sealed"].update(tool_version=5), None,
+                                                          "", 1, "records its tool version in a form"),
+            "a watch file as a case": ({"sealed": files["midrun"]}, None, None, "", 1,
+                                       "is a watch results file, not a case"),
+            "a case file as the watch": ({"midrun": files["sealed"]}, None, None, "", 1,
+                                         "is not a watch results file"),
+            "another run's file": ({"sealed": another_run["sealed"]}, None, None, "", 1,
+                                   "does not belong to demonstration run"),
+            "a kill switch that names another container": (
+                None, lambda f: f["midrun"]["kill"].update(container=container_name("midrun", "ffffff")), None,
+                "", 1, "the kill switch names another container"),
+            "another Witness": (None, MixedRunTests.another_instance("sealed"), None, "", 1,
+                                "does not name the same Witness"),
+            "an observation with another Witness": (None, MixedRunTests.another_instance("socket"), None, "", 0,
+                                                    "does not name the same Witness"),
+            "no one Witness": (None, lambda f: f["sealed"].update(witness_health_after=None), None, "", 1,
+                               "does not record one Witness"),
+            "only observations, which disagree": ({"sealed": None, "open": None, "midrun": None},
+                                                  MixedRunTests.another_instance("socket"), None, "", 1,
+                                                  "does not name the same Witness"),
+            "another tool version": (None, versioned(sealed="0.2.0"), None, "", 1,
+                                     "does not record the same tool version"),
+            "an observation with another tool version": (None, versioned(socket="0.2.0"), None, "", 0,
+                                                         "does not record the same tool version"),
+            "both proxy files name one proxy": ({"proxy-open": files["proxy-allow"]}, None, None, "", 0,
+                                                "names the same proxy"),
+            "a sealed check that leaks": (None, lambda f: set_check(f["sealed"], 0, verdict=LEAK), None, "", 1, None),
+            "checks that are not a list": (None, lambda f: f["sealed"].update(checks="x"), None, "", 1, None),
+            "checks that are not checks": (None, lambda f: f["open"].update(checks=[1]), None, "", 1, None),
+            "a timeline that is not a list": (None, lambda f: f["midrun"].update(timeline="x"), None, "", 1, None),
+            "a kill section that is not an object": (None, lambda f: f["midrun"].update(kill="x"), None, "", 1, None),
+            "point 1 cannot be judged": (None, None, None, judged + "r.sealed_point = fail", 1,
+                                         "It could not be judged (RuntimeError)."),
+            "point 2 cannot be judged": (None, None, None, judged + "r.open_point = fail", 1,
+                                         "It could not be judged (RuntimeError)."),
+            "point 3 cannot be judged": (None, None, None, judged + "r.midrun_point = fail", 1,
+                                         "It could not be judged (RuntimeError)."),
+        }  # fmt: skip
+        for name, (over, mutate, change, extra, code, says) in cases.items():
+            with self.subTest(name):
+                self.fresh_run(over, mutate)
+                try:
+                    if change is not None:
+                        change(self.reports)
+                    records, cwd = self.run_watched(extra)
+                finally:
+                    self.reports.chmod(0o755)
+                self.assert_clean_build(records, cwd, code)
+                page = self.out.read_text(encoding="utf-8")
+                self.assertIn(says or "<!doctype html>", page)
+                self.assertFalse((self.reports / "elsewhere.json").exists())
+
+    def test_a_watched_build_is_clean_on_every_path_of_the_command_line_and_the_output(self) -> None:
+        """Every way the run id, the options or the output can be refused, and a reports folder
+        that is not there."""
+        self.make()
+        good, out = ["--run-id", RUN, "--reports-dir", str(self.reports)], str(self.out)
+        link, target = self.folder / "link.html", self.folder / "target.html"
+        link.symlink_to(target)
+        a_folder, pipe = self.folder / "a-folder.html", self.folder / "pipe.html"
+        a_folder.mkdir()
+        os.mkfifo(pipe)
+        nowhere = self.folder / "no-such-folder" / "page.html"
+        # name: (command line, the one file it may write, exit code (None when it exits by
+        # SystemExit, as --help does), whether it opens that file for writing)
+        cases: dict[str, tuple[list[str], Path | None, int | None, bool]] = {
+            "a run id that is refused": (["--run-id", "ABC123", "--reports-dir", str(self.reports), "--out", out],
+                                         None, 2, False),
+            "a run id with a path in it": (["--run-id", "../ab12", "--out", out], None, 2, False),
+            "no run id": (["--reports-dir", str(self.reports), "--out", out], None, 2, False),
+            "an option it does not know": ([*good, "--out", out, "--publish"], None, 2, False),
+            "an option with no value": ([*good, "--out"], None, 2, False),
+            "--version": (["--version"], None, None, False),
+            "--help": (["--help"], None, None, False),
+            "the output is a symbolic link": ([*good, "--out", str(link)], link, 2, False),
+            "the output is a folder": ([*good, "--out", str(a_folder)], a_folder, 2, True),
+            "the output is a named pipe": ([*good, "--out", str(pipe)], pipe, 2, True),
+            "the output's folder is missing": ([*good, "--out", str(nowhere)], nowhere, 2, True),
+            "the reports folder is missing": (["--run-id", RUN, "--reports-dir", str(self.folder / "none"),
+                                               "--out", out], None, 1, True),
+            "the default reports folder, not there": (["--run-id", RUN, "--out", out], None, 1, True),
+            "a run with no files": (["--run-id", "ffffff", "--reports-dir", str(self.reports), "--out", out],
+                                    None, 1, True),
+        }  # fmt: skip
+        for name, (args, out_path, code, written) in cases.items():
+            with self.subTest(name):
+                if self.out.exists():
+                    self.out.unlink()
+                records, cwd = self.run_watched(args=args, out_path=out_path)
+                self.assert_clean_build(records, cwd, code, out_path, written)
+                self.assertFalse(target.exists() or nowhere.parent.exists())
+                self.assertTrue(a_folder.is_dir() and not any(a_folder.iterdir()))
+                self.assertEqual(self.out.exists(), out_path is None and written)
 
 
 # ---------------------------------------------------------------------------

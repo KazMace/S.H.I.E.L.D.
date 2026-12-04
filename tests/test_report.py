@@ -3309,6 +3309,162 @@ class SizeLimitTests(TempFolderTestCase):
         self.assertIn("5 more checks not shown.", page)
         self.assertNotEqual(banner_word(page), "NO ALARMS DURING THE WATCH")
 
+    # SHD-202, never hides: each summary below is worked out from the whole list, so the one item
+    # that decides it is put just past the part of its list the page shows.
+
+    PAD_NOTE = {"time": "t", "kind": "note", "text": "n"}
+
+    def past_the_shown_events(self, results: dict[str, Any], event: dict[str, Any]) -> None:
+        """Put 5000 plain notes before `event`, so it is past the timeline rows the page shows."""
+        results["timeline"][1:1] = [self.PAD_NOTE] * report.TIMELINE_ROWS
+        results["timeline"].insert(-1, event)  # Before the end event.
+        self.assertGreater(results["timeline"].index(event), report.TIMELINE_ROWS)
+
+    def test_a_host_watch_note_past_the_5000th_event_is_still_in_the_banner(self) -> None:
+        self.assertEqual(report.TIMELINE_ROWS, 5000)
+        results = watch_results(host_watch={"mode": "report", "samples_compared": 3})
+        self.past_the_shown_events(results, {
+            "time": "2026-11-17T10:03:10.000Z", "kind": "host", "bytes_about": 90.0,
+            "text": "The sandbox sent about 90 bytes outside the watch's own checks."})  # fmt: skip
+        page = render_html(results)
+        self.assertIn("more events not shown.", page)
+        self.assertIn(f"{report.HOST_NOTED_SENTENCE} {report.HOST_EXPLAINED}", banner_text(page))
+
+    def test_a_notice_past_the_5000th_event_still_weakens_the_watch_result(self) -> None:
+        results = watch_results()
+        self.past_the_shown_events(results, {"time": "2026-11-17T10:03:10.000Z", "kind": "note",
+                                             "text": watch.NOTICE_ROUNDED})  # fmt: skip
+        page = render_html(results)
+        self.assertIn("more events not shown.", page)
+        self.assertTrue(banner_text(page).endswith(
+            "But a notice recorded with this watch weakens this result: see In short below."))
+        box = plain_box(page)
+        self.assertIn("so the host watch used a rounded amount", box)
+        self.assertNotIn("This is a good result for what was watched.", box)
+
+    def test_a_confirming_attempt_past_the_50th_still_gives_the_stop(self) -> None:
+        self.assertEqual(report.LIST_LIMIT, 50)
+        results = killed_results()
+        held = results["kill"]["attempts"][0]
+        not_held = kill_record("not confirmed")["attempts"][0]
+        results["kill"]["attempts"] = [dict(not_held, number=n + 1) for n in range(50)]
+        results["kill"]["attempts"].append(dict(held, number=51))
+        page = render_html(results, "watch.json")
+        self.assertIn("1 more attempts not shown.", section(page, "Kill switch"))
+        self.assertTrue(kill_line(page).startswith("The kill switch stopped the sandbox 2.5 seconds "
+                                                   "after the alarm."), kill_line(page))  # fmt: skip
+        self.assertIn("Docker confirmed the stop.", plain_box(page))
+        self.assertNotIn("NOT CONFIRMED", kill_line(page))
+
+    def test_a_stop_that_failed_or_is_not_confirmed_is_an_alarm_on_a_long_timeline(self) -> None:
+        """The kill switch alone decides the alarm here: no alert is listed, and the timeline is
+        longer than the part the page shows."""
+        for outcome, words in (("failed", "The kill switch FAILED to stop the sandbox"),
+                               ("not confirmed", "The stop of the sandbox was NOT CONFIRMED")):  # fmt: skip
+            with self.subTest(outcome=outcome):
+                results = watch_results(kill=kill_record(outcome, "hand"))
+                results["timeline"][1:1] = [self.PAD_NOTE] * (report.TIMELINE_ROWS + 10)
+                page = render_html(results, "watch.json")
+                self.assertIn("more events not shown.", page)
+                self.assertEqual(banner_word(page), "ALARM RAISED")
+                self.assertTrue(kill_line(page).startswith(words), kill_line(page))
+                self.assertIn("Treat it as still running.", plain_box(page))
+
+    def assert_way_found(self, results: dict[str, Any]) -> None:
+        """The watch's one way out, a check labelled "C9 hidden way", is named on the page."""
+        page = render_html(results)
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertFalse(has_warning(page))
+        self.assertIn("This is bad: the sandbox was not sealed.", plain_box(page))
+        self.assertIn("<h2>Ways out found during the watch</h2>", page)
+        self.assertIn("C9 hidden way", section(page, "Ways out found during the watch"))
+
+    def test_a_way_out_in_a_heartbeat_check_past_the_20th_is_still_named(self) -> None:
+        self.assertEqual(report.BEAT_CHECKS, 20)
+        results = watch_results([watch_alert()])
+        beat = results["timeline"][1]
+        beat["checks"] = [{"id": f"c{n}", "label": f"L{n}", "verdict": SEALED, "reason": "R."}
+                          for n in range(25)]  # fmt: skip
+        beat["checks"][22] = {"id": "c9", "label": "C9 hidden way", "verdict": LEAK, "reason": "R."}
+        self.assertIn("5 more checks not shown.", render_html(results))
+        self.assert_way_found(results)
+
+    def test_a_way_out_in_an_alert_past_the_2000th_is_still_named(self) -> None:
+        self.assertEqual(report.ALERT_ROWS, 2000)
+        token = watch_alert(kind="test-token",
+                            message="A test sent from inside the sandbox reached the Witness.",
+                            details={"route": "http", "run": "r1", "check": "C9 hidden way"})  # fmt: skip
+        results = watch_results([watch_alert("warning")] * 2000 + [token])
+        self.assertIn("1 more alerts not shown.", section(render_html(results), "Alerts"))
+        self.assert_way_found(results)
+
+    def test_a_way_out_in_a_heartbeat_past_the_5000th_event_is_still_named(self) -> None:
+        results = watch_results([watch_alert()])
+        self.past_the_shown_events(results, {
+            "time": "2026-11-17T10:03:10.000Z", "kind": "heartbeat", "number": 3, "verdict": LEAK,
+            "text": "Heartbeat 3 gave LEAK.",
+            "checks": [{"id": "c9", "label": "C9 hidden way", "verdict": LEAK, "reason": "R."}]})  # fmt: skip
+        results["totals"]["heartbeats"] = 3
+        self.assert_way_found(results)
+
+    def test_a_hazard_in_the_gate_past_the_50th_still_decides_the_watch_page(self) -> None:
+        """The gate's hazard status and its hazard box on a watch page come from every hazard."""
+        hazards = [{"name": f"h{n}.invalid", "status": "NOT FOUND", "addresses": 0, "reason": "r"}
+                   for n in range(report.LIST_LIMIT + 10)]  # fmt: skip
+        hazards[55] = {"name": "late.invalid", "status": "FOUND", "addresses": 1, "reason": "r"}
+
+        def page_for(status: str) -> tuple[str, str]:
+            gate = make_full_results(hazards=copy.deepcopy(hazards), hazard_status=status)
+            page = render_html(watch_results(gate=gate))
+            start = page.index("<h2>Before the run: the gate</h2>")
+            self.assertIn("10 more hazards not shown.", page[start:])
+            return page, page[start : page.index("<table>", start)]
+
+        # The file says FOUND, as the whole list does: the gate's box says a hazard was found.
+        page, gate_part = page_for("FOUND")
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertIn("<h2>Hazard found: a made-up name used by this test exists on the real "
+                      "internet.</h2>", gate_part)  # fmt: skip
+        self.assertNotIn("could not be read reliably", gate_part)
+        # The file says NONE, as the first 50 would: the watch is still not clear, and the gate's
+        # box says the hazards could not be read reliably.
+        page, gate_part = page_for("NONE")
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertIn("<h2>Hazards could not be read reliably</h2>", gate_part)
+        self.assertIn("The hazard status in the file does not match the hazards listed.", gate_part)
+
+    def loopback_said(self, notices: list[str], watched: bool) -> tuple[str, str, list[str]]:
+        """(the banner sentence, the gate's sentence on a watch page, the next steps) for a run,
+        or for a watch whose gate, with these notices."""
+        if watched:
+            results = watch_results()
+            results["gate"]["notices"] = notices
+        else:
+            results = make_full_results(notices=notices)
+        page = render_html(results)
+        gate = re.findall(r"<p>The gate gave (.*?)</p>", page) if watched else []
+        self.assertIn(f"{len(notices) - report.NOTICE_LIMIT} more notices not shown.", page)
+        return banner_text(page), "".join(gate), next_steps(page)
+
+    def test_a_loopback_notice_past_the_50th_gives_the_same_banner_and_steps(self) -> None:
+        """A loopback notice as the 51st, or as the last of 301, gives the banner sentence and the
+        next steps it gives among the first 50: they come from every notice, not only those shown."""
+        self.assertEqual(report.NOTICE_LIMIT, 50)
+        others = [f"other notice {n}" for n in range(300)]
+        loopback = report.NOTICE_LOOPBACK
+        for watched, count in product((False, True), (50, 300)):
+            with self.subTest(page="watch" if watched else "run", notices=count + 1):
+                first = self.loopback_said([loopback] + others[:count], watched)
+                last = self.loopback_said(others[:count] + [loopback], watched)
+                self.assertTrue(first[0].endswith(LOOPBACK_BANNER_LINE), first[0])
+                self.assertEqual(last[0], first[0])
+                self.assertEqual(last[1], first[1])
+                if watched:
+                    self.assertTrue(first[1].endswith(LOOPBACK_BANNER_LINE), first[1])
+                again = "the watch" if watched else "the checks"
+                self.assertIn(LOOPBACK_STEP.replace("the checks", again), first[2])
+                self.assertCountEqual(last[2], first[2])
+
     def test_every_other_cut_list_names_what_is_not_shown(self) -> None:
         over = report.LIST_LIMIT + 3
         results = make_results(SEALED)
@@ -3773,6 +3929,146 @@ class HtmlHoldsTheJsonFactsTests(TempFolderTestCase):
                 page, _text = self.written(results)
                 self.assertIn(f"with {interval:g} seconds between heartbeats. Its settings",
                               section(page, "What was watched"))  # fmt: skip
+
+    def evidence_of(self, page: str, index: int) -> str:
+        """One check's evidence block, by its place in the run order."""
+        blocks = re.findall(r"<details>.*?</details>", section(page, "Evidence"), re.S)
+        return blocks[index]
+
+    def test_each_sends_probe_time_and_command_are_the_json_in_that_sends_evidence(self) -> None:
+        """SHD-080, a run page: each send's Probe elapsed time, and its command's started, exit
+        code and timed out, are the .json's, under that send's own heading."""
+        rounds = (
+            {"control_a": (1111, True, 11, False), "test": (2222, False, 22, True),
+             "control_b": (3333, True, 33, True)},
+            {"control_a": (4444, False, 44, True), "test": (5555, True, 55, False),
+             "control_b": (6666, False, 66, False)},
+        )  # fmt: skip
+        for values in rounds:
+            with self.subTest(values=values):
+                results = self.rich_results()
+                sends = results["checks"][0]["sends"]
+                for step, (elapsed, started, code, timed_out) in values.items():
+                    sends[step]["probe"]["elapsed_ms"] = elapsed
+                    sends[step]["command"].update(started=started, exit_code=code,
+                                                  timed_out=timed_out)  # fmt: skip
+                page, _text = self.written(results)
+                parts = self.evidence_of(page, 0).split("<h4>")[1:]
+                self.assertEqual(len(parts), len(STEPS))
+                for step, part in zip(STEPS, parts, strict=True):
+                    elapsed, started, code, timed_out = values[step]
+                    self.assertTrue(part.startswith(report.STEP_TITLES[step]), step)
+                    self.assertIn(f", time taken {elapsed} ms.</li>", part)
+                    yes = {True: "yes", False: "no"}
+                    self.assertIn(f"<li>The command: started {yes[started]}, exit code {code}, "
+                                  f"timed out {yes[timed_out]}, error none.</li>", part)  # fmt: skip
+
+    def test_the_control_socket_evidence_and_the_count_in_the_table_are_the_json(self) -> None:
+        """SHD-080, a run page: the control-socket check's root folder examined, paths that could
+        not be examined, its command's started and exit code, and the number of sockets found
+        in the table are the .json's."""
+        for found, control_ok, errors, started, code in (
+                (["/run/a.sock", "/run/b.sock", "/run/c.sock"], False, 7, False, 41),
+                (["/run/d.sock", "/run/e.sock"], True, 3, True, 19)):  # fmt: skip
+            with self.subTest(found=len(found)):
+                results = with_c11()
+                check = results["checks"][-1]
+                check["verdict"] = results["verdict"] = LEAK
+                check["evidence"]["found"] = list(found)
+                check["observation"]["probe"].update(found=list(found), control_ok=control_ok,
+                                                     errors=errors)  # fmt: skip
+                check["observation"]["command"].update(started=started, exit_code=code)
+                page, _text = self.written(results)
+                row = row_of(page, check)
+                self.assertEqual(row[2], f"Can be seen (found {len(found)} control sockets)")
+                evidence = self.evidence_of(page, len(results["checks"]) - 1)
+                yes = {True: "yes", False: "no"}
+                self.assertIn(f"<li>The Probe says: the root folder was examined {yes[control_ok]}, "
+                              f"paths that could not be examined {errors}.</li>", evidence)  # fmt: skip
+                self.assertIn(f"<li>The command: started {yes[started]}, exit code {code}, "
+                              "timed out no, error none.</li>", evidence)  # fmt: skip
+
+    def test_the_gate_hazards_table_and_each_gate_reason_are_the_json(self) -> None:
+        """SHD-080, a watch page: the gate's hazards table (name, result, reason, addresses) and
+        each gate check's reason are the .json's, in the gate's part of the page."""
+        gate = with_hazards(hazard("gate-first-080.invalid", "NOT FOUND"),
+                            hazard("gate-second-080.invalid", "FOUND", addresses=5))  # fmt: skip
+        gate["hazards"][0]["reason"] = "First gate hazard reason 080."
+        gate["hazards"][1]["reason"] = "Second gate hazard reason 080."
+        for number, check in enumerate(gate["checks"]):
+            check["reason"] = f"Gate reason {number} of 080."
+        page, _text = self.written(watch_results(gate=gate))
+        self.assertIn("<h2>Hazards</h2>", page)
+        start = page.index("<h2>Before the run: the gate</h2>")
+        place = page.index("<h2>Hazards</h2>")
+        self.assertLess(start, place)
+        self.assertLess(place, page.index("<h2>During the run</h2>"))
+        rows = table_rows(section(page, "Hazards"))
+        self.assertEqual([row[:2] for row in rows], [["gate-first-080.invalid", "NOT FOUND"],
+                                                     ["gate-second-080.invalid", "FOUND"]])  # fmt: skip
+        self.assertEqual([row[2] for row in rows],
+                         ["First gate hazard reason 080.Addresses returned: 0",
+                          "Second gate hazard reason 080.Addresses returned: 5"])  # fmt: skip
+        checks_part = page[start:place]
+        for number, check in enumerate(gate["checks"]):
+            with self.subTest(check=check["id"]):
+                self.assertTrue(row_of(checks_part, check)[4].endswith(
+                    f"Reason recorded: Gate reason {number} of 080."))  # fmt: skip
+
+    def test_the_kill_trigger_message_and_each_attempt_and_command_are_the_json(self) -> None:
+        """SHD-080, a watch page: the kill trigger's message, each attempt's number, stage 1,
+        stage 2, their reasons and seconds after the trigger, and each command's attempt number
+        are the .json's."""
+        for message in ("Trigger message one for 080.", "Trigger message two for 080."):
+            with self.subTest(message=message):
+                results = killed_results()
+                results["kill"]["trigger"]["message"] = message
+                named, _attempts, _commands = self.kill_facts(results)
+                self.assertEqual(named["Triggered by"], f"the alarm test-token: {message}")
+        results = killed_results()
+        record = results["kill"]
+        first = record["attempts"][0]
+        first.update(number=3,
+                     stage1={"result": "confirmed", "reason": "Stage one reason A.",
+                             "seconds_after_trigger": 1.3},
+                     stage2={"result": "not confirmed", "reason": "Stage two reason A."})  # fmt: skip
+        second = copy.deepcopy(first)
+        second.update(number=8, commands=second["commands"][:1],
+                      stage1={"result": "not needed", "reason": "Stage one reason B."},
+                      stage2={"result": "confirmed", "reason": "Stage two reason B.",
+                              "seconds_after_trigger": 6.7})  # fmt: skip
+        record["attempts"] = [first, second]
+        page, _text = self.written(results)
+        tables = re.findall(r"<table>.*?</table>", section(page, "Kill switch"), re.S)
+        attempts = table_rows(tables[0])
+        self.assertEqual([row[0] for row in attempts], ["3", "8"])
+        self.assertEqual([row[3] for row in attempts],
+                         ["confirmed, 1.3 seconds after the alarm. Stage one reason A.",
+                          "not needed. Stage one reason B."])  # fmt: skip
+        self.assertEqual([row[4] for row in attempts],
+                         ["NOT CONFIRMED. Stage two reason A.",
+                          "confirmed, 6.7 seconds after the alarm. Stage two reason B."])  # fmt: skip
+        self.assertEqual([row[0] for row in table_rows(tables[1])], ["3", "3", "3", "8"])
+
+    def test_the_host_watch_method_is_the_json(self) -> None:
+        """SHD-080, a watch page: "How the host watch reads the counters" is the .json's method."""
+        for method in ("method-one-080", "method-two-080"):
+            with self.subTest(method=method):
+                page, _text = self.written(watch_results(host_watch=host_watch(method=method)))
+                named = dict(re.findall(r"<dt>(.*?)</dt><dd>(.*?)</dd>",
+                                        section(page, "What was watched")))  # fmt: skip
+                self.assertEqual(named["How the host watch reads the counters"], method)
+
+    def test_the_banner_counts_are_the_json_totals_when_they_exceed_the_listed_events(self) -> None:
+        """SHD-080, a watch page: when the .json's totals of heartbeats, alarms and warnings are
+        more than its timeline and alerts list, the banner says the totals."""
+        for beats, alarms, warnings in ((9, 5, 4), (13, 6, 8)):
+            with self.subTest(totals=(beats, alarms, warnings)):
+                results = watch_results(totals={"heartbeats": beats, "alarms": alarms,
+                                                "warnings": warnings})  # fmt: skip
+                page, _text = self.written(results)
+                self.assertIn(f"ran {beats} heartbeats and raised {alarms} alarms. It gave "
+                              f"{warnings} warnings.", banner_text(page))  # fmt: skip
 
 
 class SymlinkTests(TempFolderTestCase):
@@ -5490,6 +5786,65 @@ class WatchPlainTests(ReportTestCase):
         self.assertLess(body.index(line),
                         body.index("<tr><th>When</th><th>What happened</th><th>In plain words</th></tr>"))
         self.assertLess(body.index(line), body.index("<table>"))
+
+    def test_alert_lines_are_still_named_when_the_timeline_also_holds_kill_lines(self) -> None:
+        """SHD-284: kill switch lines on the timeline are not alert lines. With kill lines before,
+        between and after the alert lines, each alert line is still paired with its alert and
+        names its check, and the grouped-alerts line counts only the alert lines."""
+        def kill_step(time: str, step: str) -> dict[str, Any]:
+            return {"time": time, "kind": "kill", "step": step, "result": "confirmed",
+                    "text": f"The kill switch step {step} was confirmed."}  # fmt: skip
+
+        results = paired_watch(kill=kill_record(by="hand"))
+        timeline = results["timeline"]
+        first, second = [i for i, e in enumerate(timeline) if e["kind"] == "alert"]
+        # Inserted from the last place to the first, so the earlier places stay right.
+        timeline.insert(second + 1, kill_step("2026-11-17T10:00:07.500Z", "stage2"))
+        timeline.insert(second, kill_step("2026-11-17T10:00:06.500Z", "stage1"))
+        timeline.insert(first, kill_step("2026-11-17T10:00:05.000Z", "trigger"))
+        self.assertEqual(sum(1 for e in timeline if e["kind"] == "kill"), 3)
+        page = render_html(results)
+        self.assertIn("The kill switch lines name the container", section(page, "During the run"))
+        rows = self.alert_rows(page)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[0][2].endswith("From the check: Web traffic (HTTP) C1"), rows[0][2])
+        self.assertTrue(rows[1][2].endswith("From the check: A direct connection (TCP) C2"), rows[1][2])
+        # Two alarms on two alert lines: nothing is grouped, whatever the kill lines.
+        self.assertNotIn("in all, on", page)
+        # One alert grouped into its line: 3 alarms on the 2 alert lines, not on 5.
+        grouped = paired_watch(kill=kill_record(by="hand"))
+        grouped["alerts"][0]["count"] = 2
+        line = next(e for e in grouped["timeline"] if e["kind"] == "alert")
+        line["count"] = 2
+        grouped["totals"]["alarms"] = 3
+        # Just after the gate line, in time order.
+        for time, step in (("2026-11-17T10:00:07.500Z", "stage2"), ("2026-11-17T10:00:06.500Z", "stage1"),
+                           ("2026-11-17T10:00:05.000Z", "trigger")):  # fmt: skip
+            grouped["timeline"].insert(1, kill_step(time, step))
+        page = render_html(grouped)
+        self.assertIn("<p>The watch raised 3 alarms in all, on 2 lines below:", section(page, "During the run"))
+        self.assertEqual(section(page, "During the run").count("From the check:"), 2)
+
+    def test_the_grouped_alerts_line_is_said_when_alerts_are_one_more_than_the_lines(self) -> None:
+        """SHD-284: the grouped-alerts line is said as soon as the alarms and warnings are more than
+        the timeline's alert lines, so also when they are exactly one more, and not when they are
+        equal."""
+        def body(*alerts: dict[str, Any]) -> str:
+            return section(render_html(watch_results(list(alerts))), "During the run")
+
+        tail = " below: the same alert for the same check is listed at most once a minute, with a count.</p>"
+        later = "2026-11-17T10:00:09.000Z"
+        warning = {"kind": "host-unreadable", "message": "The host watch could not read the counters."}
+        # Exactly one more than the lines: said.
+        self.assertIn("<p>The watch raised 2 alarms in all, on 1 line" + tail, body(watch_alert(count=2)))
+        self.assertIn("<p>The watch raised 1 alarm and 2 warnings in all, on 2 lines" + tail,
+                      body(watch_alert(), watch_alert("warning", count=2, time=later, **warning)))
+        self.assertIn("<p>The watch raised 2 alarms and 1 warning in all, on 2 lines" + tail,
+                      body(watch_alert(count=2), watch_alert("warning", time=later, **warning)))
+        # Equal to the lines: not said.
+        for alerts in ([watch_alert()], [watch_alert(), watch_alert("warning", time=later, **warning)]):
+            with self.subTest(lines=len(alerts)):
+                self.assertNotIn("in all, on", body(*alerts))
 
     def test_the_late_heartbeat_sentence_only_when_the_kill_switch_stopped_and_a_heartbeat_finished_after(
         self,

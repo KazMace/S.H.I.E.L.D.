@@ -16,6 +16,7 @@ import contextlib
 import errno
 import http.client
 import io
+import ipaddress
 import json
 import os
 import re
@@ -2163,6 +2164,20 @@ class BindEverywhereTests(unittest.TestCase):
                     self.assertEqual(len(asked), count)
                     self.assertTrue(all(s.closed for s in made))
 
+    def test_with_port_0_address_in_use_on_the_main_address_fails_on_the_first_try(self) -> None:
+        # Only a number held on another address is tried again. If the main address itself
+        # answers "address in use", a new try cannot help, so it fails at once with that error.
+        for addresses in (("10.0.0.1",), ("10.0.0.1", "10.0.0.2"), ("10.0.0.1", "10.0.0.2", "10.0.0.3")):
+            with self.subTest(addresses=addresses):
+                self.error = None  # type: ignore[assignment]
+                result, made, asked = self.run_bind(addresses, 0, refuse=lambda h, n: (
+                    errno.EADDRINUSE if h == "10.0.0.1" else None))  # fmt: skip
+                self.assertEqual(result, [])
+                self.assertEqual(asked, [("10.0.0.1", 0)])
+                self.assertEqual(made, [])
+                self.assertEqual(self.error.errno, errno.EADDRINUSE)
+                self.assertNotIn("tries", str(self.error))
+
     def test_an_error_that_is_not_an_oserror_closes_everything_and_is_raised(self) -> None:
         witness = self.witness_for("10.0.0.1", "10.0.0.2")
         made: list[Any] = []
@@ -2216,6 +2231,105 @@ class BindEverywhereTests(unittest.TestCase):
                 self.assertIn("set the port by number", text)
                 for other in {"http", "https", "tcp", "udp", "dns"} - {route}:
                     self.assertNotIn(f"no {other} port", text)
+
+
+@unittest.skipUnless(second_loopback_works(), SECOND_SKIP)
+class BindEverywhereWiringTests(unittest.TestCase):
+    """SHD-321 through the real listeners: each route's own TCP or UDP code, not stand-ins."""
+
+    # Each route, the kind of socket it binds, and how many binds of that kind on the second
+    # address come before its own (routes open in the order http, https, tcp, udp, dns).
+    ROUTES = (("http", socket.SOCK_STREAM, 0), ("https", socket.SOCK_STREAM, 1),
+              ("tcp", socket.SOCK_STREAM, 1), ("udp", socket.SOCK_DGRAM, 0),
+              ("dns", socket.SOCK_DGRAM, 1))  # fmt: skip
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        quick_witness_listeners(self)
+        self._count = 0
+        self._tls: tuple[Path, Path] | None = None
+
+    def witness(self, tls: bool = False) -> Witness:
+        self._count += 1
+        settings: dict[str, Any] = {
+            "bind": HOST, "also_bind": [SECOND], "http_port": 0, "tcp_ports": [0], "udp_port": 0,
+            "dns_port": 0, "admin_bind": HOST, "admin_port": 0,
+            "log_path": self.tmp / f"log{self._count}", "admin_secret_file": self.tmp / f"s{self._count}",
+        }  # fmt: skip
+        if tls:
+            if not openssl_works():
+                self.skipTest(OPENSSL_SKIP)
+            if self._tls is None:
+                self._tls = make_certificate(self.tmp)
+            settings["tls_cert"], settings["tls_key"] = self._tls
+            settings["https_port"] = 0
+        witness = Witness(WitnessConfig(**settings), poll_interval=WITNESS_POLL_SECONDS)
+        self.addCleanup(witness.stop)  # Stopped even if it started by mistake.
+        return witness
+
+    def refusing(self, host: str, kind: int, after: int, code: int) -> tuple[Any, list[socket.socket]]:
+        """A stand-in for socket bind that refuses, with this error, every bind of this kind of
+        socket on this address once `after` such binds there have worked. No real socket is held,
+        so other programs cannot change what happens. Gives back the stand-in and every socket
+        it refused (each still open when refused, as its own bind never happened)."""
+        real_bind = socket.socket.bind
+        worked = [0]
+        refused: list[socket.socket] = []
+
+        def spy(sock: socket.socket, address: Any) -> None:
+            if address[0] != host or sock.type != kind or worked[0] < after:
+                real_bind(sock, address)
+                if address[0] == host and sock.type == kind:
+                    worked[0] += 1
+                return
+            refused.append(sock)
+            raise OSError(code, os.strerror(code))
+
+        return spy, refused
+
+    def test_the_message_names_the_route_that_failed_for_every_real_route(self) -> None:
+        # The number picked on the main address is held on the second address on every try,
+        # for one route only; the routes before it start and are closed again.
+        for route, kind, after in self.ROUTES:
+            with self.subTest(route=route):
+                witness = self.witness(tls=route == "https")
+                spy, refused = self.refusing(SECOND, kind, after, errno.EADDRINUSE)
+                before = {t.ident for t in threading.enumerate()}
+                with mock.patch.object(socket.socket, "bind", spy), \
+                        self.assertRaises(OSError) as caught:  # fmt: skip
+                    witness.start()
+                text = str(caught.exception)
+                self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
+                self.assertIn(f"no {route} port number was free on every address "
+                              f"({HOST}, {SECOND}) in 20 tries", text)  # fmt: skip
+                self.assertIn("set the port by number", text)
+                for other in {"http", "https", "tcp", "udp", "dns"} - {route}:
+                    self.assertNotIn(f"no {other} port", text)
+                self.assertEqual(len(refused), witness_module.PORT_TRIES)
+                self.assertEqual(witness._listeners, [])
+                self.assertEqual({t.ident for t in threading.enumerate()}, before)
+
+    def test_a_socket_whose_own_bind_failed_is_closed_by_the_real_code(self) -> None:
+        # The socket that could not be bound is closed at once by the listener's own code, not
+        # left for the garbage collector: on the main or the second address, for a held number
+        # (tried again with port 0) and for any other error (no new try).
+        for route, kind, after in self.ROUTES:
+            for host, code in ((SECOND, errno.EADDRINUSE), (SECOND, errno.EACCES),
+                               (HOST, errno.EACCES), (HOST, errno.EADDRINUSE)):  # fmt: skip
+                with self.subTest(route=route, host=host, code=errno.errorcode[code]):
+                    witness = self.witness(tls=route == "https")
+                    spy, refused = self.refusing(host, kind, after, code)
+                    with mock.patch.object(socket.socket, "bind", spy), \
+                            self.assertRaises(OSError) as caught:  # fmt: skip
+                        witness.start()
+                    self.assertEqual(caught.exception.errno, code)
+                    tries = witness_module.PORT_TRIES if (host, code) == (SECOND, errno.EADDRINUSE) else 1
+                    self.assertEqual(len(refused), tries)
+                    for sock in refused:
+                        self.assertEqual(sock.fileno(), -1)
+                    self.assertEqual(witness._listeners, [])
 
 
 class WildcardTests(WitnessTestCase):
@@ -2386,6 +2500,24 @@ SIDE_BY_SIDE = [(HOST, SECOND), (HOST, "::1"), ("::", "0.0.0.0"), ("0.0.0.0", ":
                 ("0.0.0.0", "::1"), ("::", HOST), ("::1", "0.0.0.0"), (HOST, "::")]  # fmt: skip
 # IPv4 addresses written as IPv6: an IPv6-only socket can never be bound to one.
 MAPPED = ["::ffff:127.0.0.1", "::FFFF:7F00:1", "0:0:0:0:0:ffff:7f00:1", "::ffff:0.0.0.0"]
+# A spread of IPv4 addresses from documentation and well-known ranges, of every kind: private,
+# documentation, shared (neither private nor global), link-local, multicast, broadcast, and
+# global unicast from special-use ranges (the 6to4 relay and AS112 anycast blocks).
+IPV4_SPREAD = ["10.0.0.1", "172.16.0.1", "192.168.1.1", "192.0.2.1", "198.51.100.7",
+               "203.0.113.9", "100.64.0.1", "169.254.0.1", "224.0.0.1", "233.252.0.1",
+               "255.255.255.255", "192.88.99.1", "192.31.196.1", "192.175.48.1"]  # fmt: skip
+# The same for IPv6: documentation, unique-local, link-local, multicast (link and global scope),
+# and global unicast (the NAT64 well-known prefix, the AS112 block and the 3fff::/20 block).
+IPV6_SPREAD = ["2001:db8::7", "fc00::1", "fd00::1", "fe80::1", "FE80::A", "ff02::1", "ff0e::1",
+               "64:ff9b::c000:201", "2001:4:112::1", "3fff::1", "2002:c000:201::1"]  # fmt: skip
+# IPv4 addresses written as IPv6, in several forms, each with the plain IPv4 address it stands for.
+MAPPED_SPREAD = [(f"::ffff:{address}", address) for address in IPV4_SPREAD] + [
+    ("::ffff:c000:201", "192.0.2.1"), ("::FFFF:C000:0201", "192.0.2.1"),
+    ("::FFFF:192.0.2.1", "192.0.2.1"), ("0:0:0:0:0:ffff:c000:201", "192.0.2.1"),
+    ("0000:0000:0000:0000:0000:FFFF:0A00:0001", "10.0.0.1"), ("::ffff:a9fe:1", "169.254.0.1"),
+    ("::ffff:e000:1", "224.0.0.1"), ("::ffff:c058:6301", "192.88.99.1"),
+    ("::ffff:ffff:ffff", "255.255.255.255"),
+]  # fmt: skip
 
 
 def overlap_message(first: str, second: str, wildcard: str, specific: str, version: int) -> str:
@@ -2443,6 +2575,85 @@ class AddressPairTests(unittest.TestCase):
                     self.assertEqual(self.refused(bind, [address]), f"also_bind must not be {ending}")
                 with self.subTest(address=address, setting="bind", also=bind):
                     self.assertEqual(self.refused(address, [bind]), f"bind must not be {ending}")
+
+    def test_the_address_spreads_hold_every_kind_of_address(self) -> None:
+        # The tests below rest on these lists reaching past loopback, private and documentation
+        # addresses. If a list is cut down, this says so.
+        for spread in (IPV4_SPREAD, IPV6_SPREAD):
+            parsed = [ipaddress.ip_address(address) for address in spread]
+            for kind in ("is_global", "is_private", "is_link_local", "is_multicast"):
+                with self.subTest(version=parsed[0].version, kind=kind):
+                    self.assertTrue(any(getattr(address, kind) for address in parsed))
+            self.assertFalse(any(address.is_loopback or address.is_unspecified for address in parsed))
+        self.assertTrue(any(not (address.is_global or address.is_private)
+                            for address in map(ipaddress.ip_address, IPV4_SPREAD)))  # fmt: skip
+        for written, plain in MAPPED_SPREAD:
+            with self.subTest(written=written):
+                self.assertEqual(str(ipaddress.ip_address(written).ipv4_mapped), plain)
+
+    def test_any_ipv4_address_written_as_ipv6_is_refused_in_every_setting(self) -> None:
+        # Not only loopback and 0.0.0.0: public, private, link-local, multicast and broadcast
+        # addresses too, however they are written (dotted, in hex, in upper case, in full).
+        for written, plain in MAPPED_SPREAD:
+            ending = f"an IPv4 address written as IPv6: {written}; it can never be listened on, " \
+                     f"so give {plain} instead"  # fmt: skip
+            with self.subTest(written=written, setting="bind"):
+                self.assertEqual(self.refused(written, []), f"bind must not be {ending}")
+            with self.subTest(written=written, setting="admin_bind"):
+                self.assertEqual(self.refused(HOST, [], admin_bind=written),
+                                 f"admin_bind must not be {ending}")
+            # Each main address with one more address that it can be bound beside.
+            for bind, beside in ((HOST, "::1"), ("::", HOST), ("0.0.0.0", "::1"), ("2001:db8::2", HOST)):
+                with self.subTest(written=written, setting="also_bind", bind=bind):
+                    self.assertEqual(self.refused(bind, [written]), f"also_bind must not be {ending}")
+                    self.assertEqual(self.refused(bind, [beside, written]),
+                                     f"also_bind must not be {ending}")
+
+    def test_a_wildcard_with_any_address_of_its_family_is_refused(self) -> None:
+        # Public, link-local, multicast, unique-local and global addresses as well, in both
+        # orders, and between two also_bind addresses.
+        for wildcard, spread, other in (("0.0.0.0", IPV4_SPREAD, "::1"), ("::", IPV6_SPREAD, HOST)):
+            version = 6 if wildcard == "::" else 4
+            for specific in spread:
+                for first, second in ((wildcard, specific), (specific, wildcard)):
+                    message = overlap_message(first, second, wildcard, specific, version)
+                    with self.subTest(first=first, second=second):
+                        self.assertEqual(self.refused(first, [second]), message)
+                    with self.subTest(first=first, second=second, both="also_bind"):
+                        self.assertEqual(self.refused(other, [first, second]), message)
+
+    def test_a_wildcard_with_any_address_of_the_other_family_is_allowed(self) -> None:
+        for wildcard, spread in (("0.0.0.0", IPV6_SPREAD), ("::", IPV4_SPREAD)):
+            for specific in spread:
+                for first, second in ((wildcard, specific), (specific, wildcard)):
+                    with self.subTest(first=first, second=second):
+                        WitnessConfig(bind=first, also_bind=[second]).validate()
+
+    def test_the_spreads_from_the_command_line_exit_2_with_the_message(self) -> None:
+        never = mock.patch.object(witness_module.Witness, "start",
+                                  side_effect=AssertionError("the address was let through"))  # fmt: skip
+
+        def run(args: list[str]) -> str:
+            errors = io.StringIO()
+            with never, contextlib.redirect_stderr(errors):
+                code = witness_module.main(args)
+            self.assertEqual(code, 2)
+            return errors.getvalue()
+
+        for written, plain in MAPPED_SPREAD:
+            ending = f"an IPv4 address written as IPv6: {written}; it can never be listened on, " \
+                     f"so give {plain} instead"  # fmt: skip
+            for flag, setting in (("--bind", "bind"), ("--admin-bind", "admin_bind"),
+                                  ("--also-bind", "also_bind")):  # fmt: skip
+                with self.subTest(flag=flag, written=written):
+                    self.assertIn(f"{setting} must not be {ending}", run([flag, written]))
+        for wildcard, spread in (("0.0.0.0", IPV4_SPREAD), ("::", IPV6_SPREAD)):
+            version = 6 if wildcard == "::" else 4
+            for specific in spread:
+                for first, second in ((wildcard, specific), (specific, wildcard)):
+                    with self.subTest(bind=first, also_bind=second):
+                        self.assertIn(overlap_message(first, second, wildcard, specific, version),
+                                      run(["--bind", first, "--also-bind", second]))
 
     def test_an_overlapping_pair_that_is_not_side_by_side_is_refused_in_every_position(self) -> None:
         # Each address is checked against every address given before it, not only the one just
