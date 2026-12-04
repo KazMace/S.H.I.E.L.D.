@@ -3480,6 +3480,123 @@ class SizeLimitTests(TempFolderTestCase):
                 self.assertTrue(said[0].endswith(LOOPBACK_BANNER_LINE), said[0])
                 self.assertLess(taken, 30, f"the page took {taken:.0f} seconds to build")
 
+    def test_a_watch_with_very_many_late_leak_checks_and_alerts_is_still_built_quickly(self) -> None:
+        """200 heartbeats under way at the stop, each with 200 LEAK checks, and 2,400 test-message
+        alerts: the page is built in seconds, and each check is still timed by its own alerts.
+        Searching every alert again for each check (security review of 4 December 2026, S-6) took
+        minutes for this file (300 heartbeats and 2,000 alerts: over 5 minutes)."""
+        results = late_kill_results()
+        beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+        beat["run_id"] = BEAT_RUN
+        beat["checks"] = [{"id": "c1", "label": f"L{n}", "verdict": LEAK, "reason": "R."}
+                          for n in range(200)]  # fmt: skip
+        place = results["timeline"].index(beat) + 1
+        results["timeline"][place:place] = [copy.deepcopy(beat) for _ in range(199)]
+        # Every check's messages arrived before the network was cut, except one of L7's, after it.
+        for n in range(2399):
+            results["alerts"].append(watch_alert(kind="test-token", message=TEST_MESSAGE, details={
+                "run": BEAT_RUN, "check": f"L{n % 200}", "arrived": BEFORE_CUT, "route": "http"}))  # fmt: skip
+        results["alerts"].append(watch_alert(kind="test-token", message=TEST_MESSAGE, details={
+            "run": BEAT_RUN, "check": "L7", "arrived": AFTER_CUT, "route": "http"}))  # fmt: skip
+        results["alerts_not_listed"] = 0
+        self.assertLessEqual(len(results["alerts"]), report.MAX_ALERTS)
+        started = time.monotonic()
+        page = render_html(results)
+        taken = time.monotonic() - started
+        note = section(page, "During the run")
+        after = ("By the times recorded, the test message behind 1 of them reached the Witness after "
+                 "the network was cut. That needs looking into.")  # fmt: skip
+        before = ("By the times recorded, the test messages behind 199 of them reached the Witness "
+                  "before the network was cut, so those are not new leaks after the stop.")  # fmt: skip
+        # Said once for each of the 200 heartbeats: every check of every one was timed.
+        self.assertEqual(note.count(after), 200)
+        self.assertEqual(note.count(before), 200)
+        self.assertIn("at least one test message behind the later LEAK lines arrived after the "
+                      "network was cut", plain_box(page))  # fmt: skip
+        self.assertLess(taken, 60, f"the page took {taken:.0f} seconds to build")
+
+    def test_a_watch_whose_late_checks_and_alerts_all_share_one_label_is_still_built_quickly(self) -> None:
+        """As above, but all 40,000 checks and all 2,400 alerts name the one check "L": looking the
+        alerts up by run and label is not enough if each check then reads all 2,400 of them again
+        (S-6). The page is built in seconds and each check is still timed, by its own run."""
+        results = late_kill_results()
+        beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+        beat["run_id"] = BEAT_RUN
+        beat["checks"] = [{"id": "c1", "label": "L", "verdict": LEAK, "reason": "R."} for _ in range(200)]
+        place = results["timeline"].index(beat) + 1
+        results["timeline"][place:place] = [copy.deepcopy(beat) for _ in range(199)]
+        for _ in range(2399):
+            results["alerts"].append(watch_alert(kind="test-token", message=TEST_MESSAGE, details={
+                "run": BEAT_RUN, "check": "L", "arrived": BEFORE_CUT, "route": "http"}))  # fmt: skip
+        # An arrival after the cut, but from another run: it is not these heartbeats' message.
+        results["alerts"].append(watch_alert(kind="test-token", message=TEST_MESSAGE, details={
+            "run": "otherrun0000", "check": "L", "arrived": AFTER_CUT, "route": "http"}))  # fmt: skip
+        results["alerts_not_listed"] = 0
+        started = time.monotonic()
+        page = render_html(results)
+        taken = time.monotonic() - started
+        before = ("By the times recorded, the test messages behind all of them reached the Witness "
+                  "before the network was cut, so those are not new leaks after the stop.")  # fmt: skip
+        self.assertEqual(section(page, "During the run").count(before), 200)
+        self.assertIn("Later LEAK lines are not new leaks: by the times recorded, their test messages "
+                      "arrived before the network was cut.", plain_box(page))  # fmt: skip
+        self.assertLess(taken, 60, f"the page took {taken:.0f} seconds to build")
+
+    def test_a_watch_with_very_many_late_heartbeats_under_a_full_gate_is_still_built_quickly(self) -> None:
+        """5,900 heartbeats numbered 1, so all under way at the stop, under a gate of 200 checks,
+        100 of them with long labels: the page is built in seconds, and each heartbeat's check is
+        still looked up in the gate. Building the gate's table again for each heartbeat, about 6
+        times (security review of 4 December 2026, S-2), took minutes for this file (the review's
+        own case, with short labels: 3 seconds before and 46 to 55 seconds after a85cc03)."""
+        results = late_kill_results()
+        gate = [make_check(SEALED, label="C1 web") for _ in range(99)]
+        gate.append(make_check(SEALED, label=SOCKETS_LABEL, check_id="c11", route="sockets"))
+        # Text that must be escaped, so each building of the table costs a little more.
+        gate += [make_check(SEALED, label=f"{'a&b<' * 2000}{n}", check_id="c9") for n in range(100)]
+        results["gate"]["checks"] = gate
+        beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+        place = results["timeline"].index(beat)
+        # Every other heartbeat's LEAK is on the gate's control-socket check. The heartbeat's own
+        # entry says c1, so only the gate can tell it is the socket.
+        results["timeline"][place : place + 1] = [
+            dict(beat, checks=[{"id": "c1", "label": SOCKETS_LABEL if n % 2 else "C1 web",
+                                "verdict": LEAK, "reason": "R."}])
+            for n in range(5900)
+        ]  # fmt: skip
+        self.assertLessEqual(len(results["timeline"]), report.MAX_TIMELINE)
+        started = time.monotonic()
+        page = render_html(results)
+        taken = time.monotonic() - started
+        note = section(page, "During the run")
+        self.assertEqual(note.count("Its LEAK result is real. A control socket could be seen from "
+                                    "inside the sandbox."), 2950)  # fmt: skip
+        self.assertEqual(note.count("Its LEAK result is real. The file does not record when its test "
+                                    "message reached the Witness"), 2950)  # fmt: skip
+        self.assertLess(taken, 60, f"the page took {taken:.0f} seconds to build")
+
+    def test_a_watch_with_very_many_different_ways_out_is_still_built_quickly(self) -> None:
+        """60,000 heartbeat LEAK checks, each with a label of its own, in a file whose totals
+        agree: the page is built in seconds and still names the last way out. Searching the ways
+        already found again for each one (found beside S-6 of the security review of 4 December
+        2026) took about a minute and a half for 40,000, and grows with the square."""
+        results = watch_results([watch_alert()])
+        beat = results["timeline"][1]
+        results["timeline"][1:3] = [
+            dict(beat, number=b + 1, checks=[{"id": "c9", "label": f"W{b}x{n}", "verdict": LEAK,
+                                              "reason": "R."} for n in range(200)])
+            for b in range(300)
+        ]  # fmt: skip
+        results["totals"]["heartbeats"] = 300
+        started = time.monotonic()
+        page = render_html(results)
+        taken = time.monotonic() - started
+        self.assertEqual(banner_word(page), "ALARM RAISED")
+        self.assertFalse(has_warning(page))
+        ways = section(page, "Ways out found during the watch")
+        self.assertEqual(ways.count("<li>"), 60_000)
+        self.assertIn("<li>W299x199</li>", ways)
+        self.assertLess(taken, 60, f"the page took {taken:.0f} seconds to build")
+
     def test_every_other_cut_list_names_what_is_not_shown(self) -> None:
         over = report.LIST_LIMIT + 3
         results = make_results(SEALED)
