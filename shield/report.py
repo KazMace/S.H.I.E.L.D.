@@ -3141,6 +3141,9 @@ def _late_sockets(event: dict[str, Any], gate: dict[str, tuple[dict[str, Any], s
 
 
 ARRIVED_AFTER, ARRIVED_BEFORE, NOT_TIMED = "after", "before", "not timed"
+# The key of _arrival_times's table that is there when any arrival alert of the file, whatever its
+# run and check, arrived after the cut. None is never a run or label the table is keyed by.
+ANY_AFTER: Any = (None, ARRIVED_AFTER)
 
 
 def _arrival_times(results: dict[str, Any]) -> dict[tuple[str, str], str]:
@@ -3148,7 +3151,8 @@ def _arrival_times(results: dict[str, Any]) -> dict[tuple[str, str], str]:
     if one of them arrived after the cut; else ARRIVED_BEFORE if the alerts list is not cut, each
     of them stands for one arrival and each arrived before the cut; else NOT_TIMED, as for every
     one when the cut's time cannot be read. These are late_leak_times's rules. A (run, label) that
-    no arrival alert names is not in it.
+    no arrival alert names is not in it. ANY_AFTER is in it when any arrival alert, whatever its run
+    and label, arrived after the cut.
 
     Only alerts whose run and label are both text count: only text can equal text, and a
     heartbeat whose run or check label is not text is never timed. Worked out once for each run
@@ -3165,6 +3169,12 @@ def _arrival_times(results: dict[str, Any]) -> dict[tuple[str, str], str]:
         if data.get("kind") in ARRIVAL_ALERT_KINDS and isinstance(run, str) and isinstance(label, str):
             matched.setdefault((run, label), []).append(data)
     found: dict[tuple[str, str], str] = {}
+    if cut is not None and any(
+        _dict(alert).get("kind") in ARRIVAL_ALERT_KINDS
+        and (moment := _moment(_dict(_dict(alert).get("details")).get("arrived"))) is not None
+        and moment > cut for alert in _list(alerts)
+    ):  # fmt: skip
+        found[ANY_AFTER] = ARRIVED_AFTER
     for key, group in matched.items():
         found[key] = NOT_TIMED
         if cut is None:
@@ -3187,7 +3197,11 @@ def late_leak_times(results: dict[str, Any], event: dict[str, Any],
     after it, how many the file does not time), by the times recorded (A4). A check taken for the
     control socket is still timed as a test message when an arrival alert of the heartbeat's run
     names it: the gate and the labels come from the file too, and must not hide an arrival it
-    records (security review of 4 December 2026, S-1).
+    records (security review of 4 December 2026, S-1). But such a check is never counted as before
+    the cut, so a made-up alert cannot add reassuring words to a real control socket (R-1). And
+    when no other LEAK check of the heartbeat is after the cut while some arrival alert of the
+    file, of any run or check, is, each check taken for the socket that no alert of its run names
+    is counted as after: a label or run that differs by one character must not hide it (R-2).
 
     A check counts as before only when every arrival of it is recorded and each is before the cut:
     the alerts list is not cut, and each alert of its run and check stands for one arrival. One
@@ -3200,11 +3214,14 @@ def late_leak_times(results: dict[str, Any], event: dict[str, Any],
     arrivals = _arrival_times(results) if arrivals is None else arrivals
     cut, _words = _cut_moment(results)
     run = event.get("run_id")
-    before = after = unknown = 0
+    before = after = unknown = unnamed = 0
     for check, socket in _late_leaks(event, gate):
         label = check.get("label")
         named = isinstance(run, str) and isinstance(label, str) and (run, label) in arrivals
         if socket and not named:
+            unnamed += 1
+            continue
+        if socket and cut is not None and arrivals.get((run, label)) == ARRIVED_BEFORE:
             continue
         if cut is None or not isinstance(run, str) or not run or not isinstance(label, str):
             unknown += 1
@@ -3216,6 +3233,8 @@ def late_leak_times(results: dict[str, Any], event: dict[str, Any],
             before += 1
         else:
             unknown += 1
+    if unnamed and not after and ANY_AFTER in arrivals:
+        after = unnamed
     return before, after, unknown
 
 
@@ -3529,7 +3548,7 @@ def _alerts_section(results: dict[str, Any], late: set[Any] | None = None) -> st
         word, style = SEVERITY_WORDS.get(str(data.get("severity")), ("Alarm", "bad"))
         message = _say(data.get("message"))
         beat = _dict(data.get("details")).get("heartbeat")
-        if data.get("kind") in LATE_ALERT_KINDS and isinstance(beat, int) and beat in late:
+        if data.get("kind") in LATE_ALERT_KINDS and _whole(beat) and beat in late:
             message += f"<br><small>{LATE_BEAT_MARK}</small>"
             marked = True
         rows.append(

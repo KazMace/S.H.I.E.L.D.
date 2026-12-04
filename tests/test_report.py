@@ -6512,11 +6512,15 @@ class WatchPlainTests(ReportTestCase):
                     self.assertIn(note_after, late_note(results))
                     self.assertIn(note_after, section(page, "Alerts"))
                     self.assertIn(box_after, plain_box(page))
-        # Timed before the cut, it is said as before the cut; recorded with no time, as not timed.
+        # Timed before the cut, it is not said as before the cut: a made-up alert must not add
+        # reassuring words to a control socket (review of the S-1 fix, R-1). Recorded with no time,
+        # it is said as not timed.
         for name, results in self.faked_sockets(arrived=BEFORE_CUT).items():
             with self.subTest(case=name, arrived="before"):
-                self.assertIn("reached the Witness before the network was cut, so that is not a new "
-                              "leak after the stop.", late_note(results))  # fmt: skip
+                note = late_note(results)
+                self.assertIn("A control socket could be seen from inside the sandbox.", note)
+                self.assertNotIn("before the network was cut", note)
+                self.assertNotIn("test message", note)
         for name, results in self.faked_sockets(arrived=MISSING).items():
             with self.subTest(case=name, arrived="not recorded"):
                 for alert in results["alerts"]:
@@ -6528,16 +6532,104 @@ class WatchPlainTests(ReportTestCase):
     def test_a_control_socket_named_by_no_arrival_of_its_run_is_still_not_a_test_message(self) -> None:
         """S-1 fix: the control-socket check is taken out of the arrival timing only when no
         arrival alert of its own heartbeat's run names it. An alert of another run naming the same
-        label does not make it a test message."""
+        label, that arrived before the cut, does not make it a test message. (One that arrived after
+        the cut is said: review of the S-1 fix, R-2.)"""
         results = socket_late()
         add_alert(results, watch_alert(kind="test-token", message=TEST_MESSAGE, time="2026-11-17T10:00:09.000Z",
                                        details={"run": "another-run", "check": SOCKETS_LABEL,
-                                                "arrived": AFTER_CUT, "route": "http"}))  # fmt: skip
+                                                "arrived": BEFORE_CUT, "route": "http"}))  # fmt: skip
         note = late_note(results)
         self.assertNotIn("test message", note)
         self.assertNotIn("reached the Witness", note)
         self.assertEqual(re.findall(r"<p>(Later [^<]*)</p>", plain_box(render_html(results))),
                          ["Later LEAK lines come from a heartbeat that had started before the stop."])  # fmt: skip
+
+    def later_box_lines(self, results: dict[str, Any]) -> list[str]:
+        """The box's line on the LEAK lines of a heartbeat under way at the stop."""
+        return re.findall(r"<p>((?:Later|By the times)[^<]*)</p>", plain_box(render_html(results)))
+
+    def test_a_made_up_arrival_before_the_cut_adds_no_reassuring_words_to_a_real_control_socket(
+        self,
+    ) -> None:
+        """Review of the S-1 fix, R-1: a real control socket found by the heartbeat under way at
+        the stop, and a made-up test token or control copy of its run that names the socket check
+        and arrived before the cut. The note and the box say what they say with no such alert: a
+        control socket, and no word that a test message arrived before the cut."""
+        plain = socket_late()
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            with self.subTest(kind=kind):
+                results = socket_late()
+                add_alert(results, watch_alert(
+                    kind=kind, message=TEST_MESSAGE if kind == "test-token" else STRAY_MESSAGE,
+                    time="2026-11-17T10:00:09.000Z",
+                    details={"run": BEAT_RUN, "check": SOCKETS_LABEL, "arrived": BEFORE_CUT,
+                             "route": "http"}))  # fmt: skip
+                note = report.late_sentence(results, {1})
+                self.assertEqual(note, report.late_sentence(plain, {1}))
+                self.assertIn("A control socket could be seen from inside the sandbox.", note)
+                self.assertNotIn("before the network was cut", note)
+                self.assertNotIn("not a new leak", note)
+                self.assertEqual(self.later_box_lines(results),
+                                 ["Later LEAK lines come from a heartbeat that had started before the stop."])  # fmt: skip
+
+    def r2_variants(self, kind: str) -> dict[str, dict[str, Any]]:
+        """Review of the S-1 fix, R-2: a check taken for the control socket (as in faked_sockets)
+        whose arrival alert, after the cut, does not name it exactly: its label has a space added,
+        or its run is another one."""
+        cases = {}
+        for change in ("label", "run"):
+            for name, results in self.faked_sockets(kind=kind).items():
+                details = results["alerts"][-1]["details"]
+                if change == "label":
+                    details["check"] += " "
+                else:
+                    details["run"] = "0ther0run000"
+                cases[f"{change}, {name}"] = results
+        return cases
+
+    def assert_after_said(self, results: dict[str, Any]) -> None:
+        self.assertIn("reached the Witness after the network was cut. That needs looking into.",
+                      report.late_sentence(results, {1}))  # fmt: skip
+        self.assertEqual(self.later_box_lines(results),
+                         ["By the times recorded, at least one test message behind the later LEAK lines "
+                          "arrived after the network was cut. That needs looking into."])  # fmt: skip
+
+    def test_an_arrival_after_the_cut_is_said_when_the_socket_checks_label_differs_from_the_alerts(
+        self,
+    ) -> None:
+        """Review of the S-1 fix, R-2, label: a check taken for the control socket whose label
+        differs by one character from the check its arrival alert after the cut names. The note
+        and the box still say that a test message arrived after the network was cut."""
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            for name, results in self.r2_variants(kind).items():
+                if name.startswith("label"):
+                    with self.subTest(kind=kind, case=name):
+                        self.assertIn("A control socket could be seen", report.late_sentence(results, {1}))
+                        self.assert_after_said(results)
+
+    def test_an_arrival_after_the_cut_is_said_when_the_socket_checks_run_differs_from_the_alerts(
+        self,
+    ) -> None:
+        """Review of the S-1 fix, R-2, run: a check taken for the control socket in a heartbeat
+        whose run is not the run its arrival alert after the cut names. The note and the box still
+        say that a test message arrived after the network was cut."""
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            for name, results in self.r2_variants(kind).items():
+                if name.startswith("run"):
+                    with self.subTest(kind=kind, case=name):
+                        self.assertIn("A control socket could be seen", report.late_sentence(results, {1}))
+                        self.assert_after_said(results)
+
+    def test_an_alert_whose_heartbeat_is_true_is_not_marked_as_from_heartbeat_1(self) -> None:
+        """Review of the S-1 fix, N-1: in the alerts list, a heartbeat alert whose details.heartbeat
+        is true is not taken for heartbeat 1, under way at the stop, as the timeline already rules."""
+        results = late_kill_results()
+        alerts = section(render_html(results), "Alerts")
+        self.assertIn(report.LATE_BEAT_MARK, alerts)  # Heartbeat 1's own alerts are marked.
+        for alert in results["alerts"]:
+            if alert["details"].get("heartbeat") == 1:
+                alert["details"]["heartbeat"] = True
+        self.assertNotIn(report.LATE_BEAT_MARK, section(render_html(results), "Alerts"))
 
     def test_with_no_readable_gate_a_check_under_way_at_the_stop_is_timed_as_a_test_message(self) -> None:
         """Second blind check of 4 December 2026: with the gate missing or unreadable, the page

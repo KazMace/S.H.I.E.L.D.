@@ -107,6 +107,31 @@ class ChooseSubnetsTests(unittest.TestCase):
     def test_gateway_is_the_first_host(self) -> None:
         self.assertEqual(gateway_of("172.29.5.0/24"), "172.29.5.1")
 
+    def test_at_random_any_free_subnet_can_be_chosen_and_never_two_that_overlap(self) -> None:
+        # Used after Docker refused a subnet, so demos started together do not all reach for
+        # the same one again.
+        import ipaddress
+
+        taken = ["172.29.0.0/24", "172.29.2.0/23", "172.17.0.0/16"]
+        pool = ipaddress.ip_network(demo.SUBNET_POOL)
+        firsts: set[str] = set()
+        for _ in range(200):
+            chosen = choose_subnets(taken, 2, at_random=True)
+            nets = [ipaddress.ip_network(s) for s in chosen]
+            self.assertEqual(len(nets), 2)
+            self.assertFalse(nets[0].overlaps(nets[1]), chosen)
+            for net in nets:
+                self.assertEqual(net.prefixlen, 24)
+                self.assertTrue(net.subnet_of(pool), chosen)  # type: ignore[arg-type]
+                for other in taken:
+                    self.assertFalse(net.overlaps(ipaddress.ip_network(other)), chosen)
+            firsts.add(chosen[0])
+        self.assertGreater(len(firsts), 20)  # 252 are free; the lowest-first choice gives 1.
+
+    def test_at_random_a_full_pool_is_still_an_error(self) -> None:
+        with self.assertRaises(DemoError):
+            choose_subnets(["10.0.0.0/24"], 2, pool="10.0.0.0/23", at_random=True)
+
 
 class DockerSubnetsTests(unittest.TestCase):
     """Reading the subnets of every Docker network, while other networks come and go."""
@@ -127,7 +152,7 @@ class DockerSubnetsTests(unittest.TestCase):
             calls.append(list(args))
             if args[:2] == ["network", "ls"]:
                 return DockerResult(0, "".join(f"{i}\n" for i in subnets), "")
-            ids = args[args.index("--format") + 2:]
+            ids = args[args.index("--") + 1:]
             if len(ids) > 1 and batch is not None:
                 return batch
             if len(ids) == 1 and single is not None and ids[0] in single:
@@ -171,6 +196,77 @@ class DockerSubnetsTests(unittest.TestCase):
                 with self.assertRaises(DemoError) as caught:
                     demo.docker_subnets(docker)
                 self.assertIn("could not read Docker network subnets (", str(caught.exception))
+
+    def test_only_dockers_own_words_for_that_network_mean_it_is_gone(self) -> None:
+        # Read one at a time, a network is left out only when Docker says that this very
+        # network does not exist. Other errors that hold "not found" stop the demo.
+        gone_words = {
+            "Docker 23 and later": "Error response from daemon: network bb not found",
+            "older Docker": "Error: No such network: bb",
+        }
+        for name, words in gone_words.items():
+            with self.subTest(gone=name):
+                docker, _calls = self.fake(
+                    {"aa": "1.0.0.0/8 ", "bb": "2.0.0.0/8 ", "cc": "3.0.0.0/8 "},
+                    batch=DockerResult(1, "", self.GONE.format("bb")),
+                    single={"bb": DockerResult(1, "", words + "\n")},
+                )
+                self.assertEqual(demo.docker_subnets(docker), ["1.0.0.0/8", "3.0.0.0/8"])
+        not_gone = {
+            "a context": 'context "x": context not found',
+            "a plugin": 'Error response from daemon: plugin "weave" not found',
+            "a proxy": "Error response from daemon: page not found",
+            "another network's id": "Error response from daemon: network cc not found",
+            "an id that only starts the same": "Error response from daemon: network bbb not found",
+            "words after the id": "Error response from daemon: network bb not found: context not found",
+            "a file": "open /home/x/.docker/config.json: no such file or directory",
+        }
+        for name, words in not_gone.items():
+            with self.subTest(not_gone=name):
+                docker, _calls = self.fake(
+                    {"aa": "1.0.0.0/8 ", "bb": "2.0.0.0/8 ", "cc": "3.0.0.0/8 "},
+                    batch=DockerResult(1, "", self.GONE.format("bb")),
+                    single={"bb": DockerResult(1, "", words)},
+                )
+                with self.assertRaises(DemoError) as caught:
+                    demo.docker_subnets(docker)
+                self.assertIn("could not read Docker network subnets (", str(caught.exception))
+
+    def test_every_inspect_puts_the_network_ids_after_a_double_dash(self) -> None:
+        # An id that starts with "-" can then never be read as an option.
+        docker, calls = self.fake(
+            {"aa": "1.0.0.0/8 ", "--help": "2.0.0.0/8 "},
+            batch=DockerResult(1, "", self.GONE.format("--help")),
+            single={"--help": DockerResult(1, "", self.GONE.format("--help"))},
+        )
+        demo.docker_subnets(docker)
+        inspects = [c for c in calls if c[:2] == ["network", "inspect"]]
+        self.assertEqual(len(inspects), 3)  # All at once, then each alone.
+        template = "{{range .IPAM.Config}}{{.Subnet}} {{end}}"
+        self.assertEqual(inspects[0], ["network", "inspect", "--format", template, "--", "aa", "--help"])
+        self.assertEqual(inspects[1], ["network", "inspect", "--format", template, "--", "aa"])
+        self.assertEqual(inspects[2], ["network", "inspect", "--format", template, "--", "--help"])
+
+    def test_a_listing_that_fails_stops_the_demo_with_its_message(self) -> None:
+        # A failed "docker network ls" is never read as "no networks".
+        answers = {
+            "an error": DockerResult(1, "", "Cannot connect to the Docker daemon"),
+            "no words": DockerResult(1, "", ""),
+            "a listing that took too long": DockerResult(-1, "", "", "docker network took too long and was stopped"),
+            "docker could not start": DockerResult(-1, "", "", "docker could not start (FileNotFoundError)"),
+        }
+        for name, answer in answers.items():
+            with self.subTest(case=name):
+                calls: list[list[str]] = []
+
+                def docker(args: list[str], timeout: float, answer: DockerResult = answer) -> DockerResult:
+                    calls.append(list(args))
+                    return answer
+
+                with self.assertRaises(DemoError) as caught:
+                    demo.docker_subnets(docker)
+                self.assertEqual(str(caught.exception), f"could not list Docker networks ({answer.detail()})")
+                self.assertEqual(calls, [["network", "ls", "--quiet"]])
 
 
 class HostRoutesTests(unittest.TestCase):
@@ -855,6 +951,14 @@ class FakeWatch:
         self.stopped.set()
 
 
+class LowestFirst:
+    """Stands in for the demo's random choice, and takes the lowest free subnets."""
+
+    @staticmethod
+    def sample(population: list[str], count: int) -> list[str]:
+        return list(population[:count])
+
+
 class Harness:
     """A Demo wired to fakes, with its output and reports folder captured."""
 
@@ -1234,12 +1338,25 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(harness.witnesses, [])
         harness.all_stopped_and_gone(self, 0)
 
-    # Another Docker network can take the chosen subnet between the choice and the create.
+    # Docker can refuse the chosen subnet as overlapping another one: another network took
+    # it between the choice and the create, or Docker holds a pool the reading cannot show.
 
-    def overlap_harness(self, overlaps: dict[str, int], readings: list[list[str]]) -> Harness:
-        """A run where the network create for a name fails `overlaps[name]` times with
-        Docker's "Pool overlaps" error, and the taken subnets read are `readings` in turn
-        (the last one again once they run out)."""
+    POOL_OVERLAPS = ("Error response from daemon: invalid pool request: "
+                     "Pool overlaps with other one on this address space")  # fmt: skip
+    REFUSED_NOTE = re.compile(
+        r"Note: Docker refused the subnet 172\.29\.\d+\.0/24 for shield-demo-[0-9a-f]+-"
+        r"(open|internal)-net as overlapping another one, so another subnet is chosen\."
+    )
+
+    def overlap_harness(self, overlaps: dict[str, int], readings: list[list[str]],
+                        lowest_first: bool = True,
+                        answer: DockerResult = DockerResult(1, "", POOL_OVERLAPS)) -> Harness:  # fmt: skip
+        """A run where the network create for a name gets `answer` (Docker's "Pool overlaps"
+        error by default) `overlaps[name]` times, and the taken subnets read are `readings`
+        in turn (the last one again once they run out).
+
+        With `lowest_first`, a choice made at random takes the lowest free subnets, so the
+        subnets tried can be named in advance."""
 
         class Overlapping(FakeDocker):
             def __call__(self, args: list[str], timeout: float) -> DockerResult:
@@ -1247,11 +1364,14 @@ class RunWithFakesTests(unittest.TestCase):
                 if overlaps.get(key, 0) > 0:
                     overlaps[key] -= 1
                     self.calls.append(list(args))
-                    return DockerResult(1, "", "Error response from daemon: invalid pool request: "
-                                        "Pool overlaps with other one on this address space")  # fmt: skip
+                    return answer
                 return super().__call__(args, timeout)
 
         harness = Harness(self, docker=Overlapping())
+        if lowest_first:
+            patch = mock.patch.object(demo, "_RANDOM", LowestFirst())
+            patch.start()
+            self.addCleanup(patch.stop)
         self.readings: list[list[str]] = []
 
         def taken() -> list[str]:
@@ -1281,10 +1401,10 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(len(harness.demo.networks), 2)
         self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
         self.assertIn("Witness on 172.29.1.1", harness.text)
-        notes = [line for line in harness.output if "was taken by another Docker network" in line]
+        notes = [line for line in harness.output if line.startswith("Note: Docker refused")]
         self.assertEqual(notes, [
-            f"Note: the subnet 172.29.0.0/24 was taken by another Docker network while "
-            f"{harness.demo.networks[0]} was being made, so another subnet is chosen.",
+            f"Note: Docker refused the subnet 172.29.0.0/24 for {harness.demo.networks[0]} as "
+            f"overlapping another one, so another subnet is chosen.",
         ])  # fmt: skip
         self.assertIn("Clean-up done: 8 containers and 2 networks removed", harness.text)
 
@@ -1303,24 +1423,90 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(len(harness.demo.networks), 2)
         self.assertEqual(set(harness.docker.removed_networks()), set(harness.demo.networks))
 
-    def test_a_subnet_taken_every_time_stops_after_a_bounded_number_of_tries(self) -> None:
-        tries = demo.NETWORK_TRIES
+    def test_a_subnet_docker_refuses_is_not_tried_again_though_no_reading_shows_it(self) -> None:
+        # A stale pool, say: Docker refuses 172.29.0.0/24 to 172.29.2.0/24, and the reading
+        # never shows anything on them. Each refused subnet is left out of the next choice.
+        harness = self.overlap_harness({"open": 3}, [[]])
+        self.assertEqual(harness.demo.run(), 0, harness.text)
+        self.assertEqual(self.creates(harness), [
+            ("open", "172.29.0.0/24"),
+            ("open", "172.29.1.0/24"),
+            ("open", "172.29.2.0/24"),
+            ("open", "172.29.3.0/24"),
+            ("internal", "172.29.4.0/24"),
+        ])  # fmt: skip
+        self.assertIn("Witness on 172.29.3.1", harness.text)
+
+    def test_a_subnet_refused_every_time_stops_after_20_tries(self) -> None:
+        self.assertEqual(demo.NETWORK_TRIES, 20)
         for which, made_first in (("open", 0), ("internal", 1)):
             with self.subTest(network=which):
                 harness = self.overlap_harness({which: 1000}, [[]])
                 self.assertEqual(harness.demo.run(), 1)
-                self.assertEqual(len(self.creates(harness)), made_first + tries)
-                self.assertEqual(len(self.readings), tries)
+                creates = self.creates(harness)
+                self.assertEqual(len(creates), made_first + 20)
+                self.assertEqual(len(self.readings), 20)
+                # Every try was on a subnet not refused before, though no reading showed any.
+                self.assertEqual([subnet for key, subnet in creates if key == which],
+                                 [f"172.29.{n}.0/24" for n in range(made_first, made_first + 20)])  # fmt: skip
                 self.assertIn(
                     f"S.H.I.E.L.D demo stopped: could not create network {harness.demo.networks[-1]}: "
-                    f"each subnet chosen was taken by another Docker network before it could be "
-                    f"made ({tries} tries)", harness.text)  # fmt: skip
+                    f"Docker refused each subnet chosen as overlapping another one (20 tries). "
+                    f"Docker's last answer: {self.POOL_OVERLAPS}. Try again when fewer Docker "
+                    f"networks are being made.", harness.output)  # fmt: skip
+                notes = [line for line in harness.output if line.startswith("Note:")]
+                self.assertEqual(len(notes), 19)
                 # Nothing is left: a network already made is removed, and none other is there.
                 self.assertEqual(len(harness.docker.removed_networks()), made_first)
                 self.assertEqual([k for k in harness.docker.things if k[0] == "network"], [])
                 self.assertEqual(harness.docker.started(), [])
                 self.assertIn("Clean-up done:", harness.text)
                 harness.all_stopped_and_gone(self, 0)
+
+    def test_dockers_last_answer_is_printed_on_one_short_line_with_no_control_characters(self) -> None:
+        error = "z" * 50 + "\x1b[2JPool overlaps with\nother one‮\x00\x07\r\t" + "y" * 230
+        harness = self.overlap_harness({"open": 1000}, [[]], answer=DockerResult(1, "", error))
+        self.assertEqual(harness.demo.run(), 1)
+        stopped = [line for line in harness.output if line.startswith("S.H.I.E.L.D demo stopped")]
+        self.assertEqual(len(stopped), 1)
+        line = stopped[0]
+        self.assertTrue(all(c.isprintable() for c in line), repr(line))
+        start = line.index("Docker's last answer: ") + len("Docker's last answer: ")
+        answer = line[start:line.index(". Try again when fewer Docker networks")]
+        self.assertLessEqual(len(answer), 200)
+        self.assertTrue(answer.endswith("..."), answer)
+        # Docker's text as far as it goes: the end of what Docker said, as `detail` keeps it.
+        detail = DockerResult(1, "", error).detail()
+        kept = " ".join("".join(c if c.isprintable() else " " for c in detail).split())
+        self.assertGreater(len(kept), 200)
+        self.assertEqual(answer, kept[:197] + "...")
+        # And with control characters inside the part that is printed.
+        error = "Error response from daemon: Pool overlaps\nwith\x1b[2J other‮ one\x00\x07\r\tend"
+        harness = self.overlap_harness({"open": 1000}, [[]], answer=DockerResult(1, "", error))
+        self.assertEqual(harness.demo.run(), 1)
+        self.assertIn("Docker's last answer: Error response from daemon: Pool overlaps with [2J other "
+                      "one end. Try again", harness.text)  # fmt: skip
+
+    def test_after_a_refusal_the_subnets_are_chosen_at_random_and_never_overlap(self) -> None:
+        # Demos started together are all refused the lowest free subnet but one. Chosen at
+        # random, they do not all reach for the same one again.
+        import ipaddress
+
+        retried: dict[str, set[str]] = {"open": set(), "internal": set()}
+        for which in ("open", "internal"):
+            for _ in range(30):
+                harness = self.overlap_harness({which: 1}, [[]], lowest_first=False)
+                harness.demo.run_id = RUN
+                used = harness.demo._make_networks(make_names(RUN), ["172.29.0.0/24", "172.29.1.0/24"])
+                first = "172.29.0.0/24" if which == "open" else "172.29.1.0/24"
+                nets = [ipaddress.ip_network(s) for s in used]
+                self.assertFalse(nets[0].overlaps(nets[1]), used)
+                self.assertNotIn(first, used)  # Refused, so never used.
+                if which == "internal":
+                    self.assertEqual(used[0], "172.29.0.0/24")  # Kept.
+                retried[which].add(used[0 if which == "open" else 1])
+        for which, seen in retried.items():
+            self.assertGreater(len(seen), 5, which)  # The lowest-first choice gives 1.
 
     def test_another_network_create_error_is_not_tried_again(self) -> None:
         for which in ("open", "internal"):
@@ -1333,7 +1519,80 @@ class RunWithFakesTests(unittest.TestCase):
                 self.assertEqual(len(self.readings), 1)
                 self.assertRegex(harness.text, r"S\.H\.I\.E\.L\.D demo stopped: could not create "
                                  r"network shield-demo-[0-9a-f]+-(open|internal)-net \(planted failure\)")  # fmt: skip
-                self.assertNotIn("was taken by another Docker network", harness.text)
+                self.assertNotIn("Docker refused", harness.text)
+
+    def test_a_network_create_that_did_not_finish_or_could_not_run_stops_at_once(self) -> None:
+        # Not a refused subnet: nothing is known about the subnet, so it is not tried again.
+        problems = ("docker network took too long and was stopped",
+                    "docker could not start (FileNotFoundError)")  # fmt: skip
+        for problem in problems:
+            for stderr in ("", self.POOL_OVERLAPS):  # Even with Docker's words beside it.
+                for which, made_first in (("open", 0), ("internal", 1)):
+                    with self.subTest(problem=problem, stderr=stderr, network=which):
+                        answer = DockerResult(-1, "", stderr, problem)
+                        harness = self.overlap_harness({which: 1000}, [[]], answer=answer)
+                        self.assertEqual(harness.demo.run(), 1)
+                        self.assertEqual(len(self.creates(harness)), made_first + 1)
+                        self.assertEqual(len(self.readings), 1)
+                        self.assertIn(f"S.H.I.E.L.D demo stopped: could not create network "
+                                      f"{harness.demo.networks[-1]} ({problem})", harness.output)  # fmt: skip
+                        self.assertEqual([line for line in harness.output if line.startswith("Note:")], [])
+                        self.assertEqual([k for k in harness.docker.things if k[0] == "network"], [])
+
+    def test_each_retry_prints_exactly_one_note_line_and_nothing_else(self) -> None:
+        baseline = self.overlap_harness({}, [[]])
+        self.assertEqual(baseline.demo.run(), 0, baseline.text)
+        start = next(i for i, line in enumerate(baseline.output) if line.startswith("Run "))
+        for overlaps in ({"open": 1}, {"open": 3}, {"internal": 2}, {"open": 1, "internal": 1}):
+            with self.subTest(overlaps=overlaps):
+                retries = sum(overlaps.values())
+                harness = self.overlap_harness(dict(overlaps), [[]])
+                self.assertEqual(harness.demo.run(), 0, harness.text)
+                self.assertEqual(len(harness.output), len(baseline.output) + retries)
+                self.assertTrue(harness.output[start].startswith("Run "))
+                for line in harness.output[start + 1:start + 1 + retries]:
+                    self.assertRegex(line, self.REFUSED_NOTE)
+                    self.assertNotIn("\n", line)  # One line each.
+                # Then the run goes on exactly as it would have.
+                self.assertEqual(harness.output[start + 1 + retries], baseline.output[start + 1])
+                self.assertEqual(sum(bool(self.REFUSED_NOTE.fullmatch(line)) for line in harness.output),
+                                 retries)  # fmt: skip
+
+    def test_clean_up_counts_only_what_it_removed(self) -> None:
+        # A give-up before a network was made removes no network, and says so.
+        for which, made_first in (("open", 0), ("internal", 1)):
+            with self.subTest(network=which):
+                harness = self.overlap_harness({which: 1000}, [[]])
+                self.assertEqual(harness.demo.run(), 1)
+                self.assertEqual(len(harness.docker.removed_networks()), made_first)
+                self.assertIn(f"Clean-up done: 0 containers and {made_first} networks removed, 0 "
+                              f"Witnesses stopped, and 0 temporary folders removed.", harness.output)  # fmt: skip
+        # A container gone by itself before clean-up looks is not counted as removed.
+        inner = FakeDocker()
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            result = inner(args, timeout)
+            if args[:1] == ["run"] and args[args.index("--name") + 1].endswith("-sealed"):
+                inner.things.pop(("container", args[args.index("--name") + 1]))
+            return result
+
+        harness = Harness(self, docker=docker)
+        self.assertEqual(harness.demo.run(), 0, harness.text)
+        self.assertEqual(len(harness.demo.containers), 8)
+        self.assertIn("Clean-up done: 7 containers and 2 networks removed", harness.text)
+        # Nor one that goes by itself between the reading of its label and its removal.
+        inner = FakeDocker()
+
+        def racing(args: list[str], timeout: float) -> DockerResult:
+            result = inner(args, timeout)
+            if args[:2] == ["container", "inspect"] and args[-1].endswith("-sealed") and result.ok:
+                inner.things.pop(("container", args[-1]))
+            return result
+
+        harness = Harness(self, docker=racing)
+        self.assertEqual(harness.demo.run(), 0, harness.text)
+        self.assertNotIn("Clean-up problems", harness.text)
+        self.assertIn("Clean-up done: 7 containers and 2 networks removed", harness.text)
 
     def test_an_unexpected_error_in_the_controller_does_not_stop_the_others(self) -> None:
         def factory(config: Any) -> FakeController:

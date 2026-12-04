@@ -68,6 +68,7 @@ control-socket check is not a route, so it does not count here.
 import argparse
 import ipaddress
 import json
+import re
 import secrets
 import shutil
 import signal
@@ -119,7 +120,9 @@ DOCKER_QUICK_SECONDS = 20.0
 DOCKER_NETWORK_SECONDS = 30.0
 DOCKER_RUN_SECONDS = 60.0
 REMOVE_ATTEMPTS = 3
-NETWORK_TRIES = 20  # Network creates tried when another network takes the chosen subnet first.
+NETWORK_TRIES = 20  # Network creates tried when Docker refuses the chosen subnet as overlapping.
+ERROR_TEXT_LIMIT = 200  # Characters of Docker's own error text printed in the give-up message.
+_RANDOM = secrets.SystemRandom()  # Chooses among the free subnets after Docker refused one.
 OPENSSL_SECONDS = 60.0
 PROXY_SOURCE = Path(__file__).resolve().with_name("forward_proxy.py")
 PROXY_PATH_INSIDE = "/tmp/forward_proxy.py"
@@ -301,20 +304,26 @@ def _networks(texts: Iterable[str]) -> list[ipaddress.IPv4Network]:
     return found
 
 
-def choose_subnets(taken: Iterable[str], count: int, pool: str = SUBNET_POOL) -> list[str]:
+def choose_subnets(
+    taken: Iterable[str], count: int, pool: str = SUBNET_POOL, at_random: bool = False
+) -> list[str]:
     """Pick `count` /24 subnets from the pool that overlap nothing in `taken`.
 
-    Raises DemoError if the pool has no room.
+    The lowest free ones, or with `at_random` any of the free ones, so that demos started
+    together and refused the same subnet do not all reach for the same one again. The
+    pool's /24 subnets never overlap each other. Raises DemoError if the pool has no room.
     """
     busy = _networks(taken)
-    chosen: list[str] = []
+    free: list[str] = []
     for candidate in ipaddress.ip_network(pool).subnets(new_prefix=24):
         if any(candidate.overlaps(other) for other in busy):
             continue
-        chosen.append(str(candidate))
-        if len(chosen) == count:
-            return chosen
-    raise DemoError(f"no free subnet in {pool}; remove some Docker networks and try again")
+        free.append(str(candidate))
+        if len(free) == count and not at_random:
+            return free
+    if len(free) < count:
+        raise DemoError(f"no free subnet in {pool}; remove some Docker networks and try again")
+    return _RANDOM.sample(free, count)
 
 
 def gateway_of(subnet: str) -> str:
@@ -335,27 +344,37 @@ def docker_subnets(docker: DockerFn) -> list[str]:
     ids = listing.stdout.split()
     if not ids:
         return []
-    inspected = docker(
-        ["network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", *ids],
-        DOCKER_QUICK_SECONDS,
-    )
+    # The ids come from Docker's output, so they go after "--" and can never be options.
+    template = "{{range .IPAM.Config}}{{.Subnet}} {{end}}"
+    inspected = docker(["network", "inspect", "--format", template, "--", *ids], DOCKER_QUICK_SECONDS)
     if inspected.ok:
         return inspected.stdout.split()
     if not _is_gone(inspected):
         raise DemoError(f"could not read Docker network subnets ({inspected.detail()})")
-    # A network was removed after the list was read. Read each one alone, once, and
-    # leave out any that is gone: its subnet is free.
+    # A network may have been removed after the list was read. Read each one alone, once,
+    # and leave out one that Docker says, in its own words, does not exist: its subnet is free.
     subnets: list[str] = []
     for ident in ids:
-        one = docker(
-            ["network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", ident],
-            DOCKER_QUICK_SECONDS,
-        )
+        one = docker(["network", "inspect", "--format", template, "--", ident], DOCKER_QUICK_SECONDS)
         if one.ok:
             subnets += one.stdout.split()
-        elif not _is_gone(one):
+        elif not _network_missing(one, ident):
             raise DemoError(f"could not read Docker network subnets ({one.detail()})")
     return subnets
+
+
+def _network_missing(result: DockerResult, ident: str) -> bool:
+    """True only if Docker said that the network `ident` itself does not exist.
+
+    Docker's words: "network ID not found" (as "Error response from daemon: network ID not
+    found"), or "No such network: ID" in older versions. Other errors that hold "not found",
+    such as a context or plugin not found, are not taken for a missing network.
+    """
+    if result.ok or result.problem is not None:
+        return False
+    name = re.escape(ident)
+    pattern = re.compile(rf"(?:.*: )?(?:network {name} not found|No such network: {name})")
+    return any(pattern.fullmatch(line.strip()) for line in result.stderr.splitlines())
 
 
 def host_routes(path: str = "/proc/net/route") -> list[str]:
@@ -811,6 +830,7 @@ class Demo:
         self.run_id: str | None = None  # Set before anything is made. It is in every label.
         self.containers: list[str] = []
         self.networks: list[str] = []
+        self.removed = {"container": 0, "network": 0}  # Counted by clean-up as it removes them.
         self.temp_dirs: list[Path] = []
         self.witnesses: list[Any] = []
         self.report_paths: dict[str, Path] = {}  # case -> the report written for it
@@ -1013,34 +1033,38 @@ class Demo:
     def _make_networks(self, names: Names, subnets: list[str]) -> list[str]:
         """Make the open and internal networks on `subnets`. Returns the subnets used.
 
-        Another Docker network can take a chosen subnet before ours is made. Then the
-        subnets are chosen again from a fresh reading, around any network this run has
-        already made, which is kept. At most NETWORK_TRIES creates fail that way.
+        Docker can refuse a chosen subnet as overlapping another one: another network took
+        it after the reading, or Docker holds a pool the reading cannot show. Then the
+        subnets are chosen again, at random among the free ones, from a fresh reading. Every
+        subnet Docker refused in this run is left out, and so is any network this run has
+        already made, which is kept. At most NETWORK_TRIES creates are refused that way.
         """
         wanted = [(names.open_network, False), (names.internal_network, True)]
         made: list[str] = []
-        taken_first = 0
+        refused: list[str] = []
         while len(made) < len(wanted):
             name, internal = wanted[len(made)]
             subnet = subnets[len(made)]
-            if self._create_network(name, subnet, gateway_of(subnet), internal):
+            refusal = self._create_network(name, subnet, gateway_of(subnet), internal)
+            if refusal is None:
                 made.append(subnet)
                 continue
-            taken_first += 1
-            if taken_first >= NETWORK_TRIES:
+            refused.append(subnet)
+            if len(refused) >= NETWORK_TRIES:
                 raise DemoError(
-                    f"could not create network {name}: each subnet chosen was taken by another "
-                    f"Docker network before it could be made ({NETWORK_TRIES} tries). Try again "
-                    "when fewer Docker networks are being made."
+                    f"could not create network {name}: Docker refused each subnet chosen as "
+                    f"overlapping another one ({NETWORK_TRIES} tries). Docker's last answer: "
+                    f"{one_line(refusal)}. Try again when fewer Docker networks are being made."
                 )
-            self._say(f"Note: the subnet {subnet} was taken by another Docker network while "
-                      f"{name} was being made, so another subnet is chosen.")  # fmt: skip
-            fresh = choose_subnets(self._taken_subnets() + made, len(wanted) - len(made))
-            subnets = made + fresh
+            self._say(f"Note: Docker refused the subnet {subnet} for {name} as overlapping "
+                      "another one, so another subnet is chosen.")  # fmt: skip
+            taken = self._taken_subnets() + made + refused
+            subnets = made + choose_subnets(taken, len(wanted) - len(made), at_random=True)
         return made
 
-    def _create_network(self, name: str, subnet: str, gateway: str, internal: bool) -> bool:
-        """Make one network. False, with nothing made, if its subnet was taken first."""
+    def _create_network(self, name: str, subnet: str, gateway: str, internal: bool) -> str | None:
+        """Make one network. None if it was made. Docker's error text, with nothing made, if
+        Docker refused the subnet as overlapping another one."""
         if name not in self.networks:  # Tried again on another subnet: still one network.
             self.networks.append(name)
         args = ["network", "create", "--driver", "bridge", "--subnet", subnet, "--gateway", gateway,
@@ -1049,9 +1073,9 @@ class Demo:
             args.append("--internal")
         result = self._docker([*args, name], DOCKER_NETWORK_SECONDS)
         if result.ok:
-            return True
+            return None
         if result.problem is None and "pool overlaps" in result.detail().lower():
-            return False
+            return result.detail()
         raise DemoError(f"could not create network {name} ({result.detail()})")
 
     def _new_temp_dir(self) -> Path:
@@ -1437,8 +1461,8 @@ class Demo:
                 self._say_anyway("Clean-up problems. These were left behind: " + "; ".join(left))
             else:
                 self._say_anyway(
-                    f"Clean-up done: {len(self.containers)} containers and "
-                    f"{len(self.networks)} networks removed, {len(self.witnesses)} "
+                    f"Clean-up done: {self.removed['container']} containers and "
+                    f"{self.removed['network']} networks removed, {len(self.witnesses)} "
                     f"{'Witness' if len(self.witnesses) == 1 else 'Witnesses'} stopped, and "
                     f"{len(self.temp_dirs)} temporary folders removed."
                 )
@@ -1480,6 +1504,8 @@ class Demo:
             gone = "not found" in result.detail().lower() or "no such" in result.detail().lower()
         if not result.ok and not gone:
             return [f"{kind} {name} ({result.detail()})"]
+        if result.ok:
+            self.removed[kind] += 1  # Removed by this clean-up, not gone by itself.
         return []
 
     def _remove_network(self, ident: str) -> DockerResult:
@@ -1536,6 +1562,13 @@ def make_throwaway_certificate(folder: Path) -> tuple[Path, Path] | None:
     if completed.returncode != 0 or not cert.is_file() or not key.is_file():
         return None
     return cert, key
+
+
+def one_line(text: str, limit: int = ERROR_TEXT_LIMIT) -> str:
+    """Text from Docker made safe to print: one line, with every control or format
+    character turned into a space, runs of spaces made one, and at most `limit` characters."""
+    cleaned = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
 
 
 def _is_gone(result: DockerResult) -> bool:
