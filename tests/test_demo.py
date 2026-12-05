@@ -1467,6 +1467,31 @@ class RunWithFakesTests(unittest.TestCase):
                 self.assertIn("Clean-up done:", harness.text)
                 harness.all_stopped_and_gone(self, 0)
 
+    def test_the_stop_message_gives_dockers_last_refusal_and_not_the_first(self) -> None:
+        for which in ("open", "internal"):
+            with self.subTest(network=which):
+                harness = self.overlap_harness({which: 1000}, [[]])
+                inner = harness.demo._docker
+                refusals: list[str] = []
+
+                def docker(args: list[str], timeout: float, inner: Any = inner, which: str = which,
+                           refusals: list[str] = refusals) -> DockerResult:  # fmt: skip
+                    result = inner(args, timeout)
+                    if args[:2] == ["network", "create"] and args[-1].rsplit("-", 2)[-2] == which:
+                        refusals.append(f"Error response from daemon: Pool overlaps, refusal {len(refusals) + 1}")
+                        return DockerResult(1, "", refusals[-1])
+                    return result
+
+                harness.demo._docker = docker
+                self.assertEqual(harness.demo.run(), 1)
+                self.assertEqual(len(refusals), 20)
+                stopped = [line for line in harness.output if line.startswith("S.H.I.E.L.D demo stopped")]
+                self.assertEqual(len(stopped), 1)
+                self.assertIn("(20 tries). Docker's last answer: Error response from daemon: Pool "
+                              "overlaps, refusal 20. Try again", stopped[0])  # fmt: skip
+                self.assertNotIn("refusal 1.", stopped[0])
+                self.assertEqual(stopped[0].count("refusal"), 1)
+
     def test_dockers_last_answer_is_printed_on_one_short_line_with_no_control_characters(self) -> None:
         error = "z" * 50 + "\x1b[2JPool overlaps with\nother one‮\x00\x07\r\t" + "y" * 230
         harness = self.overlap_harness({"open": 1000}, [[]], answer=DockerResult(1, "", error))
@@ -1723,6 +1748,25 @@ class RunWithFakesTests(unittest.TestCase):
         self.assertEqual(harness.demo.run(), 0)
         self.assertGreater(sum(c[:2] == ["network", "rm"] for c in calls), 2)
 
+    def test_a_network_removed_on_a_second_try_is_counted_once(self) -> None:
+        inner = FakeDocker()
+        tries: list[list[str]] = []
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            if args[:2] == ["network", "rm"]:
+                tries.append(args)
+                if len(tries) in (1, 3):  # The first network is refused once, then goes.
+                    return DockerResult(1, "", "error: network has active endpoints")
+            return inner(args, timeout)
+
+        harness = Harness(self, docker=docker)
+        self.assertEqual(harness.demo.run(), 0, harness.text)
+        self.assertEqual(len(tries), 4)  # Two networks, each refused once and then removed.
+        self.assertNotIn("Clean-up problems", harness.text)
+        self.assertIn("Clean-up done: 8 containers and 2 networks removed,", harness.text)
+        self.assertEqual(harness.demo.removed["network"], 2)
+        self.assertEqual(inner.things, {})
+
     def test_a_removal_that_fails_is_reported_and_exits_one(self) -> None:
         harness = Harness(self, docker=FakeDocker(fail_on=("rm", "--force")))
         self.assertEqual(harness.demo.run(), 1)
@@ -1952,6 +1996,33 @@ class OnlyWhatThisRunMadeTests(unittest.TestCase):
                 self.assertRegex(harness.text, rf"{kind} \S*{suffix} \(.*permission denied")
                 self.assertNotIn("Clean-up done", harness.text)
                 self.assertEqual([key[0] for key in inner.things], [kind])  # Only that one is left.
+
+    def test_a_removal_that_times_out_or_cannot_start_is_reported_as_left_behind_and_not_counted(self) -> None:
+        problems = ("docker rm took too long and was stopped", "docker network took too long and was stopped",
+                    "docker could not start (FileNotFoundError)")  # fmt: skip
+        for kind, suffix, command in (("container", "-sealed", ["rm", "--force"]),
+                                      ("network", "-open-net", ["network", "rm"])):  # fmt: skip
+            for problem in problems:
+                with self.subTest(kind=kind, problem=problem):
+                    inner = FakeDocker()
+
+                    def docker(args: list[str], timeout: float, suffix: str = suffix,
+                               command: list[str] = command, problem: str = problem,
+                               inner: FakeDocker = inner) -> DockerResult:  # fmt: skip
+                        if args[:len(command)] == command and args[-1].endswith(suffix):
+                            return DockerResult(-1, "", "", problem)
+                        return inner(args, timeout)
+
+                    harness = self.harness(docker=docker)
+                    self.assertEqual(harness.demo.run(), 1)
+                    self.assertIn("Clean-up problems. These were left behind:", harness.text)
+                    self.assertRegex(harness.text, rf"{kind} \S*{suffix} \(.*{re.escape(problem)}")
+                    self.assertNotIn("Clean-up done", harness.text)
+                    self.assertEqual([key[0] for key in inner.things], [kind])  # Still there.
+                    # Everything else is counted, and the one that did not go is not.
+                    self.assertEqual(dict(harness.demo.removed),
+                                     {"container": 7 if kind == "container" else 8,
+                                      "network": 1 if kind == "network" else 2})  # fmt: skip
 
     def test_a_container_that_is_already_gone_is_not_a_problem(self) -> None:
         harness = self.harness()
