@@ -1553,6 +1553,51 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 - Not done: the fixes for R-1, R-2, N-1 and the demonstration's low findings have had no security review of their own. Still open: the low findings and notes of the earlier reviews that are not named here; the demonstration that once wrote five of its seven results files; decisions D56 to D62 not confirmed by Kaiser Mace; the stop-signal fixes checked on Python 3.12 only.
 - Two networks left by a demonstration helper that was stopped earlier in the day (run c9bcd0, no container attached) were removed from the test machine.
 
+## 5 December 2026: a security review of the second fix pass of 4 December, three low findings fixed, and two rows marked partly
+
+**Date:** 5 December 2026
+
+**Step:** After step 10. The first item left as not done in the entry of 4 December 2026: the fixes for R-1, R-2, N-1 and the demonstration's low findings had no security review of their own. Kaiser Mace asked for that review, and then for the three findings recommended below to be fixed.
+
+**What was done:**
+
+- Two security reviews of commit be20103, side by side, by helpers that wrote none of it and changed no file: one of `shield/report.py`, one of `demo/run_demo.py`. Nothing high or medium in either.
+- The report. R-1 and N-1 hold. R-2 held only partly.
+  - RR-1, low, fixed: the R-2 rule covered only a check taken for the control socket that no alert named. One made-up alert that named the check exactly, timed before the cut or with no time, took the arrival after the cut out of the late notes and the summary box again. It was not worse than before R-2, but the claim was not met.
+  - RR-4, low, older than be20103, fixed: the same on an ordinary LEAK check. A made-up alert timed before the cut, with the real arrival after the cut under a label one character different, left "Later LEAK lines are not new leaks: by the times recorded, their test messages arrived before the network was cut" on the page.
+  - The rule now, in `late_leak_times`: when no LEAK check of a late heartbeat is timed after the cut while some arrival alert in the file, of any run or check, arrived after it, every check taken for the control socket and every check that would be counted as before the cut is counted as after. Checks the file does not time stay not timed. The rule works one heartbeat at a time, as R-2 did.
+  - One existing test was changed: the speed test of finding S-6 expected 200 heartbeats to be told "not new leaks" while another run's arrival was after the cut, which is the case RR-4 is about. It now expects the arrival to be said. Its time limit is unchanged.
+  - RR-2, note, not fixed: an arrival at exactly the moment of the cut gives the careful "not timed" line when the alert names the check and nothing when the label differs by one character.
+  - RR-3, note, not fixed: with a real control socket as the only LEAK of a late heartbeat and an arrival after the cut from another run, the note says "the test message behind it" of a check that sends none. It errs towards alarm.
+- The demonstration. D-1, D-3, D-4, D-5 and D-7 hold for what be20103 changed.
+  - DR-1, low, fixed: on Docker 29, `docker rm --force` of a container that is already gone exits 0 and prints nothing, so the clean-up line counted it as removed. A container is now counted only when Docker's answer is the id it was given. Checked on Docker 29.10.1 with a container made for the purpose: a removal prints the id; a second removal prints nothing.
+  - DR-2, low, older, not fixed: the clean-up still takes any "no such" or "not found" in Docker's answer to mean gone. An error such as a missing Docker context file then leaves all of the demonstration's own containers and networks behind, with exit code 0 and no warning; the line says 0 removed. Nothing that belongs to the user is touched.
+  - DR-3, low, older, not fixed: Docker's answer is made safe for the terminal only in the message after 20 refusals. The other stop messages print it as it came, control characters included.
+  - DR-4, low, older, not fixed: the note about networks left by earlier runs prints their names as they are, and Docker accepts control characters in a network name.
+  - DR-5, note, not run: Podman words a missing network differently, so the demonstration would stop where it used to carry on.
+- The claims of SHD-284 and SHD-328 were reworded to say what RR-1, RR-4 and DR-1 changed.
+
+**How it was checked:**
+
+- Each reviewer ran its own inputs against the real functions, and took each fix of be20103 out of a copy to see its test fail: every one did.
+- The new tests each fail on the code before: three for RR-1 and RR-4 (28 cases: three socket variants, both alert kinds, label or run differing, alert timed before the cut or not timed) and one for DR-1.
+- The pages for the 167 kept results files are the same byte for byte before and after the report change.
+- Whole suite on commit 7958d2c, every module side by side: 1,580 tests, 0 failures, 6 skipped, each module exit code 0 (controller 254, demo 193, kill 70, probe 69, report 414, results 124, two_machine 26, watch 231, witness 199).
+- One blind check each of SHD-284 and SHD-328 at 7958d2c, in clones, one planted fault per copy. Each checker read the claim through the claim-only reader and reports that it saw no old mark.
+
+**Result:**
+
+- SHD-284, partly: every part of the claim is true; 32 faults planted, 28 caught. Not caught: the count of untimed checks not lowered by the socket checks already counted as after, which adds "The file does not record when its test message reached the Witness" beside an arrival just said to be after the cut; true taken for heartbeat 1 on the timeline's alert lines (the N-1 test covers the Alerts section only); an arrival alert whose run or check is a list or a dict stopping the report if the type check were dropped; and a check with one arrival before the cut and one with no time being said as before the cut.
+- SHD-328, partly: every part of the claim is true; 29 faults planted, 22 caught. Not caught: a container or a network that Docker answers with an error when its removal is tried being counted as removed. The DR-1 change made the tests' made-up Docker answer the way Docker 29 does, so the older answer lost its test, and the test for a network gone at removal reads the line but not its numbers. Also not caught: every removal error taken as gone. Three more changed nothing real Docker can show.
+- Marks applied as given. The proof list stands at 328 rows: 321 pass, 2 partly, 0 FAIL, 5 not proven. Both rows passed on 4 December; they are partly now because their claims say more and the tests do not yet guard all of it.
+
+**Open issues:**
+
+- The gaps of SHD-284 and SHD-328 above. No second fix pass was made.
+- The fixes for RR-1, RR-4 and DR-1 have had no security review of their own.
+- DR-2, DR-3, DR-4 and the notes RR-2, RR-3 and DR-5.
+- Still open from earlier entries: the low findings and notes of the earlier reviews that are not named here; the demonstration that once wrote five of its seven results files; decisions D56 to D62 not confirmed by Kaiser Mace; the stop-signal fixes checked on Python 3.12 only.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)
