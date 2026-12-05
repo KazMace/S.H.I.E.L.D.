@@ -1902,6 +1902,57 @@ class OnlyWhatThisRunMadeTests(unittest.TestCase):
         self.assertNotIn("Clean-up problems", harness.text)
         self.assertIn("Clean-up done: 7 containers and 2 networks removed", harness.text)
 
+    def test_a_container_or_network_that_docker_answers_with_an_error_for_is_counted_only_if_removed(self) -> None:
+        # Older Docker answers `rm --force` of a missing container with an error, and any Docker
+        # does so for a missing network. Gone when removal is tried: not counted, not a problem.
+        cases = (
+            ("container", "-sealed", ["rm", "--force"], "Error response from daemon: No such container: x",
+             "Clean-up done: 7 containers and 2 networks removed,"),
+            ("network", "-open-net", ["network", "rm"], "Error response from daemon: network x not found",
+             "Clean-up done: 8 containers and 1 networks removed,"),
+            ("network", "-open-net", ["network", "rm"], "Error: No such network: x",
+             "Clean-up done: 8 containers and 1 networks removed,"),
+        )
+        for kind, suffix, command, words, line in cases:
+            with self.subTest(kind=kind, words=words):
+                inner = FakeDocker()
+                hit: list[str] = []
+
+                def docker(args: list[str], timeout: float, kind: str = kind, suffix: str = suffix,
+                           command: list[str] = command, words: str = words,
+                           inner: FakeDocker = inner, hit: list[str] = hit) -> DockerResult:  # fmt: skip
+                    if args[:len(command)] == command and args[-1].endswith(suffix):
+                        inner.things.pop((kind, args[-1].removeprefix(f"id-{kind}-")), None)
+                        hit.append(args[-1])
+                        return DockerResult(1, "", words)  # Gone, and Docker says so as an error.
+                    return inner(args, timeout)
+
+                harness = self.harness(docker=docker)
+                self.assertEqual(harness.demo.run(), 0, harness.text)
+                self.assertEqual(len(hit), 1)
+                self.assertNotIn("Clean-up problems", harness.text)
+                self.assertIn(line, harness.text)
+                self.assertEqual(inner.things, {})
+
+    def test_a_real_removal_failure_is_reported_as_left_behind_and_not_counted(self) -> None:
+        for kind, suffix, command in (("container", "-sealed", ["rm", "--force"]),
+                                      ("network", "-open-net", ["network", "rm"])):  # fmt: skip
+            with self.subTest(kind=kind):
+                inner = FakeDocker()
+
+                def docker(args: list[str], timeout: float, suffix: str = suffix,
+                           command: list[str] = command, inner: FakeDocker = inner) -> DockerResult:  # fmt: skip
+                    if args[:len(command)] == command and args[-1].endswith(suffix):
+                        return DockerResult(1, "", "Error response from daemon: permission denied")
+                    return inner(args, timeout)
+
+                harness = self.harness(docker=docker)
+                harness.demo.run()
+                self.assertIn("Clean-up problems. These were left behind:", harness.text)
+                self.assertRegex(harness.text, rf"{kind} \S*{suffix} \(.*permission denied")
+                self.assertNotIn("Clean-up done", harness.text)
+                self.assertEqual([key[0] for key in inner.things], [kind])  # Only that one is left.
+
     def test_a_container_that_is_already_gone_is_not_a_problem(self) -> None:
         harness = self.harness()
         self.assertEqual(harness.demo.run(), 0)  # --rm containers are gone by themselves.

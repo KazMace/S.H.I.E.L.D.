@@ -6699,6 +6699,80 @@ class WatchPlainTests(ReportTestCase):
                     self.assertNotIn("not new leaks", plain_box(render_html(results)))
                     self.assert_after_said(results)
 
+    def test_an_untimed_made_up_alert_on_a_socket_check_does_not_also_say_its_arrival_is_not_recorded(
+        self,
+    ) -> None:
+        """Guards the last return of late_leak_times (unknown minus the socket checks that are in
+        it): a made-up arrival alert with no time that names a check taken for the control socket
+        exactly, beside an arrival after the cut under a label or run one character off. The note
+        says the arrival was after the cut, and does not also say that the file does not record when
+        the test message of that same check reached the Witness."""
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            for name, results in self.rr1_variants(kind, MISSING).items():
+                with self.subTest(kind=kind, case=name):
+                    note = report.late_sentence(results, {1})
+                    self.assertIn("reached the Witness after the network was cut", note)
+                    self.assertNotIn("does not record when", note)
+                    self.assertNotIn("does not record when", late_note(results))
+                    self.assert_after_said(results)
+
+    def test_an_alert_whose_heartbeat_is_true_is_not_marked_on_the_timeline_as_from_heartbeat_1(
+        self,
+    ) -> None:
+        """Guards the bool check on details.heartbeat in _late_lines: on the timeline, a heartbeat
+        alert whose details.heartbeat is true is not marked as coming from the late heartbeat 1
+        (the mirror of the Alerts-section test above)."""
+        def marked_alert_lines(results: dict[str, Any]) -> int:
+            rows = table_rows(section(render_html(results), "During the run").split("<details>")[0])
+            return sum(1 for row in rows if row[1] != "Heartbeat 1" and report.LATE_BEAT_MARK in row[-1])
+
+        results = late_kill_results()
+        self.assertGreater(marked_alert_lines(results), 0)  # Heartbeat 1's own alerts are marked.
+        for alert in results["alerts"]:
+            if alert["details"].get("heartbeat") == 1:
+                alert["details"]["heartbeat"] = True
+        self.assertEqual(marked_alert_lines(results), 0)
+
+    def test_an_arrival_alert_whose_run_or_check_is_a_list_or_a_dict_does_not_stop_the_report(
+        self,
+    ) -> None:
+        """Guards the text-only check on details.run and details.check in _arrival_times: for both
+        arrival alert kinds, a made-up alert whose run or check is a list or a dict (not hashable)
+        must not stop render_html or the note, and the real arrival is still timed."""
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            for field in ("run", "check"):
+                for value in ([1], {"a": 1}):
+                    with self.subTest(kind=kind, field=field, value=value):
+                        results = timed_late(("C1 web", AFTER_CUT, 1), kind=kind)
+                        details = {"run": BEAT_RUN, "check": "C1 web", "arrived": BEFORE_CUT, "route": "http"}
+                        details[field] = value
+                        add_alert(results, watch_alert(kind=kind, message=TEST_MESSAGE if kind == "test-token"
+                                                       else STRAY_MESSAGE, time="2026-11-17T10:00:09.000Z",
+                                                       details=details))  # fmt: skip
+                        render_html(results)
+                        self.assertIn("reached the Witness after the network was cut",
+                                      report.late_sentence(results, {1}))
+
+    def test_a_check_with_one_arrival_before_the_cut_and_one_untimed_is_not_called_no_new_leak(
+        self,
+    ) -> None:
+        """Guards the second all(...) of the before-the-cut branch in _arrival_times: a check with
+        two arrival alerts of its run and label, one timed before the cut and one with no time, is
+        not said to have arrived before the cut, and the page never says 'not a new leak' or 'not
+        new leaks'."""
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            with self.subTest(kind=kind):
+                results = timed_late(("C1 web", BEFORE_CUT, 1), kind=kind)
+                add_alert(results, watch_alert(kind=kind, message=TEST_MESSAGE if kind == "test-token"
+                                               else STRAY_MESSAGE, time="2026-11-17T10:00:09.000Z",
+                                               details={"run": BEAT_RUN, "check": "C1 web",
+                                                        "route": "http"}))  # fmt: skip
+                note = report.late_sentence(results, {1})
+                self.assertNotIn("not a new leak", note)
+                self.assertNotIn("not new leaks", note)
+                self.assertNotIn("before the network was cut", note)
+                self.assertNotIn("not new leaks", plain_box(render_html(results)))
+
     def test_an_alert_whose_heartbeat_is_true_is_not_marked_as_from_heartbeat_1(self) -> None:
         """Review of the S-1 fix, N-1: in the alerts list, a heartbeat alert whose details.heartbeat
         is true is not taken for heartbeat 1, under way at the stop, as the timeline already rules."""
