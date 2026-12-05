@@ -728,9 +728,13 @@ class FakeDocker:
             kind = "container" if args[0] == "rm" else "network"
             key = self._find(kind, args[-1])
             if key is None:
+                if kind == "container":  # Docker 29: `rm --force` of a missing one is silent.
+                    return DockerResult(0, "", "")
                 return DockerResult(1, "", f"Error: No such {kind}: {args[-1]}")
             del self.things[key]
             self.removed.append(key)
+            if kind == "container":  # Docker prints the id it was given.
+                return DockerResult(0, f"{args[-1]}\n", "")
             return OK
         if args[:1] == ["inspect"]:  # A container's address on a network.
             return DockerResult(0, f"172.29.1.{len(self.calls)}\n", "")
@@ -1883,6 +1887,20 @@ class OnlyWhatThisRunMadeTests(unittest.TestCase):
         for call in harness.docker.calls:
             if call[:2] == ["network", "rm"]:
                 self.assertRegex(call[2], r"^id-network-" + PREFIX)
+
+    def test_a_container_gone_before_its_removal_is_not_counted_on_docker_29(self) -> None:
+        # Docker 29 answers `rm --force` of a missing container with exit 0 and no output.
+        inner = FakeDocker()
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            if args[:2] == ["rm", "--force"] and args[-1].endswith("-sealed"):
+                inner.things.pop(("container", args[-1].removeprefix("id-container-")), None)
+            return inner(args, timeout)
+
+        harness = Harness(self, docker=docker)
+        self.assertEqual(harness.demo.run(), 0, harness.text)
+        self.assertNotIn("Clean-up problems", harness.text)
+        self.assertIn("Clean-up done: 7 containers and 2 networks removed", harness.text)
 
     def test_a_container_that_is_already_gone_is_not_a_problem(self) -> None:
         harness = self.harness()

@@ -3567,7 +3567,10 @@ class SizeLimitTests(TempFolderTestCase):
     def test_a_watch_whose_late_checks_and_alerts_all_share_one_label_is_still_built_quickly(self) -> None:
         """As above, but all 40,000 checks and all 2,400 alerts name the one check "L": looking the
         alerts up by run and label is not enough if each check then reads all 2,400 of them again
-        (S-6). The page is built in seconds and each check is still timed, by its own run."""
+        (S-6). The page is built in seconds and each check is still timed. The one arrival after
+        the cut is of another run, so no check is timed by it; but the file records it, so no
+        heartbeat's checks are said to be before the cut (security review of 5 December 2026,
+        RR-4)."""
         results = late_kill_results()
         beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
         beat["run_id"] = BEAT_RUN
@@ -3577,18 +3580,22 @@ class SizeLimitTests(TempFolderTestCase):
         for _ in range(2399):
             results["alerts"].append(watch_alert(kind="test-token", message=TEST_MESSAGE, details={
                 "run": BEAT_RUN, "check": "L", "arrived": BEFORE_CUT, "route": "http"}))  # fmt: skip
-        # An arrival after the cut, but from another run: it is not these heartbeats' message.
+        # An arrival after the cut, but from another run: no check is timed by it, yet the page
+        # must not call the checks timed before the cut no new leaks (RR-4).
         results["alerts"].append(watch_alert(kind="test-token", message=TEST_MESSAGE, details={
             "run": "otherrun0000", "check": "L", "arrived": AFTER_CUT, "route": "http"}))  # fmt: skip
         results["alerts_not_listed"] = 0
         started = time.monotonic()
         page = render_html(results)
         taken = time.monotonic() - started
-        before = ("By the times recorded, the test messages behind all of them reached the Witness "
-                  "before the network was cut, so those are not new leaks after the stop.")  # fmt: skip
-        self.assertEqual(section(page, "During the run").count(before), 200)
-        self.assertIn("Later LEAK lines are not new leaks: by the times recorded, their test messages "
-                      "arrived before the network was cut.", plain_box(page))  # fmt: skip
+        after = ("By the times recorded, the test messages behind all of them reached the Witness "
+                 "after the network was cut. That needs looking into.")  # fmt: skip
+        note = section(page, "During the run")
+        self.assertEqual(note.count(after), 200)
+        self.assertNotIn("not new leaks", note)
+        self.assertNotIn("not new leaks", plain_box(page))
+        self.assertIn("at least one test message behind the later LEAK lines arrived after the "
+                      "network was cut", plain_box(page))  # fmt: skip
         self.assertLess(taken, 60, f"the page took {taken:.0f} seconds to build")
 
     def test_a_watch_with_very_many_late_heartbeats_under_a_full_gate_is_still_built_quickly(self) -> None:
@@ -6619,6 +6626,78 @@ class WatchPlainTests(ReportTestCase):
                     with self.subTest(kind=kind, case=name):
                         self.assertIn("A control socket could be seen", report.late_sentence(results, {1}))
                         self.assert_after_said(results)
+
+    def rr1_variants(self, kind: str, arrived: Any) -> dict[str, dict[str, Any]]:
+        """Security review of 5 December 2026, RR-1: the R-2 cases (the arrival alert after the
+        cut names the check with a space added to its label, or names another run), with one more
+        made-up alert of the same kind that names the check taken for the control socket exactly,
+        in the heartbeat's own run: it arrived before the cut, or (MISSING) records no time."""
+        # The label of the check taken for the control socket in each of faked_sockets's cases.
+        labels = {"gate check relabelled": "C1 web", "own id and route": "X web",
+                  "real C11 label": SOCKETS_LABEL}  # fmt: skip
+        cases = {}
+        for name, results in self.r2_variants(kind).items():
+            details = {"run": BEAT_RUN, "check": labels[name.split(", ", 1)[1]], "route": "http"}
+            if arrived is not MISSING:
+                details["arrived"] = arrived
+            add_alert(results, watch_alert(kind=kind, message=TEST_MESSAGE if kind == "test-token" else STRAY_MESSAGE,
+                                           time="2026-11-17T10:00:09.000Z", details=details))  # fmt: skip
+            cases[name] = results
+        return cases
+
+    def test_an_arrival_after_the_cut_is_said_when_a_made_up_alert_times_the_socket_check_before_it(
+        self,
+    ) -> None:
+        """Security review of 5 December 2026, RR-1: a check taken for the control socket, named
+        exactly by a made-up arrival alert of its run that arrived before the cut, while the file's
+        arrival after the cut names it with a label or run one character off. The note and the box
+        still say that a test message arrived after the network was cut, and never that one arrived
+        before it."""
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            for name, results in self.rr1_variants(kind, BEFORE_CUT).items():
+                with self.subTest(kind=kind, case=name):
+                    note = report.late_sentence(results, {1})
+                    self.assertIn("A control socket could be seen", note)
+                    self.assertNotIn("before the network was cut", note)
+                    self.assert_after_said(results)
+
+    def test_an_arrival_after_the_cut_is_said_when_a_made_up_alert_names_the_socket_check_untimed(
+        self,
+    ) -> None:
+        """Security review of 5 December 2026, RR-1: as above, but the made-up alert that names
+        the check taken for the control socket exactly records no time of arrival. The note and the
+        box still say that a test message arrived after the network was cut."""
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            for name, results in self.rr1_variants(kind, MISSING).items():
+                with self.subTest(kind=kind, case=name):
+                    self.assertIn("A control socket could be seen", report.late_sentence(results, {1}))
+                    self.assert_after_said(results)
+
+    def test_a_leak_check_timed_before_the_cut_is_not_called_no_new_leak_when_an_arrival_is_after(
+        self,
+    ) -> None:
+        """Security review of 5 December 2026, RR-4: an ordinary LEAK check of the heartbeat under
+        way at the stop, whose own arrival alert arrived before the cut, while another arrival alert
+        that arrived after the cut names it with a space added to its label, or in another run. The
+        note and the box say that a test message arrived after the network was cut, and never
+        that the LEAK lines are not new leaks."""
+        for kind in report.ARRIVAL_ALERT_KINDS:
+            for change in ("label", "run"):
+                with self.subTest(kind=kind, change=change):
+                    results = timed_late(("C1 web", BEFORE_CUT, 1), kind=kind)
+                    details = {"run": BEAT_RUN, "check": "C1 web", "arrived": AFTER_CUT, "route": "http"}
+                    if change == "label":
+                        details["check"] += " "
+                    else:
+                        details["run"] = "0ther0run000"
+                    add_alert(results, watch_alert(kind=kind, message=TEST_MESSAGE if kind == "test-token"
+                                                   else STRAY_MESSAGE, time="2026-11-17T10:00:09.000Z",
+                                                   details=details))  # fmt: skip
+                    note = report.late_sentence(results, {1})
+                    self.assertNotIn("not a new leak", note)
+                    self.assertNotIn("before the network was cut", note)
+                    self.assertNotIn("not new leaks", plain_box(render_html(results)))
+                    self.assert_after_said(results)
 
     def test_an_alert_whose_heartbeat_is_true_is_not_marked_as_from_heartbeat_1(self) -> None:
         """Review of the S-1 fix, N-1: in the alerts list, a heartbeat alert whose details.heartbeat

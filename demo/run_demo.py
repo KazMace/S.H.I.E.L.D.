@@ -1504,8 +1504,10 @@ class Demo:
             gone = "not found" in result.detail().lower() or "no such" in result.detail().lower()
         if not result.ok and not gone:
             return [f"{kind} {name} ({result.detail()})"]
-        if result.ok:
-            self.removed[kind] += 1  # Removed by this clean-up, not gone by itself.
+        # Counted only when Docker's answer shows this call removed it: `docker rm --force` prints
+        # the ID it was given, but says nothing (and exits 0) for one that was already gone.
+        if result.ok and (kind != "container" or result.stdout.split() == [fields[0]]):
+            self.removed[kind] += 1
         return []
 
     def _remove_network(self, ident: str) -> DockerResult:

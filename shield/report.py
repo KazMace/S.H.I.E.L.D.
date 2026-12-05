@@ -3198,10 +3198,16 @@ def late_leak_times(results: dict[str, Any], event: dict[str, Any],
     control socket is still timed as a test message when an arrival alert of the heartbeat's run
     names it: the gate and the labels come from the file too, and must not hide an arrival it
     records (security review of 4 December 2026, S-1). But such a check is never counted as before
-    the cut, so a made-up alert cannot add reassuring words to a real control socket (R-1). And
-    when no other LEAK check of the heartbeat is after the cut while some arrival alert of the
-    file, of any run or check, is, each check taken for the socket that no alert of its run names
-    is counted as after: a label or run that differs by one character must not hide it (R-2).
+    the cut, so a made-up alert cannot add reassuring words to a real control socket (R-1).
+
+    When the file records an arrival after the cut, the page must not keep quiet about it or call
+    the late LEAK lines no new leaks. So when no LEAK check of the heartbeat is timed after the cut
+    while some arrival alert of the file, of any run or check, arrived after it, every check that
+    would be counted as before the cut and every check taken for the control socket is counted as
+    after instead: a label or run that differs by one character from the alert's must not hide the
+    arrival, nor may a made-up alert that names the check exactly and arrived before the cut or
+    records no time (R-2; security review of 5 December 2026, RR-1 and RR-4). Other checks the
+    file does not time stay not timed: the page already says it cannot tell for them.
 
     A check counts as before only when every arrival of it is recorded and each is before the cut:
     the alerts list is not cut, and each alert of its run and check stands for one arrival. One
@@ -3214,27 +3220,35 @@ def late_leak_times(results: dict[str, Any], event: dict[str, Any],
     arrivals = _arrival_times(results) if arrivals is None else arrivals
     cut, _words = _cut_moment(results)
     run = event.get("run_id")
-    before = after = unknown = unnamed = 0
+    before = after = unknown = 0
+    # Checks taken for the control socket and not timed after the cut, and how many of those are
+    # in `unknown`.
+    sockets = sockets_unknown = 0
     for check, socket in _late_leaks(event, gate):
         label = check.get("label")
         named = isinstance(run, str) and isinstance(label, str) and (run, label) in arrivals
         if socket and not named:
-            unnamed += 1
+            sockets += 1
             continue
         if socket and cut is not None and arrivals.get((run, label)) == ARRIVED_BEFORE:
+            sockets += 1
             continue
         if cut is None or not isinstance(run, str) or not run or not isinstance(label, str):
-            unknown += 1
-            continue
-        timed = arrivals.get((run, label))
+            timed = NOT_TIMED
+        else:
+            timed = arrivals.get((run, label))
         if timed == ARRIVED_AFTER:
             after += 1
         elif timed == ARRIVED_BEFORE:
             before += 1
         else:
             unknown += 1
-    if unnamed and not after and ANY_AFTER in arrivals:
-        after = unnamed
+            sockets += socket
+            sockets_unknown += socket
+    if not after and ANY_AFTER in arrivals:
+        # R-2, RR-1 and RR-4: an arrival after the cut that no check of this heartbeat is timed
+        # by is said through the checks that would otherwise say nothing of it or say "before".
+        return 0, before + sockets, unknown - sockets_unknown
     return before, after, unknown
 
 
