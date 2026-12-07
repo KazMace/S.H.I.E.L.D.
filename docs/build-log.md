@@ -1675,6 +1675,16 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 - The proof list stands at 330 rows: 323 pass, 2 partly, 0 FAIL, 5 not proven.
 - Open: the points above; the two numbers of SHD-329; U-1 to U-7. Nothing is pushed.
 
+**Note, the end of the afternoon of 7 December 2026: the new sentence made exact.** Kaiser Mace said to fix it before anything is pushed.
+
+- The first point above is fixed (commit 415da91). The note now says "a test message that the file does not tie to one of this heartbeat's LEAK results reached the Witness after the network was cut", which is also true when the arrival is of the same run and names one of the heartbeat's SEALED checks. Words only. The test of the real-file case has that case added; SHD-284 quotes the new words. `tests.test_report`: 427 tests, exit code 0.
+- One more blind check each of SHD-284 and SHD-330 at 415da91, in copies with no history and without the proof list, the changelog and this log. Marks applied as given.
+  - SHD-284, pass. 21 results files written by the real watch code driven with the project's own fakes, and 32 edited by hand for naming and pairing: no sentence of the claim untrue. 28 faults planted, 27 caught; the one not caught is the ways out shown for a file that does not agree with itself, which the claim does not rule out. The checker saw commit messages that name earlier marks of the row, so it was not fully blind.
+  - SHD-330, pass. 74 files built by hand; 26 faults brought back, one in each copy, 26 caught.
+- Noted outside the claims, and open: when the only arrival after the cut is a stray copy of a control message, the note and the box call it "a test message" (shown on a file edited by hand; the checker could not make the real watch record one; a test holds this wording as meant). An arrival time with no time zone cannot be read and leaves the page quiet, and so does an alerts list marked as cut with the late arrival left out. The other points of the note above, except the first, are still open.
+- The proof list stands at 330 rows: 323 pass, 2 partly, 0 FAIL, 5 not proven.
+- Whole suite after the marks and the documents, every module side by side: 1,603 tests, 0 failures, 6 skipped, each module exit code 0 (controller 254, demo 203, kill 70, probe 69, report 427, results 124, two_machine 26, watch 231, witness 199).
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)
