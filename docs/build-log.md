@@ -1621,6 +1621,18 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 - Whole suite after the marks and the documents, every module side by side: 1,596 tests, 0 failures, 6 skipped, each module exit code 0 (controller 254, demo 198, kill 70, probe 69, report 425, results 124, two_machine 26, watch 231, witness 199).
 - Open: the sentence of SHD-284 that says too much, and the gaps above. No fourth round was made.
 
+**Note, 7 December 2026: the sentence reworded and a fourth blind check of SHD-284.** Kaiser Mace asked for the testing to be carried on.
+
+- The sentence of SHD-284 that the third check found untrue was reworded on 5 December (commit 4fabd0c), from what the page says in the mixed case: when a LEAK check of the heartbeat is timed as after the cut, the note still says of another LEAK check of that heartbeat that the file times wholly before the cut that it arrived before the cut and is not a new leak. No code or test change. A fourth blind check was started that day and was lost when the server was restarted before it had finished.
+- A fresh blind check of SHD-284 at 4fabd0c on 7 December, in a copy with no history and without the proof list, the changelog and this log. The checker saw no earlier mark and no earlier checker's notes. It was not fully blind: the commit messages shown to it at its start name the earlier FAIL of this row. Mark applied as given.
+  - FAIL, for the reworded sentence, in one case made by hand. The heartbeat's run id is an empty string; an arrival alert of that run names the socket check after the cut, another names a second LEAK check once, before the cut, and the alerts list is whole. The note then says that the test message behind one of them reached the Witness after the network was cut and that the file does not record when the test message behind the other one reached the Witness. It never says that the second check arrived before the cut. The report takes an empty run id as never timed, which errs towards caution and has a test; the claim does not say it. Every other part of the claim was found true on 42 pages built from results files made by hand.
+  - The tests: `tests.test_report`, 425 tests, exit code 0. 32 faults planted, one in each copy, the whole module run in each: 32 caught.
+  - Two points of wording the checker noted, outside the mark: a heartbeat line says nothing about checks that could not be completed when there are none, and the list of ways out is left off when the file does not agree with itself.
+- The proof list stands at 328 rows: 320 pass, 1 partly, 1 FAIL, 5 not proven.
+- Whole suite after the mark and the documents, every module side by side: 1,596 tests, 6 skipped, eight modules exit code 0 and one failure in `tests.test_demo`, in `test_the_real_demo`: Docker took too long to make the demonstration's first network and the demonstration stopped. Other containers that are not part of this project were running on the machine at the time. `tests.test_demo` run again by itself: 198 tests, exit code 0. (controller 254, demo 198, kill 70, probe 69, report 425, results 124, two_machine 26, watch 231, witness 199.)
+- Found by that failure and not fixed: Docker made the network after the demonstration had stopped waiting for it. The demonstration's clean-up line said 0 networks removed and the network `shield-demo-3f4d4a-open-net` was left behind, empty. It was removed by hand.
+- Open: the sentence of SHD-284 does not state the empty run id case; a network that Docker makes after the demonstration has stopped waiting is left behind. No rewording and no fifth check was made.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)
