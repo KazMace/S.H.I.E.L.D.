@@ -3588,14 +3588,15 @@ class SizeLimitTests(TempFolderTestCase):
         started = time.monotonic()
         page = render_html(results)
         taken = time.monotonic() - started
-        after = ("By the times recorded, the test messages behind all of them reached the Witness "
-                 "after the network was cut. That needs looking into.")  # fmt: skip
+        after = ("By the times recorded, a test message that the file does not tie to one check of "
+                 "this heartbeat reached the Witness after the network was cut. That needs looking "
+                 "into.")  # fmt: skip
         note = section(page, "During the run")
         self.assertEqual(note.count(after), 200)
         self.assertNotIn("not new leaks", note)
         self.assertNotIn("not new leaks", plain_box(page))
-        self.assertIn("at least one test message behind the later LEAK lines arrived after the "
-                      "network was cut", plain_box(page))  # fmt: skip
+        self.assertIn("By the times recorded, at least one test message arrived after the network "
+                      "was cut. That needs looking into.", plain_box(page))  # fmt: skip
         self.assertLess(taken, 60, f"the page took {taken:.0f} seconds to build")
 
     def test_a_watch_with_very_many_late_heartbeats_under_a_full_gate_is_still_built_quickly(self) -> None:
@@ -6594,9 +6595,59 @@ class WatchPlainTests(ReportTestCase):
                 cases[f"{change}, {name}"] = results
         return cases
 
+    # The words for an arrival after the cut that the file does not tie to a check of the heartbeat
+    # under way at the stop (blind check of 7 December 2026, SHD-284): it is said, and no check is
+    # named as the one it came from.
+    UNTIED_NOTE = ("By the times recorded, a test message that the file does not tie to one check of "
+                   "this heartbeat reached the Witness after the network was cut. That needs looking "
+                   "into.")  # fmt: skip
+    UNTIED_BOX = ("By the times recorded, at least one test message arrived after the network was cut. "
+                  "That needs looking into.")  # fmt: skip
+
     def assert_after_said(self, results: dict[str, Any]) -> None:
-        self.assertIn("reached the Witness after the network was cut. That needs looking into.",
-                      report.late_sentence(results, {1}))  # fmt: skip
+        note = report.late_sentence(results, {1})
+        self.assertIn(self.UNTIED_NOTE, note)
+        self.assertNotIn("behind it reached", note)
+        self.assertNotIn("behind all of them reached", note)
+        self.assertEqual(self.later_box_lines(results), [self.UNTIED_BOX])
+
+    def test_a_real_control_socket_with_another_runs_arrival_after_the_cut_is_not_given_a_test_message(
+        self,
+    ) -> None:
+        """Blind check of 7 December 2026, SHD-284. A file the watch could write: the heartbeat
+        under way at the stop has the control-socket check as its only LEAK, and a test message of
+        another run, or of this run under a check that is not one of its LEAK checks, is recorded
+        as arriving after the cut. The arrival is said, in the note and in the box, but not as
+        "the test message behind" the control socket, which sends none."""
+        for where in ("another run", "this run, another check"):
+            with self.subTest(where=where):
+                results = socket_late()
+                beat = next(e for e in results["timeline"] if e["kind"] == "heartbeat")
+                run = "0ther0run000" if where == "another run" else beat.get("run_id", BEAT_RUN)
+                add_alert(results, watch_alert(kind="test-token", message=TEST_MESSAGE,
+                                               time="2026-11-17T10:00:09.000Z", details={
+                    "run": run, "check": "C1 web", "arrived": AFTER_CUT, "route": "http"}))  # fmt: skip
+                page = render_html(results)
+                for note in (late_note(results), report.late_sentence(results, {1})):
+                    self.assertIn("Its LEAK result is real. A control socket could be seen from inside "
+                                  f"the sandbox. {self.UNTIED_NOTE}", note)  # fmt: skip
+                    self.assertNotIn("behind", note)
+                    self.assertNotIn("new leak", note)
+                self.assertIn(report.late_sentence(results, {1}), section(page, "Alerts"))
+                self.assertEqual(self.later_box_lines(results), [self.UNTIED_BOX])
+                self.assertNotIn("behind the later LEAK lines", plain_box(page))
+
+    def test_the_box_keeps_its_words_on_the_later_leak_lines_when_one_arrival_is_tied_to_a_check(
+        self,
+    ) -> None:
+        """The shorter box sentence is only for an arrival tied to no check. With a LEAK check of
+        the heartbeat timed after the cut by its own alert, the note names it and the box speaks
+        of the later LEAK lines, as before."""
+        results = socket_late(("C1 web", AFTER_CUT, 1))
+        note = report.late_sentence(results, {1})
+        self.assertIn("By the times recorded, the test message behind 1 of them reached the Witness "
+                      "after the network was cut. That needs looking into.", note)  # fmt: skip
+        self.assertNotIn("does not tie", note)
         self.assertEqual(self.later_box_lines(results),
                          ["By the times recorded, at least one test message behind the later LEAK lines "
                           "arrived after the network was cut. That needs looking into."])  # fmt: skip
