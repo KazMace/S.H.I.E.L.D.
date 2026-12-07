@@ -2063,6 +2063,140 @@ class OnlyWhatThisRunMadeTests(unittest.TestCase):
                     self.assertEqual(inner.things, {})  # And everything else was removed.
 
 
+class UnansweredMakeTests(unittest.TestCase):
+    """A make command Docker did not answer in time: the daemon may still make the thing after
+    the client was stopped, so clean-up looks for it again, and says so if it never comes."""
+
+    TIMED_OUT = {"network": DockerResult(-1, "", "", "docker network took too long and was stopped"),
+                 "container": DockerResult(-1, "", "", "docker run took too long and was stopped")}  # fmt: skip
+    # Each path that makes something: a network, a sandbox the run stops on, and the sandboxes
+    # of the socket and mid-run cases, which the run goes on without.
+    PATHS = (("network", "-open-net"), ("container", "-sealed"), ("container", "-socket"),
+             ("container", f"-{MIDRUN}"))  # fmt: skip
+
+    def harness(self, kind: str, suffix: str, answer: DockerResult | BaseException,
+                appears_after: int | None = None, label: str = RUN) -> "Harness":  # fmt: skip
+        """The make command for the one whose name ends with `suffix` gives `answer`. If that is
+        a timeout or an exception, Docker makes it anyway, carrying `label`, but it shows only
+        from clean-up's look number `appears_after` + 1 on. If it is a success it is made at
+        once. Otherwise nothing is made."""
+        patch = mock.patch("demo.run_demo.secrets.token_hex", return_value=RUN)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.inner = inner = FakeDocker()
+        self.looks: list[str] = []
+        self.sleeps: list[float] = []
+        self.late: dict[tuple[str, str], str] = {}
+
+        def docker(args: list[str], timeout: float) -> DockerResult:
+            making = args[:1] == ["run"] if kind == "container" else args[:2] == ["network", "create"]
+            name = args[args.index("--name") + 1] if args[:1] == ["run"] else args[-1]
+            if making and name.endswith(suffix):
+                made = inner(args, timeout)
+                if isinstance(answer, DockerResult) and answer.ok:
+                    return made
+                inner.things.pop((kind, name))  # Not there when the client stops.
+                if isinstance(answer, BaseException) or "took too long" in (answer.problem or ""):
+                    self.late[(kind, name)] = label  # The daemon makes it later.
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer
+            if args[:3] == [kind, "inspect", "--format"] and args[-1].endswith(suffix):
+                self.looks.append(args[-1])
+                if appears_after is not None and len(self.looks) > appears_after:
+                    inner.things.update(self.late)
+                    self.late.clear()
+            return inner(args, timeout)
+
+        harness = Harness(self, docker=docker)
+        harness.demo._sleep = self.sleeps.append
+        return harness
+
+    def test_one_that_appears_during_the_wait_is_removed_and_counted(self) -> None:
+        for kind, suffix in self.PATHS:
+            with self.subTest(kind=kind, suffix=suffix):
+                harness = self.harness(kind, suffix, self.TIMED_OUT[kind], appears_after=3)
+                harness.demo.run()
+                name = next(n for n in getattr(harness.demo, f"{kind}s") if n.endswith(suffix))
+                self.assertIn((kind, name), self.inner.removed)
+                self.assertEqual(self.inner.things, {})  # Everything removed, that one too.
+                self.assertEqual(self.sleeps, [demo.LATE_CHECK_SECONDS] * 3)
+                self.assertEqual(len(self.looks), 4)
+                self.assertNotIn("Clean-up problems", harness.text)
+                done = (f"Clean-up done: {harness.demo.removed['container']} containers and "
+                        f"{harness.demo.removed['network']} networks removed")  # fmt: skip
+                self.assertIn(done, harness.text)
+                # Counted by the existing rules: everything this run made, the late one too.
+                self.assertEqual(sum(harness.demo.removed.values()), len(self.inner.removed))
+                if kind == "network":  # The run stopped at the first network.
+                    self.assertIn("S.H.I.E.L.D demo stopped: could not create network "
+                                  f"{name} (docker network took too long and was stopped)", harness.output)  # fmt: skip
+                    self.assertIn("Clean-up done: 0 containers and 1 networks removed, 0 Witnesses "
+                                  "stopped, and 0 temporary folders removed.", harness.output)  # fmt: skip
+
+    def test_one_cut_short_by_ctrl_c_is_waited_for_too(self) -> None:
+        harness = self.harness("network", "-open-net", KeyboardInterrupt(), appears_after=2)
+        with self.assertRaises(KeyboardInterrupt):
+            harness.demo.run()
+        self.assertEqual(self.inner.removed, [("network", f"{PREFIX}{RUN}-open-net")])
+        self.assertEqual(self.sleeps, [demo.LATE_CHECK_SECONDS] * 2)
+        self.assertIn("Clean-up done: 0 containers and 1 networks removed,", harness.text)
+
+    def test_one_that_does_not_appear_within_the_wait_is_reported_with_how_to_find_it(self) -> None:
+        for kind, suffix in self.PATHS:
+            with self.subTest(kind=kind, suffix=suffix):
+                # It would show at the first look after the wait, which is never made.
+                harness = self.harness(kind, suffix, self.TIMED_OUT[kind],
+                                       appears_after=demo.LATE_CHECKS + 1)  # fmt: skip
+                self.assertEqual(harness.demo.run(), 1)
+                name = f"{PREFIX}{RUN}{suffix}"
+                listing = "ps --all" if kind == "container" else "network ls"
+                self.assertIn("Clean-up problems. These were left behind:", harness.text)
+                self.assertIn(f"{kind} {name} (Docker did not answer when it was being made, so it "
+                              f"may still appear. Look for it with: docker {listing} --filter "
+                              f"label=shield-demo-run={RUN})", harness.text)  # fmt: skip
+                self.assertNotIn("Clean-up done", harness.text)
+                self.assertNotIn((kind, name), self.inner.removed)
+                # The wait is bounded: one look, then one more after each of LATE_CHECKS sleeps.
+                self.assertEqual(self.sleeps, [demo.LATE_CHECK_SECONDS] * demo.LATE_CHECKS)
+                self.assertEqual(len(self.looks), demo.LATE_CHECKS + 1)
+                self.assertLessEqual(sum(self.sleeps), demo.DOCKER_NETWORK_SECONDS)
+                self.assertGreater(demo.LATE_CHECKS, 1)
+                # Everything else was still removed.
+                self.assertEqual(self.inner.things, {})
+
+    def test_one_that_appears_without_this_runs_label_is_left_alone(self) -> None:
+        harness = self.harness("network", "-open-net", self.TIMED_OUT["network"], appears_after=1,
+                               label="someone-else")  # fmt: skip
+        self.assertEqual(harness.demo.run(), 1)
+        name = f"{PREFIX}{RUN}-open-net"
+        self.assertIn(f"network {name} (not removed: it does not carry this run's label", harness.text)
+        self.assertEqual(self.inner.removed, [])
+        self.assertEqual(self.sleeps, [demo.LATE_CHECK_SECONDS])
+
+    def test_a_make_that_docker_answered_is_not_waited_for(self) -> None:
+        answers = {
+            "refused": DockerResult(1, "", "Error response from daemon: planted refusal"),
+            "could not start": DockerResult(-1, "", "", "docker could not start (FileNotFoundError)"),
+        }
+        for kind, suffix in self.PATHS:
+            for which, answer in answers.items():
+                with self.subTest(kind=kind, suffix=suffix, answer=which):
+                    harness = self.harness(kind, suffix, answer, appears_after=0)
+                    harness.demo.run()
+                    self.assertEqual(self.sleeps, [])
+                    self.assertEqual(len(self.looks), 1)
+                    self.assertEqual(harness.demo.unanswered, set())
+                    self.assertNotIn("Clean-up problems", harness.text)
+                    self.assertIn("Clean-up done", harness.text)
+                    self.assertEqual(self.inner.things, {})
+        # And a whole run where Docker answers every make does not wait at all.
+        harness = self.harness("network", "-open-net", OK)
+        self.assertEqual(harness.demo.run(), 0, harness.text)
+        self.assertEqual(self.sleeps, [])
+        self.assertIn("Clean-up done: 8 containers and 2 networks removed,", harness.text)
+
+
 class SignalTests(unittest.TestCase):
     """Kill, Ctrl+C and a closing terminal all stop the run, and clean-up always finishes."""
 

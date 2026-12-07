@@ -120,6 +120,12 @@ DOCKER_QUICK_SECONDS = 20.0
 DOCKER_NETWORK_SECONDS = 30.0
 DOCKER_RUN_SECONDS = 60.0
 REMOVE_ATTEMPTS = 3
+# A make command Docker did not answer in time may still make the thing afterwards, so
+# clean-up looks again for it this long, every LATE_CHECK_SECONDS, before calling it gone.
+LATE_WAIT_SECONDS = DOCKER_NETWORK_SECONDS
+LATE_CHECK_SECONDS = 2.0
+LATE_CHECKS = int(LATE_WAIT_SECONDS / LATE_CHECK_SECONDS)
+TOOK_TOO_LONG = "took too long and was stopped"  # The end of run_docker's timeout problem.
 NETWORK_TRIES = 20  # Network creates tried when Docker refuses the chosen subnet as overlapping.
 ERROR_TEXT_LIMIT = 200  # Characters of Docker's own error text printed in the give-up message.
 _RANDOM = secrets.SystemRandom()  # Chooses among the free subnets after Docker refused one.
@@ -242,7 +248,7 @@ def run_docker(args: list[str], timeout: float) -> DockerResult:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return DockerResult(-1, "", "", f"docker {args[0]} took too long and was stopped")
+        return DockerResult(-1, "", "", f"docker {args[0]} {TOOK_TOO_LONG}")
     except OSError as error:
         return DockerResult(-1, "", "", f"docker could not start ({type(error).__name__})")
     return DockerResult(completed.returncode, completed.stdout, completed.stderr)
@@ -831,6 +837,9 @@ class Demo:
         self.containers: list[str] = []
         self.networks: list[str] = []
         self.removed = {"container": 0, "network": 0}  # Counted by clean-up as it removes them.
+        # (kind, name) of each thing whose make command Docker has not answered: it timed out,
+        # or was cut short. Docker may still make it, so clean-up waits for it.
+        self.unanswered: set[tuple[str, str]] = set()
         self.temp_dirs: list[Path] = []
         self.witnesses: list[Any] = []
         self.report_paths: dict[str, Path] = {}  # case -> the report written for it
@@ -1071,7 +1080,7 @@ class Demo:
                 "--label", self._label()]
         if internal:
             args.append("--internal")
-        result = self._docker([*args, name], DOCKER_NETWORK_SECONDS)
+        result = self._make("network", name, [*args, name], DOCKER_NETWORK_SECONDS)
         if result.ok:
             return None
         if result.problem is None and "pool overlaps" in result.detail().lower():
@@ -1129,9 +1138,21 @@ class Demo:
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             IMAGE, *command,
         ]  # fmt: skip
-        result = self._docker(args, DOCKER_RUN_SECONDS)
+        result = self._make("container", name, args, DOCKER_RUN_SECONDS)
         if not result.ok:
             raise DemoError(f"could not start container {name} ({result.detail()})")
+
+    def _make(self, kind: str, name: str, args: list[str], timeout: float) -> DockerResult:
+        """Run a docker command that makes `name`, noting it as unanswered until Docker answers.
+
+        A command that timed out, or was cut short by a signal, got no answer, and the
+        daemon may still make the thing after the client was stopped.
+        """
+        self.unanswered.add((kind, name))
+        result = self._docker(args, timeout)
+        if not _timed_out(result):
+            self.unanswered.discard((kind, name))
+        return result
 
     def _start_socket_stand_in(self, name: str) -> None:
         """Start a container with no network whose only process binds a socket that goes nowhere.
@@ -1485,9 +1506,20 @@ class Demo:
         left, as plain text, or nothing.
         """
         label = f'{{{{index .{"Config." if kind == "container" else ""}Labels "{RUN_LABEL}"}}}}'
-        found = self._docker(
-            [kind, "inspect", "--format", f"{{{{.Id}}}} {label}", name], DOCKER_QUICK_SECONDS
-        )
+        look = [kind, "inspect", "--format", f"{{{{.Id}}}} {label}", name]
+        found = self._docker(look, DOCKER_QUICK_SECONDS)
+        if (kind, name) in self.unanswered:
+            # Docker did not answer the command that makes it, so "not there" may mean "not yet".
+            for _ in range(LATE_CHECKS):
+                if not _is_gone(found):
+                    break
+                self._sleep(LATE_CHECK_SECONDS)
+                found = self._docker(look, DOCKER_QUICK_SECONDS)
+            if _is_gone(found):
+                listing = "ps --all" if kind == "container" else "network ls"
+                return [f"{kind} {name} (Docker did not answer when it was being made, so it may "
+                        f"still appear. Look for it with: docker {listing} --filter "
+                        f"label={self._label()})"]  # fmt: skip
         if not found.ok:
             if _is_gone(found):
                 return []  # Never made, or already gone (--rm).
@@ -1571,6 +1603,11 @@ def one_line(text: str, limit: int = ERROR_TEXT_LIMIT) -> str:
     character turned into a space, runs of spaces made one, and at most `limit` characters."""
     cleaned = " ".join("".join(c if c.isprintable() else " " for c in text).split())
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
+
+
+def _timed_out(result: DockerResult) -> bool:
+    """True if the docker client was stopped for taking too long, so Docker gave no answer."""
+    return result.problem is not None and result.problem.endswith(TOOK_TOO_LONG)
 
 
 def _is_gone(result: DockerResult) -> bool:
