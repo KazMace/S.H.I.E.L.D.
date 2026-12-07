@@ -3035,7 +3035,7 @@ def _late_box_words(results: dict[str, Any], late: set[Any]) -> str:
     gate, arrivals = _gate_labels(results), _arrival_times(results)
     timed = [_late_leak_parts(results, event, gate, arrivals) for event in beats]
     before, after, unknown = (sum(t[i] for t in timed) for i in range(3))
-    # True when every "after" is an arrival the file does not tie to a check of these heartbeats.
+    # True when every "after" is an arrival the file does not tie to a LEAK check of these heartbeats.
     untied = all(t[3] for t in timed if t[1])
     # A control socket sends no test message, so its LEAK is in none of the three (SHD-284).
     sockets = any(_late_sockets(event, gate) for event in beats)
@@ -3220,7 +3220,8 @@ def _late_leak_parts(results: dict[str, Any], event: dict[str, Any],
     arrival, nor may a made-up alert that names the check exactly and arrived before the cut or
     records no time (R-2; security review of 5 December 2026, RR-1 and RR-4). Other checks the
     file does not time stay not timed: the page already says it cannot tell for them. The fourth
-    value is then True: the arrival after the cut is not tied to a check of this heartbeat, so
+    value is then True: the arrival after the cut is not tied to a LEAK check of this heartbeat (it
+    may be tied to one of its other checks, or to another run), so
     the page says that a test message arrived after the cut and does not say behind which check.
     Such a file can be one the tool wrote, with a real control socket and a test message of
     another run that arrived after the cut (blind check of 7 December 2026, SHD-284).
@@ -3300,8 +3301,8 @@ def late_sentence(results: dict[str, Any], late: set[Any]) -> str:
                 text += " A control socket could be seen from inside the sandbox."
             if after and untied:
                 text += (" By the times recorded, a test message that the file does not tie to one "
-                         f"check of this heartbeat reached the Witness after the {cut}. That needs "
-                         "looking into.")  # fmt: skip
+                         f"of this heartbeat's LEAK results reached the Witness after the {cut}. "
+                         "That needs looking into.")  # fmt: skip
             elif after:
                 text += (f" By the times recorded, {_behind(after, leaks)} reached the Witness after "
                          f"the {cut}. That needs looking into.")  # fmt: skip

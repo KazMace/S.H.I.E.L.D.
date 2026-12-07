@@ -1660,6 +1660,21 @@ The first reviewer had rated Promptfoo as no overlap and Cilium as a small one. 
 - Whole suite after the marks and the documents, every module side by side: 1,601 tests, 0 failures, 6 skipped, each module exit code 0 (controller 254, demo 203, kill 70, probe 69, report 425, results 124, two_machine 26, watch 231, witness 199).
 - Open: the wording of the note and the box in the case above (a change to the report, not to the claim); the two numbers of SHD-329; U-1 to U-7; the points noted outside the claims. Nothing is pushed.
 
+**Note, later in the afternoon of 7 December 2026: the report's wording fixed.** Kaiser Mace said to fix it.
+
+- The fault the last check of SHD-284 found is fixed in `shield/report.py` (commit e01090c). When the file records an arrival after the cut that no LEAK check of the heartbeat under way at the stop is timed by, the note used to say it of that heartbeat's checks: "the test message behind it reached the Witness after the network was cut", also when "it" was a real control socket, which sends none. The note now says "a test message that the file does not tie to one check of this heartbeat reached the Witness after the network was cut", and the box "at least one test message arrived after the network was cut". Words only: when the page speaks is unchanged, and `late_leak_times` gives the same counts. An arrival that an alert ties to a check of the heartbeat is said as before.
+- Tests: two new ones in `tests.test_report.WatchPlainTests` (a real control socket with another run's arrival after the cut, and with an arrival of the same run under another check; the box keeps its older words when an arrival is tied to a check). The first fails on the old code. The tests of R-2, RR-1 and RR-4 and one size test now hold the new sentences word for word. `tests.test_report`: 427 tests, exit code 0. The files the last checker had built were built again with the new code and read rightly.
+- No security review of this change: it changes words in one branch and not when the page speaks. This was agreed with Kaiser Mace before the change.
+- SHD-284 states the fixed case as an example. One blind check each of SHD-284 and SHD-330 at e01090c, in copies with no history and without the proof list, the changelog and this log. Marks applied as given.
+  - SHD-284, pass. More than 30 results files written by the real watch code with the kill switch stopping the sandbox while a heartbeat was under way, and 33 files edited by hand for the naming and pairing rules: every sentence of the claim matched the page. 28 faults planted, 27 caught; the one not caught (the ways out shown also when the file does not agree with itself) changes no page of a file the tool writes. The checker saw commit messages that name earlier FAIL marks, so it was not fully blind.
+  - SHD-330, pass, checked again because its tests were changed. 23 faults brought back, one in each copy, 23 caught, five of them in the new wording.
+- Noted by these two checks outside the claims, and open:
+  - The new sentence is not exact in one case a file written by the tool could show: a test message of the same run that arrived after the cut and names one of the heartbeat's SEALED checks is tied by the file to a check, though not to a LEAK one, and the note still says "does not tie to one check of this heartbeat".
+  - With a control socket and a network LEAK both before the cut the box says "their test messages arrived before the network was cut"; with three LEAKs the note can say "the test message behind the other one".
+  - An arrival after the cut whose alert gives no run, beside a real control socket, is said today, but no test fails if such alerts are skipped. `any` in place of `all` for the box's shorter sentence passes every test; it changes words only with more than one heartbeat under way at the stop.
+- The proof list stands at 330 rows: 323 pass, 2 partly, 0 FAIL, 5 not proven.
+- Open: the points above; the two numbers of SHD-329; U-1 to U-7. Nothing is pushed.
+
 ## Template for future entries
 
 ### Template (copy below the last entry; do not change what a past entry says; add a dated note under it instead)
